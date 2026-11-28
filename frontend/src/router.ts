@@ -1,5 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router'
-import { canVisit, firstAllowedPath } from './permissions'
+import { canVisit, firstAllowedPath, permissionState, permissionsReady } from './permissions'
 
 const OrderWorkspace = () => import('./views/OrderWorkspace.vue')
 const InventoryManage = () => import('./views/InventoryManage.vue')
@@ -20,10 +20,12 @@ const AdminKefuActions = () => import('./views/AdminKefuActions.vue')
 const AdminSystemSettings = () => import('./views/AdminSystemSettings.vue')
 const AdminAuditLogs = () => import('./views/AdminAuditLogs.vue')
 const AdminMonitoring = () => import('./views/AdminMonitoring.vue')
+const NoAccess = () => import('./views/NoAccess.vue')
 
 export const router = createRouter({
   history: createWebHistory(),
   routes: [
+    { path: '/no-access', component: NoAccess, meta: { title: '无可用权限' } },
     { path: '/', redirect: '/orders' },
     { path: '/orders', component: OrderWorkspace, meta: { title: '订单计算' } },
     { path: '/sku', redirect: '/inventory' },
@@ -63,4 +65,24 @@ export const router = createRouter({
     { path: '/admin/audit-logs', redirect: '/admin/store-center?tab=audit' },
     { path: '/admin/monitoring', component: AdminMonitoring, meta: { title: '系统监控' } },
   ],
+})
+
+/**
+ * 路由守卫：没有模块权限的地址直接跳到第一个有权限的页面。
+ *
+ * 之前这里只 import 了 canVisit / firstAllowedPath 却没挂守卫，菜单隐藏了但地址栏照样能进，
+ * 页面靠接口 403 自然空掉 —— 用户看到的是「坏了」而不是「没权限」。
+ * 后端中间件始终是真正的边界，这里只负责别让用户走进空页面。
+ */
+router.beforeEach(async (to) => {
+  // 等权限快照回来再判断：整页刷新 / 深链接时 getMe 还没返回就被放行，
+  // 会让普通用户直接进到一个没权限的地址（页面靠接口 403 空掉）。
+  await permissionsReady
+  if (permissionState.value !== 'ready') return true
+  if (to.path.startsWith('/admin')) return true
+  if (to.path === '/no-access') return true
+  if (canVisit(to.path)) return true
+  const fallback = firstAllowedPath()
+  if (!fallback || fallback === '/' || fallback === to.path) return { path: '/no-access' }
+  return { path: fallback }
 })

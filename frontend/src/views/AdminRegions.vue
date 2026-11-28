@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
-import { Delete, Edit, Plus, Refresh } from '@element-plus/icons-vue'
+import { Delete, Edit, MoreFilled, Plus, Refresh } from '@element-plus/icons-vue'
 import { useRouter } from 'vue-router'
 import { createAdminRegion, deleteAdminRegion, getAdminRegion, getAdminRegions, saveAdminRegion } from '../api'
 import { confirmAction, notifyError, notifySuccess } from '../feedback'
 import type { RegionProfile, RegionSummary } from '../types'
+import AdminPageHeader from '../components/AdminPageHeader.vue'
 
 const router = useRouter()
 const regions = ref<RegionSummary[]>([])
@@ -80,6 +81,12 @@ async function create() {
   } catch (error) { notifyError(error) } finally { savingCode.value = '' }
 }
 
+function handleRowCommand(command: string, region: RegionSummary) {
+  if (command === 'default') void updateMeta(region, { is_default: true, enabled: true })
+  if (command === 'toggle') void updateMeta(region, { enabled: !region.enabled })
+  if (command === 'delete') void remove(region)
+}
+
 async function remove(region: RegionSummary) {
   if (!await confirmAction(`确认删除区域“${region.name}”？`, '删除区域')) return
   try { await deleteAdminRegion(region.code); notifySuccess('区域已删除'); await load() } catch (error) { notifyError(error) }
@@ -95,18 +102,37 @@ onMounted(load)
 <template>
   <div class="admin-page admin-regions-page">
     <section class="section-band">
-      <div class="section-heading">
-        <div class="subpage-title"><div><h2>区域设置</h2><p>维护不同区域的成本、活动价格和计算规则</p></div></div>
-        <div class="admin-settings-actions"><el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button><el-button type="primary" :icon="Plus" @click="createVisible = true">新增区域</el-button></div>
-      </div>
+      <AdminPageHeader title="区域设置" description="维护不同区域的成本、活动价格和计算规则">
+        <template #actions>
+          <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
+          <el-button type="primary" :icon="Plus" @click="createVisible = true">新增区域</el-button>
+        </template>
+      </AdminPageHeader>
       <el-table :data="regions" v-loading="loading" stripe>
         <el-table-column prop="name" label="区域" min-width="140" />
         <el-table-column prop="code" label="代码" width="100" />
         <el-table-column prop="currency" label="币种" width="90" />
         <el-table-column prop="sort_order" label="排序" width="80" />
         <el-table-column label="状态" width="110"><template #default="scope"><el-tag :type="scope.row.enabled ? 'success' : 'info'">{{ scope.row.enabled ? '启用' : '停用' }}</el-tag></template></el-table-column>
-        <el-table-column label="默认区域" width="120"><template #default="scope"><el-tag v-if="scope.row.is_default" type="primary">默认</el-tag><el-button v-else link type="primary" :loading="savingCode === scope.row.code" @click="updateMeta(scope.row, { is_default: true, enabled: true })">设为默认</el-button></template></el-table-column>
-        <el-table-column label="操作" min-width="350" align="right"><template #default="scope"><el-button link type="primary" :icon="Edit" :loading="savingCode === scope.row.code" @click="openEdit(scope.row)">编辑区域</el-button><el-button link type="primary" @click="editParameters(scope.row)">配置参数</el-button><el-button link :type="scope.row.enabled ? 'warning' : 'success'" :disabled="scope.row.is_default" :loading="savingCode === scope.row.code" @click="updateMeta(scope.row, { enabled: !scope.row.enabled })">{{ scope.row.enabled ? '停用' : '启用' }}</el-button><el-button link type="danger" :icon="Delete" :disabled="scope.row.is_default" @click="remove(scope.row)">删除</el-button></template></el-table-column>
+        <el-table-column label="默认区域" width="100"><template #default="scope"><el-tag v-if="scope.row.is_default" type="primary" effect="dark" size="small">默认</el-tag><span v-else class="table-muted">—</span></template></el-table-column>
+        <el-table-column label="操作" width="150" align="right">
+          <template #default="scope">
+            <div class="admin-row-actions">
+              <el-button link type="primary" :icon="Edit" :loading="savingCode === scope.row.code" @click="openEdit(scope.row)">编辑</el-button>
+              <el-button link type="primary" @click="editParameters(scope.row)">参数</el-button>
+              <el-dropdown trigger="click" @command="(command: string) => handleRowCommand(command, scope.row)">
+                <el-button link :icon="MoreFilled" aria-label="更多操作" />
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item command="default" :disabled="scope.row.is_default">设为默认</el-dropdown-item>
+                    <el-dropdown-item command="toggle" :disabled="scope.row.is_default">{{ scope.row.enabled ? '停用区域' : '启用区域' }}</el-dropdown-item>
+                    <el-dropdown-item command="delete" :icon="Delete" divided :disabled="scope.row.is_default">删除区域</el-dropdown-item>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
+            </div>
+          </template>
+        </el-table-column>
       </el-table>
     </section>
 

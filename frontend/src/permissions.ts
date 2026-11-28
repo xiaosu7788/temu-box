@@ -9,6 +9,21 @@ export const allowedModules = ref<string[]>([])
 export const allowedStoreModules = ref<string[]>([])
 export const isAdminUser = ref(false)
 
+/**
+ * 权限快照的加载状态。
+ *
+ * 路由守卫只在 `ready` 时才拦：首次进站时 App 的 bootstrap 还没回来，
+ * 此时按空权限判断会把已授权的用户全踢到「无权限」页。
+ */
+export const permissionState = ref<'unknown' | 'anonymous' | 'ready'>('unknown')
+
+/**
+ * 权限就绪信号：路由守卫 `await` 它，避免整页刷新 / 深链接时
+ * 在 getMe 还没回来之前就放行进了一个没权限的地址。
+ */
+let markReady: () => void = () => {}
+export const permissionsReady = new Promise<void>((resolve) => { markReady = resolve })
+
 export function applyPermissions(user: {
   role?: string
   modules?: string[]
@@ -18,6 +33,8 @@ export function applyPermissions(user: {
     allowedModules.value = []
     allowedStoreModules.value = []
     isAdminUser.value = false
+    permissionState.value = 'anonymous'
+    markReady()
     return
   }
   const admin = user.role === 'admin'
@@ -25,6 +42,8 @@ export function applyPermissions(user: {
   if (admin) {
     allowedModules.value = [...ALL_MODULES]
     allowedStoreModules.value = [...ALL_STORE_MODULES]
+    permissionState.value = 'ready'
+    markReady()
     return
   }
   allowedModules.value = Array.isArray(user.modules) ? user.modules : []
@@ -35,6 +54,8 @@ export function applyPermissions(user: {
     : allowedModules.value.includes('store')
       ? [...ALL_STORE_MODULES]
       : []
+  permissionState.value = 'ready'
+  markReady()
 }
 
 /** 路径 → 需要的一级模块 */

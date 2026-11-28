@@ -33,12 +33,16 @@ temu-box/
 │       ├── regionState.ts   # 全局区域/品类选择状态
 │       ├── router.ts        # 路由（含 /admin 后台）
 │       └── views/           # 页面；components/ 通用组件
-├── scripts/                 # dev.ps1、dev-backend-local.ps1、dev-frontend-local.ps1、backup.sh、docker-deploy.sh、docker-update-pull.sh、enable-updater.sh
+├── scripts/                 # dev.ps1、dev-backend-local.ps1、dev-frontend-local.ps1、dev-bridge-local.ps1、
+│                            #   kill-backend-port.ps1、backup.sh、docker-deploy.sh、docker-update-pull.sh、enable-updater.sh
 ├── docker/                  # 镜像、nginx.conf、updater/（后台「一键热更新」运维边车，可选）
 ├── .github/workflows/       # docker-publish.yml：构建前后端镜像并推送到 GHCR
+├── docs/context/            # 专题文档：MAP、RUNBOOK、DECISIONS、RISKS、history/
 ├── data/                    # 运行时数据（不入库）：inventories/、tasks/、activities/、logs/、*.db、*.json
 ├── docker-compose.yml
 ├── DEPLOYMENT.md
+├── PROJECT_INDEX.md         # 任务 → 文件/章节路由
+├── NOW.md                   # 当前进展、阻塞与下一步
 ├── VERSION                  # 版本号（唯一来源，发版时改这里）
 ├── CHANGELOG.md             # 更新日志：每个版本一节，分「新增 / 优化 / 修复」
 └── .env / .env.docker       # 敏感配置，禁止入库/读取后外泄
@@ -117,10 +121,17 @@ npx vue-tsc -b --force
   （A 映射式 / 其他自动式）。
 - 任务（`services/taskpool.py` + `services/tasks.py` / `activity_tasks.py`）：提交入队 → 后台线程执行 →
   结果落 `data/`，任务记录在库。
+- 权限（`services/permissions.py`）：一级模块 + 店铺二级（`users.modules` / `users.store_modules`）+ 品类范围
+  （`users.categories`）。**三种状态必须分清**：未配置 `[]` = 按默认策略（除店铺外全开，兼容老用户）；
+  显式全关 = 哨兵 `["none"]`；正常 key 列表。写入一律走 `modules_for_storage` / `store_modules_for_storage`
+  （空列表 → 哨兵），API 调用方不需要知道哨兵。品类 `["*"]` = 全部品类（含以后新增）。
+  前端面板 `components/PermissionEditor.vue`；模块名/说明/模板由 `GET /api/permissions` 下发，
+  **新增模块只改 `permissions.py` 一处**，前端不用跟着改。
 
 ### 店铺管理模块（可选，`bridge/` + `/api/store/*`）
 
-- **准入**：`users.store_access`（管理员在「用户管理」逐个开通；管理员恒为 true）。未开通时前端隐藏入口、
+- **准入**：`users.store_access`（= 模块权限里的 `store`，管理员在「用户管理」→「权限」面板开通；管理员恒为 true）。
+  未开通时前端隐藏入口、
   `/api/store/*` 一律 403；关闭权限会**同时强制退出**该用户的店铺会话（释放被占用的 Temu 账号）。
 - **模型**：一用户一店铺（`temu_sessions`，`user_id` 主键），换店铺必须先退出；同一 Temu 账号全系统
   只允许一个活跃会话（`account_hash`，占用态含 `cooldown`）。
@@ -254,6 +265,47 @@ npx vue-tsc -b --force
   最多 3 次），重试**只发已存的 `request_body`**（`_resend_action` → `_send_action`），绝不重新
   `queryProduct` / `preIntercept`。调度器每 60 秒处理 1 条（`BATCH=1`），远超 `MIN_SUBMIT_INTERVAL`，
   不会自己撞自己的限流；可在系统设置用 `kefu_auto_retry_enabled` 关闭。
+
+## 资料读取规则
+
+按当前问题选资料，不因文件存在、可能有用或被索引链接就读取。
+
+- 不默认读取所有项目文件，也不默认全文读取选中的文件。定位到文件后，继续定位相关章节、条目、函数或配置项。
+- 优先使用已有有效信息；需要查找时按「索引或限定范围搜索 → 标题、符号或关键词 → 命中片段及必要上下文」的顺序读取。
+- 只有证据不足、存在冲突或需要核对依赖时才扩大范围；信息足够即停止。不得连续分段读取，变相遍历无关全文。
+- 全文读取仅用于短小且全部相关的文件、完整理解适用规则，或明确需要整份审查的任务；不得因此扩展为全目录或全项目读取。
+- 索引是条件路由，不是必读清单。历史、日志、依赖、产物和数据目录不默认读取；不读取密钥及无关私人数据。
+- 不为节省上下文跳过适用规则，也不因片段过窄而断章取义。已加载且仍有效的内容不重复读取。
+
+## 文档写入规则
+
+- 仅在任务允许且信息有实质变化时更新；只读任务不改记录。
+- 每类事实只设一个权威来源，其他位置使用简短摘要和链接。
+- 修改前读取目标部分及必要上下文，局部修改使用定点编辑；不得根据局部阅读覆盖整份文件。
+- 当前状态直接修订，有价值的旧过程归档；不反复追加矛盾快照，不保存完整聊天和操作流水账。
+- 区分事实、计划、建议、已确认决定与待核实事项；区分代码完成、测试通过、安装验证、用户验收和发布授权。
+- 命令已配置不等于执行成功，历史结果不等于当前证据，文档中的操作步骤不构成执行授权。
+- 使用清晰标题和项目内相对链接；核验日期注明对象与范围，不写入秘密或个人设备私有路径。
+
+## 文档地图
+
+各类事实的唯一权威位置（其余文件只放摘要与链接）：
+
+| 文件 | 保存什么 | 何时读/更新 |
+|---|---|---|
+| [`PROJECT_INDEX.md`](PROJECT_INDEX.md) | 任务 → 文件或章节的路由 | 需要定位时读；入口或职责变化时更新 |
+| [`README.md`](README.md) | 项目用途、基本使用方式、文档入口 | 了解或使用项目时读；实际能力变化时更新 |
+| [`NOW.md`](NOW.md) | 当前目标、进展、阻塞、下一步、证据入口 | 接续任务时读；状态实质变化时更新 |
+| [`docs/context/MAP.md`](docs/context/MAP.md) | 目录、端口、配置来源、数据位置、版本与部署位置的关系 | 定位修改或运行对象时读；映射变化时更新 |
+| [`docs/context/RUNBOOK.md`](docs/context/RUNBOOK.md) | 有依据的操作、前置条件、验证步骤、已知陷阱 | 执行对应操作前读；方法变化时更新 |
+| [`docs/context/DECISIONS.md`](docs/context/DECISIONS.md) | 已确认决策、理由、范围和来源 | 涉及相关选择时读；决策确认或替代时更新 |
+| [`docs/context/RISKS.md`](docs/context/RISKS.md) | 有证据的问题、风险、验证缺口、保护措施 | 任务涉及对应风险时读；证据或状态变化时更新 |
+| [`docs/context/history/README.md`](docs/context/history/README.md) | 有价值的历史记录索引 | 需要追溯时先搜索再读；发生必要归档时更新 |
+| [`DEPLOYMENT.md`](DEPLOYMENT.md) | 服务器部署、域名、容器、更新与备份 | 执行部署前读 |
+| [`CHANGELOG.md`](CHANGELOG.md) | 版本级变更明细 | 查某版本改了什么 |
+| [`bridge/README.md`](bridge/README.md) | bridge 相对上游的补丁清单 | 改 bridge 前读；改动后同步 |
+
+本文件自身保存长期规则与项目事实，不承载当前进展（那是 `NOW.md` 的职责）。
 
 ## 工作约定
 

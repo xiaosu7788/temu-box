@@ -1,20 +1,23 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
-import { ArrowDown, ArrowUp, CopyDocument, Download, RefreshRight } from '@element-plus/icons-vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
+import { CopyDocument, Download, RefreshRight } from '@element-plus/icons-vue'
 import type { UploadFile, UploadFiles, UploadUserFile } from 'element-plus'
 import { createTask, downloadUrl, getTask } from '../api'
-import { notifyError, notifySuccess } from '../feedback'
+import { confirmAction, notifyError, notifySuccess } from '../feedback'
 import type { TaskItem } from '../types'
 import CostRules from '../components/CostRules.vue'
 import FileUploadCard from '../components/FileUploadCard.vue'
 import CopyableText from '../components/CopyableText.vue'
 import { selectedCategoryCode as categoryCode, selectedRegionCode as regionCode } from '../regionState'
 
+const router = useRouter()
 const salesFiles = ref<UploadUserFile[]>([])
 const deliveryFiles = ref<UploadUserFile[]>([])
 const task = ref<TaskItem | null>(null)
 const submitting = ref(false)
-const showLogs = ref(true)
+const logOpen = ref<string[]>([])
+const logBody = ref<HTMLElement | null>(null)
 let pollTimer: number | undefined
 
 const canSubmit = computed(() => salesFiles.value.length === 1 && deliveryFiles.value.length === 1)
@@ -43,6 +46,12 @@ async function submit() {
   const sales = rawFile(salesFiles.value)
   const delivery = rawFile(deliveryFiles.value)
   if (!sales || !delivery) return
+  // 提交前说清楚用的哪套配置：区域/品类选错会算出一整张废表，代价很高
+  const ok = await confirmAction(
+    `即将开始计算：\n\n区域：${regionCode.value || '未选择'}\n品类：${categoryCode.value || '未选择'}\n销售订单：${sales.name}\n派送订单：${delivery.name}\n\n计算在后台执行，完成后可下载结果。`,
+    '确认开始计算',
+  )
+  if (!ok) return
   submitting.value = true
   const form = new FormData()
   form.append('sales', sales)
@@ -82,6 +91,26 @@ function reset() {
   task.value = null
 }
 
+// 任务在后台跑完就跳到「处理记录」——用户最关心的不是日志，而是结果在哪下载
+watch(
+  () => task.value?.status,
+  (status, previous) => {
+    if (status === 'completed' && previous && previous !== status) {
+      notifySuccess('计算完成，结果已保存到「处理记录」')
+    }
+  },
+)
+
+// 日志新增时自动滚到底，不用手动拖
+watch(
+  () => task.value?.logs?.length,
+  async () => {
+    if (!logOpen.value.includes('logs')) return
+    await nextTick()
+    if (logBody.value) logBody.value.scrollTop = logBody.value.scrollHeight
+  },
+)
+
 onBeforeUnmount(() => pollTimer && window.clearInterval(pollTimer))
 </script>
 
@@ -97,12 +126,31 @@ onBeforeUnmount(() => pollTimer && window.clearInterval(pollTimer))
       <el-button :icon="RefreshRight" @click="reset">重置</el-button>
     </div>
 
-    <div class="upload-grid">
+    <!-- 步骤引导：让「还差什么才能开始」一眼可见 -->
+    <ol class="order-steps">
+      <li class="order-step" :class="{ done: salesFiles.length > 0 }">
+        <span class="order-step__index">{{ salesFiles.length ? '✓' : '1' }}</span>
+        <span class="order-step__copy"><strong>上传销售订单</strong><small>Temu 导出的销售订单表</small></span>
+      </li>
+      <li class="order-step__line" aria-hidden="true" />
+      <li class="order-step" :class="{ done: deliveryFiles.length > 0 }">
+        <span class="order-step__index">{{ deliveryFiles.length ? '✓' : '2' }}</span>
+        <span class="order-step__copy"><strong>上传派送订单</strong><small>物流或平台导出的派送表</small></span>
+      </li>
+      <li class="order-step__line" aria-hidden="true" />
+      <li class="order-step" :class="{ done: task && task.status === 'completed' }">
+        <span class="order-step__index">3</span>
+        <span class="order-step__copy"><strong>开始计算</strong><small>后台排队执行</small></span>
+      </li>
+    </ol>
+
+    <div class="upload-grid upload-grid--pair">
       <FileUploadCard
         v-model="salesFiles"
         step="01"
         title="销售订单"
         subtitle="由 Temu 平台导出的销售订单表"
+        compact
         :disabled="submitting || !!isActive"
         @change="salesChanged"
       />
@@ -111,12 +159,16 @@ onBeforeUnmount(() => pollTimer && window.clearInterval(pollTimer))
         step="02"
         title="派送订单"
         subtitle="由物流或 Temu 平台导出的派送订单表"
+        compact
         :disabled="submitting || !!isActive"
         @change="deliveryChanged"
       />
     </div>
 
-    <div class="action-row">
+    <div class="action-row order-submit-row">
+      <span v-if="!canSubmit" class="order-submit-hint">两个文件都上传后可开始计算</span>
+      <span v-else-if="!regionCode" class="order-submit-hint">请先在顶部选择业务区域</span>
+      <span v-else class="order-submit-hint is-ready">已就绪，可以开始计算</span>
       <el-button type="primary" size="large" :disabled="!canSubmit || !!isActive || !regionCode" :loading="submitting" @click="submit">
         开始计算
       </el-button>
@@ -146,28 +198,71 @@ onBeforeUnmount(() => pollTimer && window.clearInterval(pollTimer))
       <div><span>缺价格 SKU</span><strong>{{ task.stats.missing_skus?.length || 0 }}</strong></div>
     </div>
 
-    <div class="modern-log-window">
-      <div class="modern-log-header">
-        <div class="modern-log-dots">
-          <span class="dot-red" />
-          <span class="dot-yellow" />
-          <span class="dot-green" />
-          <span class="modern-log-title">任务执行日志</span>
+    <el-collapse v-model="logOpen" class="task-log-collapse">
+      <el-collapse-item name="logs">
+        <template #title>
+          <div class="task-log-title">
+            <span class="task-log-label">执行日志</span>
+            <span v-if="isActive" class="task-log-live">实时更新中</span>
+            <span v-else class="task-log-count">{{ task.logs?.length || 0 }} 条</span>
+          </div>
+        </template>
+        <div class="task-log-tools">
+          <el-button text size="small" :icon="CopyDocument" @click="copyAllLogs">复制全部</el-button>
         </div>
-        <div class="modern-log-tools">
-          <el-button text size="small" :icon="CopyDocument" @click="copyAllLogs">复制日志</el-button>
-          <el-button text size="small" :icon="showLogs ? ArrowUp : ArrowDown" @click="showLogs = !showLogs">
-            {{ showLogs ? '收起' : '展开' }}
-          </el-button>
+        <div ref="logBody" class="task-log-body" aria-live="polite">
+          <div v-for="(line, index) in task.logs" :key="`${index}-${line}`" class="task-log-row">
+            <span class="task-log-index">{{ String(index + 1).padStart(2, '0') }}</span>
+            <span>{{ line }}</span>
+          </div>
+          <div v-if="!task.logs?.length" class="task-log-empty">暂无日志</div>
         </div>
-      </div>
-      <div v-show="showLogs" class="modern-log-content" aria-live="polite">
-        <div v-for="line in task.logs" :key="line" class="log-row">{{ line }}</div>
-      </div>
-    </div>
+      </el-collapse-item>
+    </el-collapse>
 
-    <div v-if="task.download_ready" class="action-row left">
+    <div v-if="task.download_ready" class="task-result-actions">
       <el-button type="success" :icon="Download" tag="a" :href="downloadUrl(task.id)">下载汇总表</el-button>
+      <el-button plain @click="router.push('/tasks')">查看全部处理记录</el-button>
     </div>
   </section>
 </template>
+
+<style scoped>
+/* 只有两个文件时用两列，别留一个空列把卡片挤窄 */
+.upload-grid--pair { grid-template-columns: repeat(2, minmax(0, 1fr)); min-width: 0; }
+.order-steps { display: flex; align-items: center; gap: 10px; margin: 0 0 18px; padding: 0; list-style: none; }
+.order-step { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.order-step__index {
+  width: 26px; height: 26px; display: grid; place-items: center; flex: 0 0 26px;
+  color: var(--text-muted); background: var(--surface-subtle); border: 1px solid var(--border);
+  border-radius: 50%; font-size: 12px; font-weight: 600; transition: all .15s ease;
+}
+.order-step.done .order-step__index { color: #fff; background: var(--success); border-color: var(--success); }
+.order-step__copy { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.order-step__copy strong { font-size: 13px; color: var(--text-regular); font-weight: 600; }
+.order-step.done .order-step__copy strong { color: var(--text-strong); }
+.order-step__copy small { font-size: 12px; color: var(--text-placeholder); }
+.order-step__line { flex: 1 1 auto; min-width: 18px; height: 1px; background: var(--border); }
+
+.order-submit-row { align-items: center; justify-content: flex-end; gap: 12px; }
+.order-submit-hint { font-size: 12px; color: var(--text-placeholder); }
+.order-submit-hint.is-ready { color: var(--success); }
+
+@media (max-width: 720px) {
+  .order-steps { flex-direction: column; align-items: stretch; gap: 8px; }
+  .order-step__line { width: 1px; height: 10px; min-width: 0; margin-left: 13px; flex: 0 0 10px; }
+  .order-submit-row { flex-direction: column-reverse; align-items: stretch; }
+}
+
+.task-log-collapse { margin-top: 18px; }
+.task-log-title { display: flex; align-items: center; gap: 10px; }
+.task-log-label { font-size: 13px; font-weight: 600; color: var(--text-regular); }
+.task-log-live { font-size: 12px; color: var(--success); }
+.task-log-count { font-size: 12px; color: var(--text-placeholder); }
+.task-log-tools { display: flex; justify-content: flex-end; margin-bottom: 6px; }
+.task-log-body { max-height: 220px; overflow-y: auto; padding: 10px 12px; background: #111821; border-radius: 6px; font: 12px/1.8 Consolas, monospace; }
+.task-log-row { display: flex; gap: 10px; color: #d7dde7; }
+.task-log-index { flex: 0 0 20px; color: #667085; user-select: none; }
+.task-log-empty { color: #667085; }
+.task-result-actions { margin-top: 18px; display: flex; flex-wrap: wrap; gap: 10px; }
+</style>

@@ -9,9 +9,10 @@ const settings = ref<AppSettings | null>(null)
 const loading = ref(false)
 const loadError = ref('')
 
-// 读取并持久化用户的折叠状态
+// 读取并持久化用户的折叠状态；默认【收起】——首页优先露出操作区，规则按需展开
 const STORAGE_KEY = 'temubox:cost_rules_collapsed'
-const collapsed = ref<boolean>(localStorage.getItem(STORAGE_KEY) === 'true')
+const storedCollapsed = localStorage.getItem(STORAGE_KEY)
+const collapsed = ref<boolean>(storedCollapsed === null ? true : storedCollapsed === 'true')
 
 function toggleCollapse() {
   collapsed.value = !collapsed.value

@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { Delete, Edit, Goods, Plus, Refresh } from '@element-plus/icons-vue'
+import { Delete, Edit, Goods, MoreFilled, Plus, Refresh } from '@element-plus/icons-vue'
 import { useRouter } from 'vue-router'
 import { createAdminCategory, deleteAdminCategory, getAdminCategories, getAdminRegions, getInventoryCategories, updateAdminCategory } from '../api'
 import { confirmAction, notifyError, notifySuccess } from '../feedback'
 import type { CategorySummary, CategoryTemplateType, InventoryCategory, RegionSummary, TemplateTypeInfo } from '../types'
+import AdminPageHeader from '../components/AdminPageHeader.vue'
 
 const router = useRouter()
 const categories = ref<CategorySummary[]>([])
@@ -174,6 +175,11 @@ async function toggleEnabled(category: CategorySummary) {
   }
 }
 
+function handleRowCommand(command: string, category: CategorySummary) {
+  if (command === 'toggle') void toggleEnabled(category)
+  if (command === 'delete') void remove(category)
+}
+
 async function remove(category: CategorySummary) {
   if (!await confirmAction(`确认删除品类“${category.name}”？其参数配置和减半名单将一并删除。`, '删除品类')) return
   try {
@@ -200,26 +206,39 @@ onMounted(load)
 <template>
   <div class="admin-page admin-categories-page">
     <section class="section-band">
-      <div class="section-heading">
-        <div class="subpage-title"><div><h2>品类管理</h2><p>按品类配置不同的成本参数模版，参数在「成本参数」页按品类维护</p></div></div>
-        <div class="admin-settings-actions"><el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button><el-button type="primary" :icon="Plus" @click="openCreate">新增品类</el-button></div>
-      </div>
+      <AdminPageHeader title="品类管理" description="按品类配置不同的成本参数模版，参数在「成本参数」页按品类维护">
+        <template #actions>
+          <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
+          <el-button type="primary" :icon="Plus" @click="openCreate">新增品类</el-button>
+        </template>
+      </AdminPageHeader>
 
       <el-table :data="categories" v-loading="loading" stripe>
-        <el-table-column prop="name" label="品类" min-width="120" />
-        <el-table-column prop="code" label="代码" width="90" />
-        <el-table-column label="模版类型" min-width="180"><template #default="scope">{{ templateTypeLabel(scope.row) }}</template></el-table-column>
-        <el-table-column label="开放区域" min-width="150"><template #default="scope">{{ allowedRegionsLabel(scope.row) }}</template></el-table-column>
+        <el-table-column prop="name" label="品类" min-width="110" />
+        <el-table-column prop="code" label="代码" width="80" />
+        <el-table-column label="模版类型" min-width="150"><template #default="scope">{{ templateTypeLabel(scope.row) }}</template></el-table-column>
+        <el-table-column label="开放区域" min-width="140"><template #default="scope">{{ allowedRegionsLabel(scope.row) }}</template></el-table-column>
         <el-table-column prop="sort_order" label="排序" width="70" />
-        <el-table-column label="状态" width="110"><template #default="scope"><el-tag :type="scope.row.enabled ? 'success' : 'info'">{{ scope.row.enabled ? '启用' : '停用' }}</el-tag></template></el-table-column>
-        <el-table-column label="默认品类" width="120"><template #default="scope"><el-tag v-if="scope.row.is_default" type="primary">默认</el-tag></template></el-table-column>
-        <el-table-column label="库存类目" width="130"><template #default="scope">{{ inventoryCategoryLabel(scope.row.inventory_category) }}</template></el-table-column>
-        <el-table-column label="操作" min-width="330" align="right">
+        <el-table-column label="状态" width="100"><template #default="scope"><el-tag :type="scope.row.enabled ? 'success' : 'info'">{{ scope.row.enabled ? '启用' : '停用' }}</el-tag></template></el-table-column>
+        <el-table-column label="默认品类" width="110"><template #default="scope"><el-tag v-if="scope.row.is_default" type="primary">默认</el-tag></template></el-table-column>
+        <el-table-column label="库存类目" min-width="120"><template #default="scope">{{ inventoryCategoryLabel(scope.row.inventory_category) }}</template></el-table-column>
+        <el-table-column label="操作" width="140" align="right">
           <template #default="scope">
-            <el-button link type="primary" :icon="Edit" @click="openEdit(scope.row)">编辑</el-button>
-            <el-button link type="primary" @click="editParameters(scope.row)">配置参数</el-button>
-            <el-button link :type="scope.row.enabled ? 'warning' : 'success'" :disabled="scope.row.is_default" @click="toggleEnabled(scope.row)">{{ scope.row.enabled ? '停用' : '启用' }}</el-button>
-            <el-button link type="danger" :icon="Delete" :disabled="scope.row.is_default" @click="remove(scope.row)">删除</el-button>
+            <div class="admin-row-actions">
+              <el-button link type="primary" :icon="Edit" @click="openEdit(scope.row)">编辑</el-button>
+              <el-button link type="primary" @click="editParameters(scope.row)">参数</el-button>
+              <el-dropdown trigger="click" @command="(command: string) => handleRowCommand(command, scope.row)">
+                <el-button link :icon="MoreFilled" aria-label="更多操作" />
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item command="toggle" :disabled="scope.row.is_default">
+                      {{ scope.row.enabled ? '停用品类' : '启用品类' }}
+                    </el-dropdown-item>
+                    <el-dropdown-item command="delete" :icon="Delete" divided :disabled="scope.row.is_default">删除品类</el-dropdown-item>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
+            </div>
           </template>
         </el-table-column>
       </el-table>

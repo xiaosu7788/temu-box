@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { Delete, Download, Refresh } from '@element-plus/icons-vue'
+import { CircleCheck, CircleClose, Clock, Delete, Document, Download, Refresh } from '@element-plus/icons-vue'
 import { activityDownloadUrl, deleteActivityTask, deleteTask, downloadUrl, getMyActivityTasks, getTasks } from '../api'
 import { confirmAction, notifyError, notifySuccess } from '../feedback'
 import type { ActivityTaskItem, TaskItem } from '../types'
@@ -62,7 +62,36 @@ function statusText(status: string) {
 function statusType(status: string) {
   if (status === 'completed') return 'success'
   if (status === 'failed') return 'danger'
+  if (status === 'queued') return 'info'
+  if (status === 'preparing') return 'warning'
   return 'primary'
+}
+
+function formatTime(value: string) {
+  if (!value) return '-'
+  const date = new Date(value)
+  if (!Number.isFinite(date.getTime())) return value
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${date.getMonth() + 1}/${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+type QuickFilter = 'all' | 'active' | 'completed' | 'failed'
+const quickFilter = ref<QuickFilter>('all')
+function matchesQuick(status: string) {
+  if (quickFilter.value === 'active') return ['preparing', 'queued', 'running'].includes(status)
+  if (quickFilter.value === 'completed') return status === 'completed'
+  if (quickFilter.value === 'failed') return status === 'failed'
+  return true
+}
+const shownItems = computed(() => historyItems.value.filter((item) => matchesQuick(item.status)))
+const historyStats = computed(() => ({
+  total: historyItems.value.length,
+  active: historyItems.value.filter((i) => ['preparing', 'queued', 'running'].includes(i.status)).length,
+  completed: historyItems.value.filter((i) => i.status === 'completed').length,
+  failed: historyItems.value.filter((i) => i.status === 'failed').length,
+}))
+function applyQuick(key: QuickFilter) {
+  quickFilter.value = quickFilter.value === key ? 'all' : key
 }
 
 async function load() {
@@ -106,8 +135,30 @@ onMounted(load)
       <div><h2>处理记录</h2><p>共 {{ historyItems.length }} 个任务</p></div>
       <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
     </div>
-    <el-table v-loading="loading" :data="historyItems" stripe>
-      <el-table-column prop="createdAt" label="创建时间" width="180" />
+
+    <div class="admin-stat-grid history-stat-grid">
+      <button type="button" class="admin-stat-card" :class="{ active: quickFilter === 'all' }" @click="applyQuick('all')">
+        <span class="admin-stat-card__icon is-blue"><el-icon><Document /></el-icon></span>
+        <span class="admin-stat-card__body"><strong class="admin-stat-card__value">{{ historyStats.total }}</strong><span class="admin-stat-card__label">全部任务</span></span>
+      </button>
+      <button type="button" class="admin-stat-card" :class="{ active: quickFilter === 'active' }" @click="applyQuick('active')">
+        <span class="admin-stat-card__icon is-orange"><el-icon><Clock /></el-icon></span>
+        <span class="admin-stat-card__body"><strong class="admin-stat-card__value">{{ historyStats.active }}</strong><span class="admin-stat-card__label">进行中</span></span>
+      </button>
+      <button type="button" class="admin-stat-card" :class="{ active: quickFilter === 'completed' }" @click="applyQuick('completed')">
+        <span class="admin-stat-card__icon is-green"><el-icon><CircleCheck /></el-icon></span>
+        <span class="admin-stat-card__body"><strong class="admin-stat-card__value">{{ historyStats.completed }}</strong><span class="admin-stat-card__label">已完成</span></span>
+      </button>
+      <button type="button" class="admin-stat-card" :class="{ active: quickFilter === 'failed' }" @click="applyQuick('failed')">
+        <span class="admin-stat-card__icon is-red"><el-icon><CircleClose /></el-icon></span>
+        <span class="admin-stat-card__body"><strong class="admin-stat-card__value">{{ historyStats.failed }}</strong><span class="admin-stat-card__label">失败</span></span>
+      </button>
+    </div>
+
+    <el-table v-loading="loading" :data="shownItems" stripe>
+      <el-table-column label="创建时间" width="120">
+        <template #default="scope"><span class="mono">{{ formatTime(scope.row.createdAt) }}</span></template>
+      </el-table-column>
       <el-table-column label="任务类型" width="125">
         <template #default="scope"><el-tag :type="scope.row.kind === 'order' ? 'primary' : 'warning'" effect="plain">{{ scope.row.taskType }}</el-tag></template>
       </el-table-column>
@@ -136,7 +187,7 @@ onMounted(load)
         </template>
       </el-table-column>
     </el-table>
-    <el-empty v-if="!loading && !historyItems.length" description="暂无任务记录">
+    <el-empty v-if="!loading && !shownItems.length" description="暂无任务记录">
       <el-button type="primary" @click="$router.push('/orders')">前往创建订单计算</el-button>
     </el-empty>
   </section>

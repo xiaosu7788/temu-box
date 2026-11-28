@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
-import { Delete, Download, Refresh } from '@element-plus/icons-vue'
+import { computed, onMounted, ref } from 'vue'
+import { CircleCheck, CircleClose, Clock, Delete, Document, Download, Refresh, User as UserIcon } from '@element-plus/icons-vue'
 import { adminActivityDownloadUrl, adminDownloadUrl, deleteAdminActivityTask, deleteAdminTask, getAdminActivityTasks, getAdminTasks } from '../api'
 import { confirmAction, notifyError, notifySuccess } from '../feedback'
 import type { ActivityTaskItem, TaskItem } from '../types'
+import AdminPageHeader from '../components/AdminPageHeader.vue'
 
 const orderTasks = ref<TaskItem[]>([])
 const activityTasks = ref<ActivityTaskItem[]>([])
@@ -28,7 +29,37 @@ function statusText(status: string) {
 function statusType(status: string) {
   if (status === 'completed') return 'success'
   if (status === 'failed') return 'danger'
+  if (status === 'queued') return 'info'
+  if (status === 'preparing') return 'warning'
   return 'primary'
+}
+
+type TaskLike = { status: string }
+const statusQuickFilter = ref<'all' | 'active' | 'completed' | 'failed'>('all')
+
+function matchesQuick(status: string) {
+  if (statusQuickFilter.value === 'active') return ['preparing', 'queued', 'running'].includes(status)
+  if (statusQuickFilter.value === 'completed') return status === 'completed'
+  if (statusQuickFilter.value === 'failed') return status === 'failed'
+  return true
+}
+
+/** 两类任务共享同一个状态维度，指标卡统计的是两类任务的总和 */
+const taskStats = computed(() => {
+  const all: TaskLike[] = [...orderTasks.value, ...activityTasks.value]
+  return {
+    total: all.length,
+    active: all.filter((t) => ['preparing', 'queued', 'running'].includes(t.status)).length,
+    completed: all.filter((t) => t.status === 'completed').length,
+    failed: all.filter((t) => t.status === 'failed').length,
+  }
+})
+
+const shownOrderTasks = computed(() => orderTasks.value.filter((t) => matchesQuick(t.status)))
+const shownActivityTasks = computed(() => activityTasks.value.filter((t) => matchesQuick(t.status)))
+
+function applyQuick(key: typeof statusQuickFilter.value) {
+  statusQuickFilter.value = statusQuickFilter.value === key ? 'all' : key
 }
 
 async function removeOrderTask(task: TaskItem) {
@@ -69,15 +100,42 @@ onMounted(load)
 <template>
   <div class="admin-page admin-tasks-page">
     <section class="section-band">
-      <div class="section-heading">
-        <div class="subpage-title"><div><h2>任务记录</h2><p>查看所有用户的订单计算和批量报名活动任务</p></div></div>
-        <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
+      <AdminPageHeader title="任务记录" description="查看所有用户的订单计算和批量报名活动任务">
+        <template #actions>
+          <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
+        </template>
+      </AdminPageHeader>
+
+      <div class="admin-stat-grid">
+        <button type="button" class="admin-stat-card" :class="{ active: statusQuickFilter === 'all' }" @click="applyQuick('all')">
+          <span class="admin-stat-card__icon is-blue"><el-icon><Document /></el-icon></span>
+          <span class="admin-stat-card__body"><strong class="admin-stat-card__value">{{ taskStats.total }}</strong><span class="admin-stat-card__label">全部任务</span></span>
+        </button>
+        <button type="button" class="admin-stat-card" :class="{ active: statusQuickFilter === 'active' }" @click="applyQuick('active')">
+          <span class="admin-stat-card__icon is-orange"><el-icon><Clock /></el-icon></span>
+          <span class="admin-stat-card__body"><strong class="admin-stat-card__value">{{ taskStats.active }}</strong><span class="admin-stat-card__label">进行中</span></span>
+        </button>
+        <button type="button" class="admin-stat-card" :class="{ active: statusQuickFilter === 'completed' }" @click="applyQuick('completed')">
+          <span class="admin-stat-card__icon is-green"><el-icon><CircleCheck /></el-icon></span>
+          <span class="admin-stat-card__body"><strong class="admin-stat-card__value">{{ taskStats.completed }}</strong><span class="admin-stat-card__label">已完成</span></span>
+        </button>
+        <button type="button" class="admin-stat-card" :class="{ active: statusQuickFilter === 'failed' }" @click="applyQuick('failed')">
+          <span class="admin-stat-card__icon is-red"><el-icon><CircleClose /></el-icon></span>
+          <span class="admin-stat-card__body"><strong class="admin-stat-card__value">{{ taskStats.failed }}</strong><span class="admin-stat-card__label">失败</span></span>
+        </button>
       </div>
+
       <el-tabs>
         <el-tab-pane label="订单计算任务">
-          <el-table v-loading="loading" :data="orderTasks" stripe>
-            <el-table-column prop="owner_name" label="用户" min-width="130" />
-            <el-table-column prop="owner_username" label="用户名" min-width="140" />
+          <el-table v-loading="loading" :data="shownOrderTasks" stripe>
+            <el-table-column label="用户" min-width="180">
+              <template #default="scope">
+                <div class="task-owner">
+                  <span class="task-owner__avatar">{{ [...(scope.row.owner_name || scope.row.owner_username || '?')][0]?.toUpperCase() }}</span>
+                  <span class="task-owner__copy"><strong>{{ scope.row.owner_name || '—' }}</strong><small>{{ scope.row.owner_username || '—' }}</small></span>
+                </div>
+              </template>
+            </el-table-column>
             <el-table-column prop="created_at" label="创建时间" width="180" />
             <el-table-column prop="region_name" label="区域" width="110" />
             <el-table-column label="任务编号" min-width="190"><template #default="scope"><span class="mono">{{ scope.row.id }}</span></template></el-table-column>
@@ -86,12 +144,18 @@ onMounted(load)
             <el-table-column label="结果" width="90"><template #default="scope"><el-button v-if="scope.row.download_ready" type="success" link :icon="Download" tag="a" :href="adminDownloadUrl(scope.row.id)">下载</el-button><span v-else>-</span></template></el-table-column>
             <el-table-column label="操作" width="110" fixed="right"><template #default="scope"><el-button v-if="!['preparing', 'queued', 'running'].includes(scope.row.status)" link type="danger" :icon="Delete" :loading="deleting === `order:${scope.row.id}`" @click="removeOrderTask(scope.row)">删除</el-button><span v-else class="table-muted">处理中</span></template></el-table-column>
           </el-table>
-          <el-empty v-if="!loading && !orderTasks.length" description="暂无订单计算任务" />
+          <el-empty v-if="!loading && !shownOrderTasks.length" :description="statusQuickFilter === 'all' ? '暂无订单计算任务' : '当前筛选下没有订单计算任务'" />
         </el-tab-pane>
         <el-tab-pane label="批量报名活动任务">
-          <el-table v-loading="loading" :data="activityTasks" stripe>
-            <el-table-column prop="owner_name" label="用户" min-width="130" />
-            <el-table-column prop="owner_username" label="用户名" min-width="140" />
+          <el-table v-loading="loading" :data="shownActivityTasks" stripe>
+            <el-table-column label="用户" min-width="180">
+              <template #default="scope">
+                <div class="task-owner">
+                  <span class="task-owner__avatar">{{ [...(scope.row.owner_name || scope.row.owner_username || '?')][0]?.toUpperCase() }}</span>
+                  <span class="task-owner__copy"><strong>{{ scope.row.owner_name || '—' }}</strong><small>{{ scope.row.owner_username || '—' }}</small></span>
+                </div>
+              </template>
+            </el-table-column>
             <el-table-column prop="created_at" label="创建时间" width="180" />
             <el-table-column prop="region_name" label="区域" width="110" />
             <el-table-column prop="filename" label="文件名" min-width="190" />
@@ -100,9 +164,17 @@ onMounted(load)
             <el-table-column label="结果" width="90"><template #default="scope"><el-button v-if="scope.row.download_ready" type="success" link :icon="Download" tag="a" :href="adminActivityDownloadUrl(scope.row.id)">下载</el-button><span v-else>-</span></template></el-table-column>
             <el-table-column label="操作" width="110" fixed="right"><template #default="scope"><el-button v-if="!['queued', 'running'].includes(scope.row.status)" link type="danger" :icon="Delete" :loading="deleting === `activity:${scope.row.id}`" @click="removeActivityTask(scope.row)">删除</el-button><span v-else class="table-muted">处理中</span></template></el-table-column>
           </el-table>
-          <el-empty v-if="!loading && !activityTasks.length" description="暂无报名活动任务" />
+          <el-empty v-if="!loading && !shownActivityTasks.length" :description="statusQuickFilter === 'all' ? '暂无报名活动任务' : '当前筛选下没有报名活动任务'" />
         </el-tab-pane>
       </el-tabs>
     </section>
   </div>
 </template>
+
+<style scoped>
+.task-owner { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.task-owner__avatar { width: 32px; height: 32px; display: grid; place-items: center; flex: 0 0 32px; color: var(--primary); background: #eff4ff; border-radius: 50%; font-size: 13px; font-weight: 600; }
+.task-owner__copy { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.task-owner__copy strong { color: var(--text-strong); font-size: 13px; font-weight: 600; }
+.task-owner__copy small { color: var(--text-muted); font-size: 12px; }
+</style>

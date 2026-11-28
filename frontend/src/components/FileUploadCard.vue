@@ -11,12 +11,15 @@ const props = withDefaults(
     subtitle?: string
     accept?: string
     disabled?: boolean
+    /** 外部已经有步骤引导时，隐藏卡片自带的标题行，避免重复 */
+    compact?: boolean
   }>(),
   {
     step: '',
     subtitle: '',
     accept: '.xlsx,.xlsm',
     disabled: false,
+    compact: false,
   },
 )
 
@@ -58,7 +61,7 @@ function triggerReselect(event: Event) {
 
 <template>
   <div class="file-upload-card-wrapper" :class="{ 'has-file': hasFile, 'is-disabled': disabled }">
-    <div class="card-header-bar">
+    <div v-if="!compact" class="card-header-bar">
       <div class="upload-title">
         <span v-if="step" class="step-badge">{{ step }}</span>
         <strong>{{ title }}</strong>

@@ -3,8 +3,9 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { Delete, Plus, Refresh, Select } from '@element-plus/icons-vue'
 import { errorMessage, getAdminCategories, getAdminRegions, getAdminSettings, saveAdminSettings } from '../api'
-import { notifyError, notifySuccess } from '../feedback'
+import { confirmAction, notifyError, notifySuccess } from '../feedback'
 import type { ActivityIdType, AppSettings, CategorySummary, RegionSummary } from '../types'
+import AdminPageHeader from '../components/AdminPageHeader.vue'
 
 const route = useRoute()
 const loading = ref(false)
@@ -37,6 +38,11 @@ const settings = reactive<AppSettings>({
     },
   },
 })
+const baseline = ref('')
+const lastScope = ref({ region: '', category: '' })
+/** 保存按钮必须反映「有没有改动」：原来一直亮着，管理员不知道自己改没改过 */
+const dirty = computed(() => loaded.value && JSON.stringify(settings) !== baseline.value)
+
 const orderTypes = computed(() => Object.keys(settings.order.headcost))
 const setTypes = computed(() => Object.keys(settings.activity.set_prices).sort((left, right) => Number(left) - Number(right)))
 const currentCategory = computed(() => categories.value.find((item) => item.code === categoryCode.value))
@@ -48,6 +54,8 @@ async function load() {
   loaded.value = false
   try {
     Object.assign(settings, await getAdminSettings(regionCode.value, categoryCode.value))
+    baseline.value = JSON.stringify(settings)
+    lastScope.value = { region: regionCode.value, category: categoryCode.value }
     loaded.value = true
   } catch (error) {
     loadError.value = errorMessage(error)
@@ -60,6 +68,7 @@ async function save() {
   saving.value = true
   try {
     Object.assign(settings, await saveAdminSettings(settings, regionCode.value, categoryCode.value))
+    baseline.value = JSON.stringify(settings)
     notifySuccess('成本参数已保存')
   } catch (error) {
     notifyError(error)
@@ -84,6 +93,18 @@ function removeIdProfitRule(index: number) {
   settings.activity.id_profit_rules.splice(index, 1)
 }
 
+/** 切换区域/品类会重新拉参数，未保存的改动要确认，避免静默丢失 */
+async function onScopeChange() {
+  const next = { region: regionCode.value, category: categoryCode.value }
+  if (dirty.value && !await confirmAction('当前参数有未保存的修改，切换区域或品类后会丢失。确定切换吗？', '未保存的修改')) {
+    regionCode.value = lastScope.value.region
+    categoryCode.value = lastScope.value.category
+    return
+  }
+  lastScope.value = next
+  await load()
+}
+
 async function bootstrap() {
   try {
     const [regionItems, categoryPage] = await Promise.all([getAdminRegions(), getAdminCategories()])
@@ -105,18 +126,21 @@ onMounted(bootstrap)
 <template>
   <div class="admin-page admin-settings-page">
     <section class="section-band">
-      <div class="section-heading">
-        <div class="subpage-title"><div><h2>成本参数</h2><p>参数保存后，后续新任务立即生效</p></div></div>
-        <div class="admin-settings-actions">
-          <el-select v-model="regionCode" class="admin-region-select" placeholder="选择区域" @change="load"><el-option v-for="region in regions" :key="region.code" :label="region.name" :value="region.code" /></el-select>
-          <el-select v-model="categoryCode" class="admin-region-select" placeholder="选择品类" @change="load">
+      <AdminPageHeader title="成本参数" description="参数保存后，后续新任务立即生效">
+        <template #actions>
+          <el-select v-model="regionCode" class="admin-region-select" placeholder="选择区域" @change="onScopeChange">
+            <el-option v-for="region in regions" :key="region.code" :label="region.name" :value="region.code" />
+          </el-select>
+          <el-select v-model="categoryCode" class="admin-region-select" placeholder="选择品类" @change="onScopeChange">
             <el-option v-for="category in categories" :key="category.code" :label="category.name" :value="category.code">
               <span>{{ category.name }}</span><small style="float: right; color: var(--el-text-color-secondary); font-size: 12px;">{{ category.template_label }}</small>
             </el-option>
           </el-select>
-          <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button><el-button type="primary" :icon="Select" :loading="saving" :disabled="!loaded" @click="save">保存全部参数</el-button>
-        </div>
-      </div>
+          <el-button :icon="Refresh" :loading="loading" @click="onScopeChange">刷新</el-button>
+          <el-tag v-if="dirty" type="warning" size="small" effect="plain">有未保存修改</el-tag>
+          <el-button type="primary" :icon="Select" :loading="saving" :disabled="!loaded || !dirty" @click="save">保存全部参数</el-button>
+        </template>
+      </AdminPageHeader>
 
       <el-alert v-if="currentCategory && currentCategory.template_type !== 'set_based'" type="info" :closable="false" show-icon class="settings-template-alert" :title="`当前品类「${currentCategory.name}」为${currentCategory.template_label}，表单档位已按品类模版显示`" :description="currentCategory.template_type === 'no_set' ? '该品类仅单品档位：订单头程为统一单价，活动价只按单品底价计算。' : `自定义套装档位：${currentCategory.set_types.map((item) => `${item}件套`).join('、')}。`" />
       <el-skeleton v-if="!loaded && !loadError" :rows="8" animated />

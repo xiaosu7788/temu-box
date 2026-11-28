@@ -6,7 +6,20 @@ Temu-Box 是用于 Temu 订单成本计算、库存管理和批量报名活动�
 
 - 前端：Vue 3、TypeScript、Vite、Element Plus
 - 后端：FastAPI、SQLAlchemy、Alembic、openpyxl
-- 数据库：PostgreSQL
+- 数据库：本地默认 SQLite（`data/temubox.db`），生产用 PostgreSQL（Docker Compose）
+
+## 文档入口
+
+按需要取用，不必全读：
+
+- [AGENTS.md](AGENTS.md) —— 项目规则、目录职责、核心业务逻辑约束（**改动前先看对应章节**）
+- [PROJECT_INDEX.md](PROJECT_INDEX.md) —— 按任务找该读哪个文件
+- [NOW.md](NOW.md) —— 当前进展、阻塞与下一步
+- [docs/context/RUNBOOK.md](docs/context/RUNBOOK.md) —— 本地启动、验证、故障排查
+- [docs/context/MAP.md](docs/context/MAP.md) —— 端口、配置来源、数据位置
+- [docs/context/DECISIONS.md](docs/context/DECISIONS.md) / [RISKS.md](docs/context/RISKS.md) —— 已确认决策、已知风险
+- [DEPLOYMENT.md](DEPLOYMENT.md) —— 服务器部署、域名、更新与备份
+- [CHANGELOG.md](CHANGELOG.md) —— 每个版本改了什么
 - 部署：Docker Compose、Nginx
 
 ## 功能
@@ -73,12 +86,21 @@ cd ..
 运行开发环境：
 
 ```powershell
+# 一次启动前后端
 pwsh -ExecutionPolicy Bypass -File .\scripts\dev.ps1
+
+# 或分别启动（店铺管理需要 bridge，dev.ps1 不含它）
+.\scripts\dev-bridge-local.ps1     # bridge，8898
+.\scripts\dev-backend-local.ps1    # 后端，8089（可选 -Port 换端口）
+cd frontend; npm run dev           # 前端，5173
 ```
 
 - 前端：`http://127.0.0.1:5173`
 - API：`http://127.0.0.1:8089`
 - API 文档：`http://127.0.0.1:8089/api/docs`
+
+启动脚本都会读根部 `.env` 注入环境变量。具体的前置条件、验证方式和已知陷阱见
+[docs/context/RUNBOOK.md](docs/context/RUNBOOK.md)。
 
 ## 数据说明
 

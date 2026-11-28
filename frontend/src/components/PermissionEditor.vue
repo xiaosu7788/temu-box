@@ -1,0 +1,564 @@
+<script setup lang="ts">
+/**
+ * 权限面板（右侧抽屉）。
+ *
+ * 交互设计取自主流后台的三种做法，按这个项目的体量做了裁剪：
+ * 1. 预设模板（Grafana 的 Viewer/Editor/Admin、Casdoor 的 role）—— 常见配置一键套用；
+ * 2. 权限矩阵（Casdoor / RuoYi 的菜单树）—— 一级模块成行，店铺管理就地展开二级；
+ * 3. 生效预览（Keycloak 的 effective roles）—— 保存前就能看到「这个用户登录后看到什么」。
+ *
+ * 语义（和 BACKEND permissions.py 对齐）：
+ * - 模块勾选为空 = 显式关掉全部，不会退回默认；
+ * - 只给店铺一级、不动二级 = 沿用老行为（四个二级全开）；
+ * - 品类「全部」写通配符，包含以后新建的品类；空 = 没有任何品类。
+ */
+import { computed, ref, watch } from 'vue'
+import { Close } from '@element-plus/icons-vue'
+import { bulkUpdateAdminUsers, updateAdminUser } from '../api'
+import { confirmAction, notifyError, notifySuccess } from '../feedback'
+import type { PermissionCatalog, PermissionTemplate, User } from '../types'
+
+const props = defineProps<{
+  modelValue: boolean
+  /** 单选编辑时长度 1；批量时多个（保存会覆盖这些用户的权限） */
+  users: User[]
+  catalog: PermissionCatalog | null
+  categories: Array<{ code: string; name: string }>
+}>()
+
+const emit = defineEmits<{ 'update:modelValue': [value: boolean]; saved: [] }>()
+
+const visible = computed({
+  get: () => props.modelValue,
+  set: (value: boolean) => emit('update:modelValue', value),
+})
+
+const saving = ref(false)
+const modules = ref<string[]>([])
+const storeModules = ref<string[]>([])
+const categoryScope = ref<'all' | 'list'>('list')
+const selectedCategories = ref<string[]>([])
+const bulkConfirmed = ref(false)
+const baselined = ref(false)
+/** 批量模式下手动动过没有：允许「全部关掉」这种有效操作，但不能打开就保存 */
+const interacted = ref(false)
+
+const isBulk = computed(() => props.users.length > 1)
+const single = computed(() => (props.users.length === 1 ? props.users[0] : null))
+const moduleCatalog = computed(() => props.catalog?.modules ?? [])
+const storeCatalog = computed(() => props.catalog?.store_modules ?? [])
+const templates = computed(() => props.catalog?.templates ?? [])
+const allCategoriesMarker = computed(() => props.catalog?.all_categories ?? '*')
+const storeEnabled = computed(() => modules.value.includes('store'))
+const showUnconfiguredHint = computed(() => !isBulk.value && !!single.value && single.value.modules_configured === false)
+
+const subtitle = computed(() => {
+  if (isBulk.value) return `选中 ${props.users.length} 个用户，保存后他们的权限完全一致`
+  const user = single.value
+  if (!user) return ''
+  const name = user.display_name ? `${user.display_name}（${user.username}）` : user.username
+  return name
+})
+
+function orderedKeys(all: string[], chosen: string[]) {
+  const set = new Set(chosen)
+  return all.filter((key) => set.has(key))
+}
+
+function sameSet(a: string[], b: string[]) {
+  if (a.length !== b.length) return false
+  const left = [...a].sort()
+  const right = [...b].sort()
+  return left.every((value, index) => value === right[index])
+}
+
+/** 打开时从用户数据回填。未配置过的用户按「生效值」预填，保存后才会固定下来。 */
+function reset() {
+  bulkConfirmed.value = false
+  interacted.value = false
+  if (!props.users.length || !props.catalog) {
+    modules.value = []
+    storeModules.value = []
+    categoryScope.value = 'list'
+    selectedCategories.value = []
+    baselined.value = !props.catalog
+    return
+  }
+  if (isBulk.value) {
+    // 批量从空白开始：必须明确选择要给的权限，避免「什么都不选就覆盖成空权限」
+    modules.value = []
+    storeModules.value = []
+    categoryScope.value = 'list'
+    selectedCategories.value = []
+    baselined.value = true
+    return
+  }
+  const user = single.value!
+  const ordered = orderedKeys(moduleCatalog.value.map((m) => m.key), user.modules ?? [])
+  // 从未配置过 → 用生效值回填，管理员看到的就是用户真实能进的东西
+  modules.value = user.modules_configured === false ? [...(user.effective_modules ?? ordered)] : ordered
+  storeModules.value = orderedKeys(
+    storeCatalog.value.map((m) => m.key),
+    user.store_modules_configured === false ? (user.effective_store_modules ?? []) : (user.store_modules ?? []),
+  )
+  categoryScope.value = user.categories_all ? 'all' : 'list'
+  selectedCategories.value = [...(user.categories ?? [])]
+  baselined.value = true
+}
+
+watch(
+  () => props.modelValue,
+  (open) => { if (open) reset() },
+)
+
+const baseline = computed(() => {
+  const user = single.value
+  if (!user) return { modules: [] as string[], storeModules: [] as string[], scope: 'list' as 'all' | 'list', categories: [] as string[], storeEnabled: false }
+  const startModules = user.modules_configured === false ? (user.effective_modules ?? []) : (user.modules ?? [])
+  const startSubs = user.store_modules_configured === false ? (user.effective_store_modules ?? []) : (user.store_modules ?? [])
+  return {
+    modules: orderedKeys(moduleCatalog.value.map((m) => m.key), startModules),
+    storeModules: orderedKeys(storeCatalog.value.map((m) => m.key), startSubs),
+    scope: user.categories_all ? ('all' as const) : ('list' as const),
+    categories: [...(user.categories ?? [])],
+    storeEnabled: startModules.includes('store'),
+  }
+})
+
+const modulesChanged = computed(() => !sameSet(modules.value, baseline.value.modules))
+const storeModulesChanged = computed(() => !sameSet(storeModules.value, baseline.value.storeModules))
+const categoriesChanged = computed(() => categoryScope.value !== baseline.value.scope || !sameSet(selectedCategories.value, baseline.value.categories))
+
+const addedCount = computed(() => {
+  const before = new Set(baseline.value.modules)
+  return modules.value.filter((key) => !before.has(key)).length
+})
+const removedCount = computed(() => {
+  const now = new Set(modules.value)
+  return baseline.value.modules.filter((key) => !now.has(key)).length
+})
+
+const dirty = computed(() => {
+  if (!baselined.value) return false
+  if (isBulk.value) return interacted.value
+  return modulesChanged.value || storeModulesChanged.value || categoriesChanged.value
+})
+
+const canSave = computed(() => {
+  if (!props.catalog || saving.value) return false
+  if (isBulk.value) return interacted.value && bulkConfirmed.value
+  return dirty.value
+})
+
+const activeTemplate = computed(() => {
+  if (!props.catalog) return null
+  for (const template of templates.value) {
+    const wantSubs = template.modules.includes('store') ? template.store_modules : []
+    const nowSubs = storeEnabled.value ? storeModules.value : []
+    if (sameSet(template.modules, modules.value) && sameSet(wantSubs, nowSubs)) return template.key
+  }
+  return null
+})
+
+function applyTemplate(template: PermissionTemplate) {
+  interacted.value = true
+  modules.value = orderedKeys(moduleCatalog.value.map((m) => m.key), template.modules)
+  storeModules.value = orderedKeys(storeCatalog.value.map((m) => m.key), template.store_modules)
+}
+
+function toggleModule(key: string, value: boolean) {
+  interacted.value = true
+  const next = new Set(modules.value)
+  if (value) {
+    next.add(key)
+    // 打开店铺管理时给二级一个合理默认，避免「开了但里面一页都没有」
+    if (key === 'store' && !storeModules.value.length) {
+      storeModules.value = storeCatalog.value.map((m) => m.key)
+    }
+  } else {
+    next.delete(key)
+  }
+  modules.value = orderedKeys(moduleCatalog.value.map((m) => m.key), [...next])
+}
+
+function toggleStoreModule(key: string) {
+  interacted.value = true
+  const next = new Set(storeModules.value)
+  if (next.has(key)) next.delete(key)
+  else next.add(key)
+  storeModules.value = orderedKeys(storeCatalog.value.map((m) => m.key), [...next])
+}
+
+function selectAll() {
+  interacted.value = true
+  modules.value = moduleCatalog.value.map((m) => m.key)
+  storeModules.value = storeCatalog.value.map((m) => m.key)
+}
+
+function clearAll() {
+  interacted.value = true
+  modules.value = []
+  storeModules.value = []
+}
+
+function toggleCategory(code: string) {
+  interacted.value = true
+  const next = new Set(selectedCategories.value)
+  if (next.has(code)) next.delete(code)
+  else next.add(code)
+  selectedCategories.value = props.categories.map((c) => c.code).filter((value) => next.has(value))
+}
+
+const previewModules = computed(() =>
+  moduleCatalog.value.filter((m) => modules.value.includes(m.key) && (m.key !== 'store' || storeModules.value.length)),
+)
+const previewEmptyStore = computed(() => storeEnabled.value && storeModules.value.length === 0)
+const previewCategoryText = computed(() => {
+  if (categoryScope.value === 'all') return '全部品类（含以后新增）'
+  if (!selectedCategories.value.length) return '未配置 → 品类相关页面都是空的'
+  const names = props.categories.filter((c) => selectedCategories.value.includes(c.code)).map((c) => c.name || c.code)
+  return names.length ? names.join('、') : selectedCategories.value.join('、')
+})
+const diffText = computed(() => {
+  if (isBulk.value) return interacted.value ? `将覆盖 ${props.users.length} 个用户` : '还没有选择要授予的权限'
+  if (!dirty.value) return '没有改动'
+  const parts: string[] = []
+  if (addedCount.value) parts.push(`+${addedCount.value}`)
+  if (removedCount.value) parts.push(`−${removedCount.value}`)
+  if (categoriesChanged.value) parts.push('品类有改动')
+  return parts.length ? `未保存：${parts.join(' ')}` : '未保存'
+})
+
+async function save() {
+  if (!props.catalog || !canSave.value) return
+  // 全关是合法的，但要说清楚后果：这个用户登录后一个功能都进不去
+  if (!modules.value.length) {
+    const ok = await confirmAction(
+      isBulk.value
+        ? `这 ${props.users.length} 个用户将没有任何模块权限，登录后进不去任何功能页。确认保存？`
+        : '该用户将没有任何模块权限，登录后进不去任何功能页。确认保存？',
+      '确认清空模块权限',
+    )
+    if (!ok) return
+  }
+  saving.value = true
+  try {
+    if (isBulk.value) {
+      const result = await bulkUpdateAdminUsers({
+        user_ids: props.users.map((user) => user.id),
+        modules: modules.value,
+        store_modules: storeEnabled.value ? storeModules.value : [],
+        categories: categoryScope.value === 'all' ? [allCategoriesMarker.value] : selectedCategories.value,
+      })
+      const revoked = result.store_sessions_revoked || 0
+      notifySuccess(`已更新 ${result.updated} 个用户的权限${revoked ? `，强制退出 ${revoked} 个店铺会话` : ''}`)
+    } else {
+      const user = single.value!
+      const payload: Parameters<typeof updateAdminUser>[1] = {}
+      if (modulesChanged.value) payload.modules = modules.value
+      // 店铺关掉时不动二级：将来重新开通能恢复原来的勾选
+      if (storeEnabled.value && storeModulesChanged.value) payload.store_modules = storeModules.value
+      if (categoriesChanged.value) {
+        payload.categories = categoryScope.value === 'all' ? [allCategoriesMarker.value] : selectedCategories.value
+      }
+      await updateAdminUser(user.id, payload)
+      notifySuccess('权限已更新')
+    }
+    emit('saved')
+    visible.value = false
+  } catch (error) {
+    notifyError(error)
+  } finally {
+    saving.value = false
+  }
+}
+
+async function requestClose(done: () => void) {
+  if (!dirty.value) return done()
+  if (await confirmAction('权限有未保存的改动，确定关闭吗？', '放弃修改')) done()
+}
+
+function close() {
+  void requestClose(() => { visible.value = false })
+}
+
+function resetAll() {
+  reset()
+}
+</script>
+
+<template>
+  <el-drawer
+    v-model="visible"
+    class="perm-drawer"
+    size="560px"
+    :with-header="false"
+    :close-on-click-modal="false"
+    :before-close="requestClose"
+    destroy-on-close
+  >
+    <div class="perm-sheet">
+      <header class="perm-head">
+        <div>
+          <h3>{{ isBulk ? '批量设置权限' : '权限设置' }}</h3>
+          <p>{{ subtitle }}</p>
+        </div>
+        <el-button text :icon="Close" aria-label="关闭" @click="close" />
+      </header>
+
+      <div class="perm-body">
+        <el-alert v-if="!catalog" class="perm-alert" type="error" :closable="false" show-icon title="权限清单没有加载成功，请关闭后重试" />
+
+        <el-alert
+          v-if="isBulk"
+          class="perm-alert"
+          type="warning"
+          :closable="false"
+          show-icon
+          title="批量设置会覆盖所选用户原有的权限"
+          description="保存后这些用户的模块、店铺二级和品类范围完全相同。想保留个人差异，请逐个点「权限」编辑。"
+        />
+        <el-alert
+          v-else-if="showUnconfiguredHint"
+          class="perm-alert"
+          type="info"
+          :closable="false"
+          show-icon
+          title="该用户还没单独配置过权限"
+          description="下面按当前默认策略预填（除店铺外全开）。保存后会固定为勾选结果。"
+        />
+
+        <section class="perm-block">
+          <div class="perm-block-head">
+            <div>
+              <h4>预设模板</h4>
+              <p>点一下套用整组权限，之后还能继续微调</p>
+            </div>
+          </div>
+          <div class="template-grid">
+            <button
+              v-for="template in templates"
+              :key="template.key"
+              type="button"
+              class="template-card"
+              :class="{ active: activeTemplate === template.key }"
+              @click="applyTemplate(template)"
+            >
+              <strong>{{ template.label }}</strong>
+              <span>{{ template.desc }}</span>
+            </button>
+          </div>
+        </section>
+
+        <section class="perm-block">
+          <div class="perm-block-head">
+            <div>
+              <h4>功能模块</h4>
+              <p>关掉的模块看不到入口，直接输地址也会被拦住</p>
+            </div>
+            <div class="perm-quick">
+              <button type="button" @click="selectAll">全开</button>
+              <i>·</i>
+              <button type="button" @click="clearAll">全关</button>
+            </div>
+          </div>
+
+          <ul class="module-list">
+            <li v-for="item in moduleCatalog" :key="item.key" class="module-row" :class="{ on: modules.includes(item.key) }">
+              <div class="module-main">
+                <el-switch
+                  :model-value="modules.includes(item.key)"
+                  size="small"
+                  @update:model-value="(value: boolean | string | number) => toggleModule(item.key, Boolean(value))"
+                />
+                <div class="module-text">
+                  <strong>{{ item.label }}</strong>
+                  <span>{{ item.desc }}</span>
+                </div>
+                <span class="module-state">{{ modules.includes(item.key) ? '已授权' : '未授权' }}</span>
+              </div>
+
+              <div v-if="item.key === 'store' && storeEnabled" class="submodule-row">
+                <button
+                  v-for="sub in storeCatalog"
+                  :key="sub.key"
+                  type="button"
+                  class="perm-chip"
+                  :class="{ on: storeModules.includes(sub.key) }"
+                  :title="sub.desc"
+                  @click="toggleStoreModule(sub.key)"
+                >
+                  {{ sub.label }}
+                </button>
+              </div>
+            </li>
+          </ul>
+        </section>
+
+        <section class="perm-block">
+          <div class="perm-block-head">
+            <div>
+              <h4>品类范围</h4>
+              <p>决定订单 / 库存 / 报名活动里能看到哪些品类</p>
+            </div>
+          </div>
+
+          <el-radio-group v-model="categoryScope" class="scope-group" @change="interacted = true">
+            <el-radio-button value="all">全部品类</el-radio-button>
+            <el-radio-button value="list">指定品类</el-radio-button>
+          </el-radio-group>
+
+          <p v-if="categoryScope === 'all'" class="perm-hint">包含以后新建的品类，不用回来补勾。</p>
+          <template v-else>
+            <div v-if="categories.length" class="category-chips">
+              <button
+                v-for="category in categories"
+                :key="category.code"
+                type="button"
+                class="perm-chip"
+                :class="{ on: selectedCategories.includes(category.code) }"
+                @click="toggleCategory(category.code)"
+              >
+                {{ category.name || category.code }}
+              </button>
+            </div>
+            <el-alert v-else class="perm-alert" type="info" :closable="false" show-icon title="还没有品类，先去「品类管理」新建" />
+            <p v-if="!selectedCategories.length" class="perm-hint perm-hint--warn">
+              一个品类都没选：订单计算、库存、报名活动、头程名单都会是空的。
+            </p>
+          </template>
+        </section>
+
+        <section class="preview-card">
+          <h4>生效预览</h4>
+          <template v-if="previewModules.length">
+            <div class="preview-line">
+              <span class="preview-label">可见模块</span>
+              <div class="preview-tags">
+                <el-tag v-for="item in previewModules" :key="item.key" size="small" effect="plain">{{ item.label }}</el-tag>
+              </div>
+            </div>
+            <div v-if="storeEnabled && storeModules.length" class="preview-line">
+              <span class="preview-label">店铺二级</span>
+              <div class="preview-tags">
+                <el-tag v-for="sub in storeCatalog.filter((s) => storeModules.includes(s.key))" :key="sub.key" size="small" effect="plain" type="info">
+                  {{ sub.label }}
+                </el-tag>
+              </div>
+            </div>
+            <div class="preview-line">
+              <span class="preview-label">品类范围</span>
+              <span class="preview-value">{{ previewCategoryText }}</span>
+            </div>
+            <p v-if="previewEmptyStore" class="perm-hint perm-hint--warn">
+              店铺管理开着但二级一个都没勾：入口不会出现，等于没开。
+            </p>
+          </template>
+          <p v-else class="preview-empty">该用户登录后看不到任何功能页，只会在「无权限」页面上停住。</p>
+        </section>
+
+        <el-checkbox v-if="isBulk" v-model="bulkConfirmed" class="bulk-confirm">
+          我确认用这套权限覆盖所选的 {{ users.length }} 个用户
+        </el-checkbox>
+      </div>
+
+      <footer class="perm-foot">
+        <span class="perm-diff" :class="{ active: dirty }">{{ diffText }}</span>
+        <div class="perm-actions">
+          <el-button :disabled="!dirty || saving" @click="resetAll">重置</el-button>
+          <el-button type="primary" :loading="saving" :disabled="!canSave" @click="save">保存</el-button>
+        </div>
+      </footer>
+    </div>
+  </el-drawer>
+</template>
+
+<style>
+/* 抽屉内部是 Element Plus 自己的 DOM，作用域选择器打不进去，统一用 .perm-drawer 前缀限定 */
+.perm-drawer .el-drawer__body { padding: 0; }
+.perm-drawer { max-width: 100vw; }
+
+.perm-sheet { display: flex; flex-direction: column; height: 100%; min-height: 0; background: #fff; }
+
+.perm-head {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+  padding: 18px 20px 14px; border-bottom: 1px solid var(--border);
+}
+.perm-head h3 { margin: 0; font-size: 16px; color: var(--text-strong); }
+.perm-head p { margin: 4px 0 0; font-size: 12px; color: var(--text-muted); }
+
+.perm-body { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 20px 24px; display: flex; flex-direction: column; gap: 18px; }
+/* 抽屉正文是可滚动的 flex 列：不加这条，内容超高时 el-alert 会被压扁、文字溢出到下面的块里 */
+.perm-body > * { flex: 0 0 auto; }
+
+.perm-alert { margin: 0; }
+.perm-block { display: flex; flex-direction: column; gap: 10px; }
+.perm-block-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.perm-block-head h4 { margin: 0; font-size: 13px; color: var(--text-strong); }
+.perm-block-head p { margin: 3px 0 0; font-size: 12px; color: var(--text-muted); }
+.perm-quick { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-muted); }
+.perm-quick button { padding: 0; color: var(--primary); background: none; border: 0; cursor: pointer; font-size: 12px; }
+.perm-quick button:hover { text-decoration: underline; }
+.perm-quick i { font-style: normal; color: var(--border); }
+
+.template-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.template-card {
+  display: flex; flex-direction: column; gap: 3px; padding: 10px 12px; text-align: left;
+  background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 8px; cursor: pointer;
+  transition: border-color .15s ease, background .15s ease, box-shadow .15s ease;
+}
+.template-card strong { font-size: 13px; color: var(--text-strong); }
+.template-card span { font-size: 12px; color: var(--text-muted); line-height: 1.45; }
+.template-card:hover { border-color: #b6c2d2; }
+.template-card.active { border-color: var(--primary); background: #eff4ff; box-shadow: inset 0 0 0 1px var(--primary); }
+
+.module-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.module-row { padding: 9px 12px; border: 1px solid var(--border); border-radius: 8px; transition: border-color .15s ease, background .15s ease; }
+.module-row.on { border-color: #c7d7f5; background: #f8fbff; }
+.module-main { display: flex; align-items: center; gap: 10px; }
+.module-text { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.module-text strong { font-size: 13px; color: var(--text-strong); }
+.module-text span { font-size: 12px; color: var(--text-muted); }
+.module-state { flex: 0 0 auto; font-size: 12px; color: var(--text-placeholder); }
+.module-row.on .module-state { color: var(--success); }
+
+.submodule-row { display: flex; flex-wrap: wrap; gap: 6px; margin: 9px 0 1px 42px; }
+
+.perm-chip {
+  padding: 3px 10px; font-size: 12px; color: var(--text-regular);
+  background: #fff; border: 1px solid var(--border); border-radius: 999px; cursor: pointer;
+  transition: all .15s ease;
+}
+.perm-chip:hover { border-color: #b6c2d2; }
+.perm-chip.on { color: var(--primary); background: #eff4ff; border-color: var(--primary); }
+
+.scope-group { align-self: flex-start; }
+.category-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+
+.perm-hint { margin: 0; font-size: 12px; color: var(--text-muted); }
+.perm-hint--warn { color: #b54708; }
+
+.preview-card { padding: 12px 14px; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 8px; }
+.preview-card h4 { margin: 0 0 8px; font-size: 12px; color: var(--text-muted); font-weight: 600; letter-spacing: .02em; }
+.preview-line { display: flex; gap: 10px; padding: 3px 0; font-size: 12px; }
+.preview-label { flex: 0 0 60px; color: var(--text-placeholder); }
+.preview-value { color: var(--text-regular); }
+.preview-tags { display: flex; flex-wrap: wrap; gap: 5px; }
+.preview-empty { margin: 0; font-size: 12px; color: #b54708; }
+
+.bulk-confirm { align-self: flex-start; }
+
+.perm-foot {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 12px 20px; border-top: 1px solid var(--border); background: #fff;
+}
+.perm-diff { font-size: 12px; color: var(--text-placeholder); }
+.perm-diff.active { color: var(--primary); }
+.perm-actions { display: flex; gap: 8px; }
+
+@media (max-width: 560px) {
+  .template-grid { grid-template-columns: 1fr; }
+  .perm-foot { flex-direction: column; align-items: stretch; }
+  .perm-actions { justify-content: flex-end; }
+}
+</style>

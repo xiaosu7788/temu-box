@@ -5,6 +5,7 @@ import { useRouter } from 'vue-router'
 import { getAdminMonitoring } from '../api'
 import { notifyError } from '../feedback'
 import AnimatedNumber from '../components/AnimatedNumber.vue'
+import AdminPageHeader from '../components/AdminPageHeader.vue'
 import type { MonitoringSnapshot, TaskPoolStats } from '../types'
 
 const router = useRouter()
@@ -61,6 +62,25 @@ const memAlert = computed(() => memPercent.value >= 90)
 const memWarn = computed(() => memPercent.value >= 75)
 const dbOk = computed(() => data.value?.database.status === 'ok')
 
+/**
+ * 一眼健康摘要：Grafana 的原则是「一屏先回答一个问题」。
+ * 这里先回答「系统现在正常吗」，下面四张卡再展开细节。
+ */
+const healthSummary = computed(() => {
+  const snapshot = data.value
+  if (!snapshot) return [] as Array<{ label: string; value: string; state: string }>
+  const order = snapshot.task_pools.orders
+  const activity = snapshot.task_pools.activities
+  const queued = order.queued + activity.queued
+  const limit = order.queue_limit + activity.queue_limit
+  return [
+    { label: '数据库', value: dbOk.value ? '正常' : '异常', state: dbOk.value ? '' : 'is-danger' },
+    { label: '磁盘', value: `${diskPercent.value.toFixed(1)}%`, state: diskAlert.value ? 'is-danger' : diskWarn.value ? 'is-warning' : '' },
+    { label: '内存', value: snapshot.memory.available ? `${(snapshot.memory.percent || 0).toFixed(1)}%` : '不可用', state: memAlert.value ? 'is-danger' : memWarn.value ? 'is-warning' : '' },
+    { label: '任务队列', value: limit > 0 && queued >= limit ? '已满' : `${queued} 排队中`, state: limit > 0 && queued >= limit ? 'is-danger' : queued ? 'is-warning' : '' },
+  ]
+})
+
 async function load() {
   loading.value = true
   try {
@@ -105,13 +125,20 @@ onBeforeUnmount(() => {
 <template>
   <div class="admin-page admin-monitoring-page">
     <section class="section-band">
-      <div class="section-heading">
-        <div class="subpage-title"><div><h2>系统监控</h2><p>磁盘、内存与后台任务队列运行状态</p></div></div>
-        <div class="toolbar-row">
+      <AdminPageHeader title="系统监控" description="磁盘、内存与后台任务队列运行状态">
+        <template #actions>
           <el-checkbox v-model="autoRefresh" label="30秒自动刷新" />
           <span v-if="autoRefresh" class="countdown-hint">{{ countdown }}s 后刷新</span>
           <span v-if="lastUpdated" class="last-updated">更新于 {{ lastUpdated }}</span>
           <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
+        </template>
+      </AdminPageHeader>
+
+      <div v-if="data" class="admin-status-summary">
+        <div v-for="item in healthSummary" :key="item.label" class="admin-status-item" :class="item.state">
+          <span class="admin-status-item__dot" />
+          <span class="admin-status-item__label">{{ item.label }}</span>
+          <span class="admin-status-item__value">{{ item.value }}</span>
         </div>
       </div>
 

@@ -227,13 +227,49 @@ export interface User {
   store_access?: boolean
   created_at?: string | null
   approved_at?: string | null
-  /** 一级模块权限 */
+  /** 一级模块权限（显式勾选值；不含哨兵） */
   modules?: string[]
   /** 店铺管理二级模块权限 */
   store_modules?: string[]
-  /** 品类权限（Category.code）：空 = 全部品类 */
+  /** 品类权限（Category.code）：空 = 没有任何品类 */
   categories?: string[]
   is_admin?: boolean
+  /** 以下为 /api/admin/users 下发的权限快照 */
+  /** 是否被管理员显式配置过（false = 还按默认策略生效） */
+  modules_configured?: boolean
+  store_modules_configured?: boolean
+  /** 品类范围是否「全部品类（含以后新增）」 */
+  categories_all?: boolean
+  /** 实际生效的模块（未配置时是默认值） */
+  effective_modules?: string[]
+  effective_store_modules?: string[]
+  store_enabled?: boolean
+}
+
+/** 权限面板的模块定义（后端 /api/permissions 下发，新增模块只改后端一处） */
+export interface PermissionModule {
+  key: string
+  label: string
+  path?: string
+  group?: string
+  desc?: string
+}
+
+/** 权限模板：一键套用的一组模块 */
+export interface PermissionTemplate {
+  key: string
+  label: string
+  desc: string
+  modules: string[]
+  store_modules: string[]
+}
+
+export interface PermissionCatalog {
+  modules: PermissionModule[]
+  store_modules: PermissionModule[]
+  templates: PermissionTemplate[]
+  all_categories: string
+  defaults: { modules: string[]; store_modules: string[] }
 }
 
 export type StoreSessionStatus = 'logged_out' | 'logging_in' | 'active' | 'invalid' | 'cooldown'

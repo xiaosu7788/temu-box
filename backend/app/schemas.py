@@ -113,9 +113,10 @@ class AdminUserUpdateRequest(BaseModel):
     display_name: Optional[str] = Field(default=None, max_length=120)
     note: Optional[str] = Field(default=None, max_length=500)
     store_access: Optional[bool] = None
+    # 空列表 = 显式关掉全部（服务端写哨兵，不会退化成默认）
     modules: Optional[list[str]] = None
     store_modules: Optional[list[str]] = None
-    # 品类权限（Category.code 列表）：空列表 = 全部品类
+    # 品类权限（Category.code 列表）：`["*"]` = 全部品类（含以后新增）；空列表 = 没有任何品类
     categories: Optional[list[str]] = None
 
 
@@ -126,6 +127,10 @@ class AdminUserBulkUpdateRequest(BaseModel):
     note: Optional[str] = Field(default=None, max_length=500)
     status: Optional[str] = Field(default=None, max_length=20)
     store_access: Optional[bool] = None
+    # 权限三件套：语义与单用户更新一致，未传表示不动
+    modules: Optional[list[str]] = None
+    store_modules: Optional[list[str]] = None
+    categories: Optional[list[str]] = None
 
 
 class StoreLoginRequest(BaseModel):

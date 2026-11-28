@@ -1,21 +1,27 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+/**
+ * 后台统一外壳。
+ *
+ * 信息架构从「12 个平铺菜单 + 一个孤立分组」重排为 5 个业务域；
+ * 顶栏只放面包屑与全局操作，页面标题回到内容区，不再上下重复两遍。
+ * 新增 Ctrl/⌘+K 命令面板，跨页面跳转不用再逐层展开侧栏。
+ */
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
+  ArrowDown,
   ArrowLeft,
   ArrowRight,
   Box,
-  ChatLineSquare,
   Clock,
-  Document,
   Goods,
   Location,
   Menu as MenuIcon,
   Monitor,
   PriceTag,
+  Search,
   Setting,
   SetUp,
-  Shop,
   Tickets,
   Tools,
   Upload,
@@ -25,6 +31,7 @@ import type { Component } from 'vue'
 import type { User } from '../types'
 import { getVersion } from '../api'
 import VersionDialog from './VersionDialog.vue'
+import CommandPalette, { type CommandItem } from './CommandPalette.vue'
 
 const props = defineProps<{ user: User; online?: boolean }>()
 const emit = defineEmits<{ 'sign-out': [] }>()
@@ -32,59 +39,115 @@ const emit = defineEmits<{ 'sign-out': [] }>()
 const route = useRoute()
 const router = useRouter()
 const mobileMenu = ref(false)
-
+const paletteOpen = ref(false)
 const showVersion = ref(false)
 const version = ref('')
 
 const pageTitle = computed(() => String(route.meta.title || '后台管理'))
 const inventoryPage = computed(() => route.path === '/admin/inventory')
+const displayName = computed(() => props.user.display_name || props.user.username)
+const avatarText = computed(() => [...displayName.value][0]?.toUpperCase() || '管')
 
-onMounted(async () => {
-  try {
-    version.value = (await getVersion()).version
-  } catch {
-    version.value = ''
-  }
-})
-
-type NavLeaf = { path: string; label: string; icon: Component }
+type NavLeaf = { path: string; label: string; icon: Component; keywords?: string }
 type NavGroup = { key: string; label: string; icon: Component; children: NavLeaf[] }
-type NavEntry = NavLeaf | NavGroup
 
-const isGroup = (item: NavEntry): item is NavGroup => 'children' in item
-
-const navItems: NavEntry[] = [
-  { path: '/admin/monitoring', label: '系统监控', icon: Monitor },
-  { path: '/admin/users', label: '用户管理', icon: UserFilled },
-  { path: '/admin/regions', label: '区域设置', icon: Location },
-  { path: '/admin/categories', label: '品类管理', icon: Goods },
-  { path: '/admin/settings', label: '成本参数', icon: SetUp },
-  { path: '/admin/activity-settings', label: '批量报活动设置', icon: PriceTag },
-  { path: '/admin/inventory', label: '库存管理', icon: Box },
-  { path: '/admin/tasks', label: '任务记录', icon: Clock },
+const navGroups: NavGroup[] = [
   {
-    key: 'store',
-    label: '店铺管理',
-    icon: Shop,
+    key: 'overview',
+    label: '概览',
+    icon: Monitor,
     children: [
-      { path: '/admin/store-users', label: '用户管理', icon: UserFilled },
-      { path: '/admin/store-center', label: '日志与审计', icon: Tickets },
+      { path: '/admin/monitoring', label: '系统监控', icon: Monitor, keywords: '磁盘 内存 队列 健康' },
+      { path: '/admin/tasks', label: '任务记录', icon: Clock, keywords: '订单 活动 结果 下载' },
     ],
   },
-  { path: '/admin/system', label: '系统设置', icon: Tools },
+  {
+    key: 'access',
+    label: '用户与权限',
+    icon: UserFilled,
+    children: [
+      { path: '/admin/users', label: '用户管理', icon: UserFilled, keywords: '账号 权限 品类 角色' },
+      { path: '/admin/store-users', label: '店铺用户', icon: UserFilled, keywords: '会员 店铺账号 准入' },
+    ],
+  },
+  {
+    key: 'business',
+    label: '业务配置',
+    icon: SetUp,
+    children: [
+      { path: '/admin/regions', label: '区域设置', icon: Location, keywords: '站点 国家 币种' },
+      { path: '/admin/categories', label: '品类管理', icon: Goods, keywords: 'A B C SKC 模板' },
+      { path: '/admin/settings', label: '成本参数', icon: SetUp, keywords: '头程 操作费 利润' },
+      { path: '/admin/activity-settings', label: '活动设置', icon: PriceTag, keywords: '报名 SKC 规则' },
+      { path: '/admin/inventory', label: '库存管理', icon: Box, keywords: '库存表 上传 明细' },
+    ],
+  },
+  {
+    key: 'audit',
+    label: '日志与审计',
+    icon: Tickets,
+    children: [
+      { path: '/admin/store-center', label: '店铺日志与审计', icon: Tickets, keywords: '登录 客服 会话 操作记录' },
+    ],
+  },
+  {
+    key: 'system',
+    label: '系统',
+    icon: Tools,
+    children: [
+      { path: '/admin/system', label: '系统设置', icon: Tools, keywords: '并发 队列 清理 开关' },
+    ],
+  },
 ]
 
-/** 可展开分组：默认带上当前路由所在的分组 */
-const expandedGroups = ref<string[]>(['store'])
+const allLeaves = navGroups.flatMap((group) => group.children)
+const commandItems = computed<CommandItem[]>(() =>
+  allLeaves.map((leaf) => {
+    const group = navGroups.find((item) => item.children.includes(leaf))!
+    return { path: leaf.path, label: leaf.label, group: group.label, keywords: leaf.keywords }
+  }),
+)
+
+const currentGroup = computed(() => navGroups.find((group) => group.children.some((leaf) => leaf.path === route.path)))
+const currentLeaf = computed(() => allLeaves.find((leaf) => leaf.path === route.path))
+
+const NAV_STATE_KEY = 'temubox.admin.expanded-groups'
+function loadExpanded(): string[] {
+  try {
+    const raw = localStorage.getItem(NAV_STATE_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw)
+      if (Array.isArray(parsed)) return parsed.filter((key) => typeof key === 'string')
+    }
+  } catch { /* 本地存储不可用就用默认值 */ }
+  return ['overview']
+}
+
+const expandedGroups = ref<string[]>(loadExpanded())
+watch(
+  expandedGroups,
+  (value) => {
+    try { localStorage.setItem(NAV_STATE_KEY, JSON.stringify(value)) } catch { /* 忽略 */ }
+  },
+  { deep: true },
+)
+
+// 深链接或重定向进到某个页面时，自动展开它所在的业务域
+watch(
+  () => route.path,
+  (path) => {
+    const group = navGroups.find((item) => item.children.some((leaf) => leaf.path === path))
+    if (group && !expandedGroups.value.includes(group.key)) {
+      expandedGroups.value = [...expandedGroups.value, group.key]
+    }
+  },
+  { immediate: true },
+)
 
 function toggleGroup(key: string) {
   expandedGroups.value = expandedGroups.value.includes(key)
     ? expandedGroups.value.filter((item) => item !== key)
     : [...expandedGroups.value, key]
-}
-
-function groupActive(group: NavGroup): boolean {
-  return group.children.some((child) => route.path === child.path)
 }
 
 function navigate(path: string) {
@@ -93,9 +156,34 @@ function navigate(path: string) {
 }
 
 function backToWorkspace() {
-  router.push('/orders')
-  mobileMenu.value = false
+  navigate('/orders')
 }
+
+function handleUserCommand(command: string) {
+  if (command === 'workspace') backToWorkspace()
+  if (command === 'version') showVersion.value = true
+  if (command === 'logout') emit('sign-out')
+}
+
+function onGlobalKeydown(event: KeyboardEvent) {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+    event.preventDefault()
+    paletteOpen.value = true
+  }
+}
+
+onMounted(async () => {
+  window.addEventListener('keydown', onGlobalKeydown)
+  try {
+    version.value = (await getVersion()).version
+  } catch {
+    version.value = ''
+  }
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onGlobalKeydown)
+})
 </script>
 
 <template>
@@ -108,47 +196,38 @@ function backToWorkspace() {
           <span>Admin Console</span>
         </div>
       </div>
-      <nav class="nav-list admin-nav-list">
-        <template v-for="item in navItems" :key="isGroup(item) ? item.key : item.path">
-          <template v-if="isGroup(item)">
-            <button
-              class="nav-item nav-item--group"
-              :class="{ active: groupActive(item) }"
-              type="button"
-              @click="toggleGroup(item.key)"
-            >
-              <el-icon><component :is="item.icon" /></el-icon>
-              <span>{{ item.label }}</span>
-              <el-icon class="nav-arrow" :class="{ open: expandedGroups.includes(item.key) }">
-                <ArrowRight />
-              </el-icon>
-            </button>
-            <div v-show="expandedGroups.includes(item.key)" class="nav-children">
-              <button
-                v-for="child in item.children"
-                :key="child.path"
-                class="nav-child"
-                :class="{ active: route.path === child.path }"
-                type="button"
-                @click="navigate(child.path)"
-              >
-                <el-icon><component :is="child.icon" /></el-icon>
-                <span>{{ child.label }}</span>
-              </button>
-            </div>
-          </template>
+
+      <nav class="nav-list admin-nav-list" aria-label="后台导航">
+        <template v-for="group in navGroups" :key="group.key">
           <button
-            v-else
-            class="nav-item"
-            :class="{ active: route.path === item.path }"
+            class="nav-item nav-item--group"
+            :class="{ active: currentGroup?.key === group.key }"
             type="button"
-            @click="navigate(item.path)"
+            :aria-expanded="expandedGroups.includes(group.key)"
+            @click="toggleGroup(group.key)"
           >
-            <el-icon><component :is="item.icon" /></el-icon>
-            <span>{{ item.label }}</span>
+            <el-icon><component :is="group.icon" /></el-icon>
+            <span>{{ group.label }}</span>
+            <el-icon class="nav-arrow" :class="{ open: expandedGroups.includes(group.key) }">
+              <ArrowRight />
+            </el-icon>
           </button>
+          <div v-show="expandedGroups.includes(group.key)" class="nav-children">
+            <button
+              v-for="leaf in group.children"
+              :key="leaf.path"
+              class="nav-child"
+              :class="{ active: route.path === leaf.path }"
+              type="button"
+              @click="navigate(leaf.path)"
+            >
+              <el-icon><component :is="leaf.icon" /></el-icon>
+              <span>{{ leaf.label }}</span>
+            </button>
+          </div>
         </template>
       </nav>
+
       <div class="sidebar-footer">
         <button class="nav-item admin-back" type="button" @click="backToWorkspace">
           <el-icon><ArrowLeft /></el-icon><span>返回工作台</span>
@@ -157,35 +236,67 @@ function backToWorkspace() {
           <span class="status-dot" :class="{ online: props.online }" />
           <span>{{ props.online ? 'API 正常' : 'API 离线' }}</span>
         </div>
-        <div class="sidebar-user">
-          <el-icon><UserFilled /></el-icon>
-          <span>{{ props.user.display_name || props.user.username }}</span>
-          <el-button text type="info" @click="emit('sign-out')">退出</el-button>
-        </div>
       </div>
     </aside>
 
     <div class="workspace">
-      <header class="topbar" :class="{ 'topbar--inventory': inventoryPage }">
+      <header class="topbar admin-topbar" :class="{ 'topbar--inventory': inventoryPage }">
         <el-button class="menu-button" :icon="MenuIcon" circle @click="mobileMenu = !mobileMenu" />
+
         <template v-if="inventoryPage">
-          <div id="inventory-topbar-target" class="inventory-topbar-target"></div>
+          <div id="inventory-topbar-target" class="inventory-topbar-target" />
         </template>
+
         <template v-else>
-          <div class="topbar-title">
-            <h1>{{ pageTitle }}</h1>
-            <p>Temu-Box 管理控制台</p>
+          <nav class="admin-breadcrumb" aria-label="当前位置">
+            <span class="breadcrumb-root">后台管理</span>
+            <template v-if="currentGroup">
+              <el-icon class="breadcrumb-sep"><ArrowRight /></el-icon>
+              <button type="button" class="breadcrumb-group" @click="toggleGroup(currentGroup.key)">
+                {{ currentGroup.label }}
+              </button>
+              <el-icon class="breadcrumb-sep"><ArrowRight /></el-icon>
+            </template>
+            <strong class="breadcrumb-current">{{ currentLeaf?.label || pageTitle }}</strong>
+          </nav>
+
+          <div class="admin-topbar-actions">
+            <button class="admin-search-trigger" type="button" @click="paletteOpen = true">
+              <el-icon><Search /></el-icon>
+              <span>搜索页面</span>
+              <kbd>Ctrl K</kbd>
+            </button>
+            <button v-if="version" class="admin-version-chip" type="button" :title="`当前版本 v${version}，点击查看更新说明`" @click="showVersion = true">
+              v{{ version }}
+            </button>
+            <el-dropdown trigger="click" @command="handleUserCommand">
+              <button class="admin-user-button" type="button" :aria-label="`${displayName} 的账号菜单`">
+                <span class="admin-avatar">{{ avatarText }}</span>
+                <span class="admin-user-name">{{ displayName }}</span>
+                <el-icon class="admin-user-caret"><ArrowDown /></el-icon>
+              </button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item command="workspace">返回工作台</el-dropdown-item>
+                  <el-dropdown-item command="version">版本与更新</el-dropdown-item>
+                  <el-dropdown-item command="logout" divided>退出登录</el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
           </div>
-          <span v-if="version" class="version-chip">v{{ version }}</span>
-          <el-button size="small" :icon="Upload" @click="showVersion = true">版本更新</el-button>
-          <el-tag class="role-tag" type="warning">管理员</el-tag>
         </template>
       </header>
-      <main class="page-content" :class="{ 'page-content--fixed': inventoryPage, 'page-content--admin-inventory': inventoryPage }">
+
+      <main
+        class="page-content admin-page-content"
+        :class="{ 'page-content--fixed': inventoryPage, 'page-content--admin-inventory': inventoryPage }"
+      >
         <slot />
       </main>
     </div>
+
     <button v-if="mobileMenu" class="sidebar-backdrop" type="button" @click="mobileMenu = false" />
     <VersionDialog v-model="showVersion" />
+    <CommandPalette v-model="paletteOpen" :items="commandItems" @navigate="navigate" />
   </div>
 </template>

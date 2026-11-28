@@ -17,7 +17,7 @@ import {
 } from '@element-plus/icons-vue'
 import { getMe, getStatus, logout } from './api'
 import type { User } from './types'
-import { applyPermissions, allowedModules as permModules, allowedStoreModules as permStoreModules } from './permissions'
+import { applyPermissions, allowedModules as permModules, allowedStoreModules as permStoreModules, canVisit, firstAllowedPath } from './permissions'
 import AuthView from './views/AuthView.vue'
 import RegionPicker from './components/RegionPicker.vue'
 import CategoryPicker from './components/CategoryPicker.vue'
@@ -128,10 +128,22 @@ async function checkHealth() {
   }
 }
 
+/**
+ * 权限加载完之后校正落地页：
+ * 深链接进到一个没权限的地址，或者账号被收回了全部模块，都别停在空页面上。
+ */
+function ensureLanding() {
+  if (!user.value) return
+  if (canVisit(route.path)) return
+  const fallback = firstAllowedPath()
+  router.replace(!fallback || fallback === '/' ? '/no-access' : fallback)
+}
+
 async function bootstrap() {
   try { user.value = await getMe() } catch { user.value = null } finally { authLoading.value = false }
   applyStoreFeature(user.value)
   applyPermissions(user.value)
+  ensureLanding()
   if (user.value) checkHealth()
 }
 
@@ -139,6 +151,7 @@ function authenticated(nextUser: User) {
   user.value = nextUser
   applyStoreFeature(nextUser)
   applyPermissions(nextUser)
+  ensureLanding()
   checkHealth()
 }
 

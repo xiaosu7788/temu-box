@@ -4,6 +4,8 @@ import { Refresh, Search } from '@element-plus/icons-vue'
 import { deleteAdminAuditLogs, getAdminAuditLogs } from '../api'
 import { confirmAction, notifyError, notifySuccess } from '../feedback'
 import type { AuditLogItem } from '../types'
+import AdminPageHeader from '../components/AdminPageHeader.vue'
+import AdminFilterBar from '../components/AdminFilterBar.vue'
 
 const loading = ref(false)
 const items = ref<AuditLogItem[]>([])
@@ -113,33 +115,39 @@ onMounted(load)
 <template>
   <div class="admin-page admin-audit-page">
     <section class="section-band">
-      <div class="section-heading">
-        <div class="subpage-title"><div><h2>审计日志</h2><p>登录、配置变更与关键操作记录</p></div></div>
-        <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
-      </div>
+      <AdminPageHeader title="审计日志" description="登录、配置变更与关键操作记录">
+        <template #actions>
+          <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
+        </template>
+      </AdminPageHeader>
 
-      <div class="filter-bar">
-        <el-select v-model="actionFilter" placeholder="全部操作" clearable style="width: 200px" @change="search">
+      <!-- 统一为「改完条件 → 点查询」：原来下拉自动查、日期自动查、输入框回车查、按钮又查，四种触发混在一起 -->
+      <AdminFilterBar>
+        <el-select v-model="actionFilter" placeholder="全部操作" clearable class="audit-action-filter">
           <el-option v-for="item in actions" :key="item" :label="actionLabel(item)" :value="item" />
         </el-select>
         <el-date-picker
-        v-model="range"
-        type="datetimerange"
-        value-format="YYYY-MM-DDTHH:mm:ss"
-        start-placeholder="开始时间"
-        end-placeholder="结束时间"
-        class="time-filter"
-        @change="load()"
-      />
-      <el-input v-model="keyword" placeholder="搜索用户名 / 对象 / 详情" clearable style="width: 260px" @keyup.enter="search" @clear="search">
+          v-model="range"
+          type="datetimerange"
+          value-format="YYYY-MM-DDTHH:mm:ss"
+          start-placeholder="开始时间"
+          end-placeholder="结束时间"
+          class="audit-time-filter"
+        />
+        <el-input v-model="keyword" placeholder="搜索用户名 / 对象 / 详情" clearable class="audit-keyword-filter" @keyup.enter="search">
           <template #prefix><el-icon><Search /></el-icon></template>
         </el-input>
         <el-button type="primary" :icon="Search" @click="search">查询</el-button>
         <el-button @click="resetFilters">重置</el-button>
-        <el-button type="danger" plain :disabled="!picked.length" :loading="deleting" @click="removePicked">
-          删除选中（{{ picked.length }}）
-        </el-button>
-      </div>
+        <template #stats>
+          <div class="audit-filter-stats">
+            <span>共 {{ total }} 条</span>
+            <el-button v-if="picked.length" type="danger" plain :loading="deleting" @click="removePicked">
+              删除选中（{{ picked.length }}）
+            </el-button>
+          </div>
+        </template>
+      </AdminFilterBar>
 
       <el-table
         v-loading="loading"
@@ -184,11 +192,14 @@ onMounted(load)
   display: flex;
   justify-content: flex-end;
 }
-.time-filter {
-  width: 340px;
-}
+/* Element Plus 自己的 .el-date-editor.el-input 优先级更高，这里要 !important 才生效 */
+.audit-action-filter { width: 180px !important; }
+.audit-time-filter { width: 270px !important; }
+.audit-keyword-filter { width: 220px !important; }
+.audit-filter-stats { display: flex; align-items: center; gap: 12px; white-space: nowrap; }
 
-.batch-del {
-  margin-bottom: 10px;
+@media (max-width: 720px) {
+  .audit-action-filter, .audit-keyword-filter { width: 100% !important; }
+  .audit-time-filter { width: 100% !important; }
 }
 </style>

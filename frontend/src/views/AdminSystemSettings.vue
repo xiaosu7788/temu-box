@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { Brush, Delete, Refresh, Setting } from '@element-plus/icons-vue'
 import { getAdminSystemSettings, runAdminCleanup, runAdminPurge, saveAdminSystemSettings } from '../api'
 import { confirmAction, notifyError, notifySuccess } from '../feedback'
 import type { CleanupResult, SystemSettings, TaskPoolStats } from '../types'
+import AdminPageHeader from '../components/AdminPageHeader.vue'
 
 const loading = ref(false)
 const saving = ref(false)
@@ -29,11 +30,20 @@ const form = reactive<SystemSettings>({
 /** 设置分组：通用（任务/清理）与店铺（写操作/日志审计） */
 const activeTab = ref<'general' | 'store'>('general')
 
+const baseline = ref('')
+const dirty = computed(() => !!baseline.value && JSON.stringify(form) !== baseline.value)
+
+async function reload() {
+  if (dirty.value && !await confirmAction('当前设置有未保存的修改，刷新后会丢失。确定刷新吗？', '未保存的修改')) return
+  await load()
+}
+
 async function load() {
   loading.value = true
   try {
     const info = await getAdminSystemSettings()
     Object.assign(form, info.settings)
+    baseline.value = JSON.stringify(form)
     pools.value = info.pools
     cleanupInfo.value = info.cleanup
   } catch (error) {
@@ -48,6 +58,7 @@ async function save() {
   try {
     const result = await saveAdminSystemSettings({ ...form })
     pools.value = result.pools
+    baseline.value = JSON.stringify(form)
     notifySuccess('系统设置已保存，并发与队列限制已实时生效')
   } catch (error) {
     notifyError(error)
@@ -99,15 +110,15 @@ onMounted(load)
 <template>
   <div class="admin-page admin-system-page">
     <section class="section-band">
-      <div class="section-heading">
-        <div class="subpage-title"><div><h2>系统设置</h2><p>后台任务并发、队列限制与自动清理策略</p></div></div>
-        <div class="toolbar-row">
-          <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
+      <AdminPageHeader title="系统设置" description="后台任务并发、队列限制与自动清理策略">
+        <template #actions>
+          <el-button :icon="Refresh" :loading="loading" @click="reload">刷新</el-button>
           <el-button :icon="Brush" :loading="cleaning" @click="cleanupNow">立即清理</el-button>
           <el-button type="danger" plain :icon="Delete" :loading="purging" @click="purgeNow">清空全部</el-button>
-          <el-button type="primary" :icon="Setting" :loading="saving" @click="save">保存设置</el-button>
-        </div>
-      </div>
+          <el-tag v-if="dirty" type="warning" size="small" effect="plain">有未保存修改</el-tag>
+          <el-button type="primary" :icon="Setting" :loading="saving" :disabled="!dirty" @click="save">保存设置</el-button>
+        </template>
+      </AdminPageHeader>
 
       <el-tabs v-model="activeTab" class="system-tabs">
         <el-tab-pane label="通用设置" name="general">

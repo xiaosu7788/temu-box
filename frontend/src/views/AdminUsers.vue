@@ -1,17 +1,21 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { ArrowDown, Check, CloseBold, Delete, EditPen, MoreFilled, Refresh, Select, Shop } from '@element-plus/icons-vue'
+import { ArrowDown, Check, CloseBold, Delete, EditPen, MoreFilled, Refresh, Search, Select, Shop, User as UserIcon, WarningFilled } from '@element-plus/icons-vue'
 import {
   bulkDeleteAdminUsers,
   bulkUpdateAdminUsers,
   deleteAdminUser,
   getAdminUsers,
+  getCategories,
+  getPermissionCatalog,
   updateAdminUser,
   updateUserStatus,
-  getCategories,
 } from '../api'
 import { confirmAction, notifyError, notifySuccess } from '../feedback'
-import type { User } from '../types'
+import PermissionEditor from '../components/PermissionEditor.vue'
+import AdminPageHeader from '../components/AdminPageHeader.vue'
+import AdminFilterBar from '../components/AdminFilterBar.vue'
+import type { PermissionCatalog, User } from '../types'
 
 const users = ref<User[]>([])
 const selectedUsers = ref<User[]>([])
@@ -22,45 +26,102 @@ const bulkSaving = ref(false)
 const editing = ref<User | null>(null)
 const editDialogVisible = ref(false)
 const bulkDialogVisible = ref(false)
-const MODULE_OPTIONS = [
-  { key: 'orders', label: '订单计算' },
-  { key: 'inventory', label: '库存管理' },
-  { key: 'activities', label: '批量报名活动' },
-  { key: 'tasks', label: '任务记录' },
-  { key: 'store', label: '店铺管理' },
-]
-const STORE_MODULE_OPTIONS = [
-  { key: 'goods', label: '商品查询' },
-  { key: 'create', label: '创建商品' },
-  { key: 'kefu', label: '客服自助' },
-  { key: 'actions', label: '操作记录' },
-]
 
-const editForm = reactive({
-  username: '',
-  display_name: '',
-  note: '',
-  password: '',
-  modules: [] as string[],
-  store_modules: [] as string[],
-  // 品类权限：空 = 全部品类
-  categories: [] as string[],
-})
-const bulkForm = reactive({ setDisplayName: false, display_name: '', setNote: false, note: '' })
+/** 权限面板：单用户 / 批量共用同一个抽屉 */
+const permissionVisible = ref(false)
+const permissionUsers = ref<User[]>([])
+const catalog = ref<PermissionCatalog | null>(null)
+
 /** 可供分配的品类（管理员接口一次拿全量） */
 const categoryOptions = ref<Array<{ code: string; name: string }>>([])
+
+const editForm = reactive({ username: '', display_name: '', note: '', password: '' })
+const bulkForm = reactive({ setDisplayName: false, display_name: '', setNote: false, note: '' })
 const selectedIds = computed(() => selectedUsers.value.filter((user) => user.role !== 'admin').map((user) => user.id))
 const canBulkEdit = computed(() => bulkForm.setDisplayName || bulkForm.setNote)
 
-// 店铺管理模块准入筛选：默认关闭，管理员逐个开通
-const storeFilter = ref<'all' | 'granted' | 'revoked'>('all')
-const storeSwitchSaving = ref<number | null>(null)
-const filteredUsers = computed(() => {
-  if (storeFilter.value === 'all') return users.value
-  const wantGranted = storeFilter.value === 'granted'
-  return users.value.filter((user) => (user.role === 'admin' ? true : !!user.store_access) === wantGranted)
+// ---- 检索与筛选：用户多了以后表格必须有入口，不然只能翻页找 ----
+const keyword = ref('')
+const statusFilter = ref<'all' | 'pending' | 'approved' | 'rejected'>('all')
+const permFilter = ref<'all' | 'no_modules' | 'no_categories' | 'store'>('all')
+
+const moduleLabels = computed(() => {
+  const map: Record<string, string> = {}
+  for (const item of catalog.value?.modules ?? []) map[item.key] = item.label
+  return map
 })
-const storeNotGrantedCount = computed(() => users.value.filter((user) => user.role !== 'admin' && !user.store_access).length)
+const storeLabels = computed(() => {
+  const map: Record<string, string> = {}
+  for (const item of catalog.value?.store_modules ?? []) map[item.key] = item.label
+  return map
+})
+
+function effectiveModules(user: User): string[] {
+  return user.effective_modules ?? user.modules ?? []
+}
+
+function moduleTags(user: User): string[] {
+  return effectiveModules(user).map((key) => moduleLabels.value[key] || key)
+}
+
+function storeTag(user: User): string {
+  const subs = user.effective_store_modules ?? []
+  if (!subs.length) return ''
+  return subs.map((key) => storeLabels.value[key] || key).slice(0, 2).join(' · ')
+}
+
+function categoryText(user: User): string {
+  if (user.categories_all) return '全部品类'
+  const count = (user.categories ?? []).length
+  return count ? `${count} 个品类` : '未配置品类'
+}
+
+const filteredUsers = computed(() => {
+  const text = keyword.value.trim().toLowerCase()
+  return users.value.filter((user) => {
+    if (text) {
+      const haystack = `${user.username} ${user.display_name || ''} ${user.note || ''}`.toLowerCase()
+      if (!haystack.includes(text)) return false
+    }
+    if (statusFilter.value !== 'all' && user.status !== statusFilter.value) return false
+    if (permFilter.value === 'no_modules') {
+      if (user.role === 'admin') return false
+      if (effectiveModules(user).length) return false
+    }
+    if (permFilter.value === 'no_categories') {
+      if (user.role === 'admin') return false
+      if (user.categories_all || (user.categories ?? []).length) return false
+    }
+    if (permFilter.value === 'store') {
+      if (user.role !== 'admin' && !effectiveModules(user).includes('store')) return false
+    }
+    return true
+  })
+})
+
+const stats = computed(() => {
+  const normal = users.value.filter((user) => user.role !== 'admin')
+  return {
+    total: normal.length,
+    pending: normal.filter((user) => user.status === 'pending').length,
+    noCategory: normal.filter((user) => !user.categories_all && !(user.categories ?? []).length).length,
+    store: normal.filter((user) => effectiveModules(user).includes('store')).length,
+  }
+})
+
+/** 指标卡既是概览也是快捷筛选：点一下就把表格过滤到对应人群 */
+function applyQuickFilter(key: 'all' | 'pending' | 'noCategory' | 'store') {
+  statusFilter.value = key === 'pending' ? 'pending' : 'all'
+  permFilter.value = key === 'noCategory' ? 'no_categories' : key === 'store' ? 'store' : 'all'
+}
+
+const activeQuickFilter = computed(() => {
+  if (statusFilter.value === 'pending' && permFilter.value === 'all') return 'pending'
+  if (statusFilter.value === 'all' && permFilter.value === 'no_categories') return 'noCategory'
+  if (statusFilter.value === 'all' && permFilter.value === 'store') return 'store'
+  if (statusFilter.value === 'all' && permFilter.value === 'all') return 'all'
+  return ''
+})
 
 async function load() {
   loading.value = true
@@ -72,6 +133,24 @@ async function load() {
     notifyError(error)
   } finally {
     loading.value = false
+  }
+}
+
+async function loadCatalog() {
+  try {
+    catalog.value = await getPermissionCatalog()
+  } catch {
+    catalog.value = null
+  }
+}
+
+/** 拉品类列表（/api/categories 已按当前用户过滤，管理员是全量） */
+async function loadCategoryOptions() {
+  try {
+    const list = await getCategories()
+    categoryOptions.value = (list || []).map((c) => ({ code: c.code, name: c.name || c.code }))
+  } catch {
+    categoryOptions.value = []
   }
 }
 
@@ -108,33 +187,27 @@ function statusType(status: User['status']) {
   return status === 'approved' ? 'success' : status === 'rejected' ? 'info' : 'warning'
 }
 
+// ---- 权限面板 ----
+function openPermissions(target: User | User[]) {
+  permissionUsers.value = Array.isArray(target) ? target : [target]
+  permissionVisible.value = true
+  if (!catalog.value) void loadCatalog()
+  if (!categoryOptions.value.length) void loadCategoryOptions()
+}
+
+async function onPermissionsSaved() {
+  selectedUsers.value = []
+  await load()
+}
+
+// ---- 编辑资料（权限已移出这个弹窗）----
 function openEdit(user: User) {
   editing.value = user
   editForm.username = user.username
   editForm.display_name = user.display_name || ''
   editForm.note = user.note || ''
   editForm.password = ''
-  // 老用户没配过 modules 时按默认（除店铺外全开）
-  editForm.modules = Array.isArray(user.modules)
-    ? [...user.modules]
-    : user.store_access
-      ? ['orders', 'inventory', 'activities', 'tasks', 'store']
-      : ['orders', 'inventory', 'activities', 'tasks']
-  editForm.categories = Array.isArray(user.categories) ? [...user.categories] : []
-  editForm.store_modules = Array.isArray(user.store_modules) && user.store_modules.length
-    ? [...user.store_modules]
-    : ['goods', 'create', 'kefu', 'actions']
   editDialogVisible.value = true
-}
-
-/** 拉品类列表（/api/categories 已按当前用户过滤，管理员是全量） */
-async function loadCategoryOptions() {
-  try {
-    const list = await getCategories()
-    categoryOptions.value = (list || []).map((c) => ({ code: c.code, name: c.name || c.code }))
-  } catch {
-    categoryOptions.value = []
-  }
 }
 
 async function saveUser() {
@@ -145,9 +218,6 @@ async function saveUser() {
     const updated = await updateAdminUser(targetId, {
       username: editForm.username.trim(),
       display_name: editForm.display_name.trim(),
-      modules: editForm.modules,
-      store_modules: editForm.store_modules,
-      categories: editForm.categories,
       note: editForm.note.trim(),
       password: editForm.password || undefined,
     })
@@ -182,12 +252,12 @@ async function removeUser(user: User) {
   }
 }
 
-
 function handleRowCommand(command: string, user: User) {
   if (command === 'edit') openEdit(user)
   if (command === 'delete') void removeUser(user)
 }
 
+// ---- 批量操作 ----
 function openBulkEdit() {
   bulkForm.setDisplayName = false
   bulkForm.display_name = ''
@@ -249,97 +319,95 @@ async function bulkDelete() {
 }
 
 function handleBulkCommand(command: string) {
+  if (command === 'permission') openPermissions(selectedUsers.value.filter((user) => user.role !== 'admin'))
   if (command === 'edit') openBulkEdit()
   if (command === 'enable') void bulkSetStatus('approved')
   if (command === 'disable') void bulkSetStatus('rejected')
-  if (command === 'store-on') void bulkSetStoreAccess(true)
-  if (command === 'store-off') void bulkSetStoreAccess(false)
   if (command === 'delete') void bulkDelete()
-}
-
-/** 行内开关：关闭时必须二次确认（会强制退出该用户的店铺会话） */
-async function toggleStoreAccess(user: User, enabled: boolean) {
-  if (user.role === 'admin') return
-  if (!enabled && !await confirmAction(
-    `关闭「${user.username}」的店铺管理模块？该用户当前的店铺会话会被强制退出登录，前端入口也会隐藏。`,
-    '关闭店铺管理模块',
-  )) {
-    return
-  }
-  storeSwitchSaving.value = user.id
-  try {
-    Object.assign(user, await updateAdminUser(user.id, { store_access: enabled }))
-    notifySuccess(enabled ? '已开通店铺管理模块' : '已关闭店铺管理模块')
-  } catch (error) {
-    notifyError(error)
-    await load()
-  } finally {
-    storeSwitchSaving.value = null
-  }
-}
-
-async function bulkSetStoreAccess(enabled: boolean) {
-  if (!selectedIds.value.length) return
-  const label = enabled ? '开通' : '关闭'
-  const extra = enabled ? '' : '，并强制退出这些用户当前的店铺会话'
-  if (!await confirmAction(
-    `确定${label}选中的 ${selectedIds.value.length} 个用户的店铺管理模块${extra}吗？`,
-    `批量${label}店铺管理模块`,
-  )) return
-  bulkSaving.value = true
-  try {
-    const result = await bulkUpdateAdminUsers({ user_ids: selectedIds.value, store_access: enabled })
-    const revoked = result.store_sessions_revoked || 0
-    selectedUsers.value = []
-    await load()
-    notifySuccess(`已${label} ${result.updated} 个用户${revoked ? `，强制退出 ${revoked} 个店铺会话` : ''}`)
-  } catch (error) {
-    notifyError(error)
-  } finally {
-    bulkSaving.value = false
-  }
 }
 
 onMounted(() => {
   void load()
+  void loadCatalog()
   void loadCategoryOptions()
 })
 </script>
 
 <template>
   <section class="section-band admin-subpage admin-users-page">
-    <div class="section-heading">
-      <div class="subpage-title"><div><h2>用户管理</h2><p>审核并管理普通用户账号、显示名称与内部备注</p></div></div>
-      <div class="user-toolbar">
+    <AdminPageHeader title="用户管理" description="审核账号、配置功能权限与品类范围——权限点「权限」单独设置，和账号资料分开">
+      <template #actions>
+        <div class="user-toolbar">
         <el-tag v-if="selectedIds.length" type="primary" effect="plain">已选 {{ selectedIds.length }} 人</el-tag>
-        <el-select v-model="storeFilter" class="store-filter" aria-label="按店铺管理开通状态筛选">
-          <el-option label="店铺管理：全部" value="all" />
-          <el-option label="已开通店铺管理" value="granted" />
-          <el-option label="未开通店铺管理" value="revoked" />
-        </el-select>
         <el-dropdown v-if="selectedIds.length" trigger="click" @command="handleBulkCommand">
           <el-button type="primary" :icon="MoreFilled" :loading="bulkSaving">
             批量操作<el-icon class="el-icon--right"><ArrowDown /></el-icon>
           </el-button>
           <template #dropdown>
             <el-dropdown-menu>
+              <el-dropdown-item command="permission" :icon="Select">批量设置权限</el-dropdown-item>
               <el-dropdown-item command="edit" :icon="EditPen">批量编辑名称/备注</el-dropdown-item>
               <el-dropdown-item command="enable" :icon="Check">批量启用</el-dropdown-item>
               <el-dropdown-item command="disable" :icon="CloseBold">批量禁用</el-dropdown-item>
-              <el-dropdown-item command="store-on" :icon="Shop" divided>批量开通店铺管理</el-dropdown-item>
-              <el-dropdown-item command="store-off" :icon="Shop">批量关闭店铺管理</el-dropdown-item>
               <el-dropdown-item command="delete" :icon="Delete" divided>批量删除</el-dropdown-item>
             </el-dropdown-menu>
           </template>
         </el-dropdown>
         <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
-      </div>
+        </div>
+      </template>
+    </AdminPageHeader>
+
+    <!-- 指标卡：先回答「用户群里现在有几件事要处理」，点卡片即筛选 -->
+    <div class="admin-stat-grid">
+      <button type="button" class="admin-stat-card" :class="{ active: activeQuickFilter === 'all' }" @click="applyQuickFilter('all')">
+        <span class="admin-stat-card__icon is-blue"><el-icon><UserIcon /></el-icon></span>
+        <span class="admin-stat-card__body">
+          <strong class="admin-stat-card__value">{{ stats.total }}</strong>
+          <span class="admin-stat-card__label">全部用户</span>
+        </span>
+      </button>
+      <button type="button" class="admin-stat-card" :class="{ active: activeQuickFilter === 'pending' }" @click="applyQuickFilter('pending')">
+        <span class="admin-stat-card__icon is-orange"><el-icon><WarningFilled /></el-icon></span>
+        <span class="admin-stat-card__body">
+          <strong class="admin-stat-card__value">{{ stats.pending }}</strong>
+          <span class="admin-stat-card__label">待审核</span>
+        </span>
+      </button>
+      <button type="button" class="admin-stat-card" :class="{ active: activeQuickFilter === 'noCategory' }" @click="applyQuickFilter('noCategory')">
+        <span class="admin-stat-card__icon is-red"><el-icon><CloseBold /></el-icon></span>
+        <span class="admin-stat-card__body">
+          <strong class="admin-stat-card__value">{{ stats.noCategory }}</strong>
+          <span class="admin-stat-card__label">未配品类</span>
+        </span>
+      </button>
+      <button type="button" class="admin-stat-card" :class="{ active: activeQuickFilter === 'store' }" @click="applyQuickFilter('store')">
+        <span class="admin-stat-card__icon is-green"><el-icon><Shop /></el-icon></span>
+        <span class="admin-stat-card__body">
+          <strong class="admin-stat-card__value">{{ stats.store }}</strong>
+          <span class="admin-stat-card__label">已开通店铺</span>
+        </span>
+      </button>
     </div>
 
-    <el-alert class="users-hint" type="info" :closable="false" show-icon>
-      勾选表头可全选普通用户；管理员账号不可批量编辑或删除。备注仅管理员可见，不会显示给用户。
-      店铺管理模块默认关闭，需逐个开通（当前 {{ storeNotGrantedCount }} 个用户未开通）；关闭时会强制退出该用户已登录的店铺会话。
-    </el-alert>
+    <AdminFilterBar>
+      <el-input v-model="keyword" :prefix-icon="Search" clearable placeholder="搜索用户名 / 显示名称 / 备注" class="filter-search" />
+      <el-select v-model="statusFilter" class="filter-select" aria-label="按状态筛选">
+        <el-option label="全部状态" value="all" />
+        <el-option label="待审核" value="pending" />
+        <el-option label="已启用" value="approved" />
+        <el-option label="已禁用" value="rejected" />
+      </el-select>
+      <el-select v-model="permFilter" class="filter-select" aria-label="按权限筛选">
+        <el-option label="全部权限" value="all" />
+        <el-option label="无任何模块" value="no_modules" />
+        <el-option label="未配置品类" value="no_categories" />
+        <el-option label="已开通店铺" value="store" />
+      </el-select>
+      <template #stats>
+        共 {{ stats.total }} 人 · 待审核 {{ stats.pending }} · 未配品类 {{ stats.noCategory }} · 店铺 {{ stats.store }}
+      </template>
+    </AdminFilterBar>
 
     <el-table
       v-loading="loading"
@@ -349,36 +417,56 @@ onMounted(() => {
       @selection-change="onSelectionChange"
     >
       <el-table-column type="selection" width="48" :selectable="canSelect" />
-      <el-table-column prop="username" label="用户名" min-width="140" />
-      <el-table-column prop="display_name" label="显示名称" min-width="135">
-        <template #default="scope">{{ scope.row.display_name || '—' }}</template>
+      <el-table-column label="用户" min-width="170">
+        <template #default="scope">
+          <div class="user-cell">
+            <span class="user-avatar" :class="{ 'is-admin': scope.row.role === 'admin' }">
+              {{ [...(scope.row.display_name || scope.row.username)][0]?.toUpperCase() }}
+            </span>
+            <span class="user-cell-copy">
+              <strong>{{ scope.row.username }}</strong>
+              <span v-if="scope.row.display_name">{{ scope.row.display_name }}</span>
+              <span v-if="scope.row.note" class="user-note" :title="scope.row.note">{{ scope.row.note }}</span>
+            </span>
+          </div>
+        </template>
       </el-table-column>
-      <el-table-column label="备注" min-width="160" show-overflow-tooltip>
-        <template #default="scope">{{ scope.row.note || '—' }}</template>
+      <el-table-column label="权限" min-width="260">
+        <template #default="scope">
+          <div v-if="scope.row.role === 'admin'" class="perm-cell">
+            <span class="perm-admin">管理员 · 全部权限</span>
+          </div>
+          <div v-else class="perm-cell">
+            <div class="perm-tags">
+              <template v-if="moduleTags(scope.row).length">
+                <span v-for="label in moduleTags(scope.row).slice(0, 3)" :key="label" class="perm-pill">{{ label }}</span>
+                <span v-if="moduleTags(scope.row).length > 3" class="perm-pill perm-pill--more">
+                  +{{ moduleTags(scope.row).length - 3 }}
+                </span>
+              </template>
+              <span v-else class="perm-none">无模块权限</span>
+              <span v-if="scope.row.modules_configured === false" class="perm-pill perm-pill--dim">按默认</span>
+            </div>
+            <div class="perm-sub">
+              <span :class="{ 'perm-warn': !scope.row.categories_all && !(scope.row.categories ?? []).length }">
+                {{ categoryText(scope.row) }}
+              </span>
+              <span v-if="storeTag(scope.row)" class="perm-sub-sep">· {{ storeTag(scope.row) }}</span>
+            </div>
+          </div>
+        </template>
       </el-table-column>
-      <el-table-column prop="role" label="角色" width="88" />
       <el-table-column label="状态" width="100">
         <template #default="scope"><el-tag :type="statusType(scope.row.status)" size="small">{{ statusText(scope.row.status) }}</el-tag></template>
-      </el-table-column>
-      <el-table-column label="店铺管理" width="118">
-        <template #default="scope">
-          <el-switch
-            v-if="scope.row.role !== 'admin'"
-            :model-value="!!scope.row.store_access"
-            :loading="storeSwitchSaving === scope.row.id"
-            size="small"
-            @update:model-value="(value: boolean | string | number) => toggleStoreAccess(scope.row, Boolean(value))"
-          />
-          <span v-else class="admin-row-hint">始终开通</span>
-        </template>
       </el-table-column>
       <el-table-column label="注册时间" min-width="165">
         <template #default="scope"><span class="user-date">{{ formatLocalDateTime(scope.row.created_at) }}</span></template>
       </el-table-column>
-      <el-table-column label="操作" width="190" fixed="right">
+      <el-table-column label="操作" width="230" fixed="right">
         <template #default="scope">
           <div class="row-actions">
             <template v-if="scope.row.role !== 'admin'">
+              <el-button size="small" type="primary" plain @click="openPermissions(scope.row)">权限</el-button>
               <el-button v-if="scope.row.status === 'pending'" size="small" type="success" :icon="Select" @click="changeStatus(scope.row, 'approve')">通过</el-button>
               <el-button v-if="scope.row.status !== 'rejected'" size="small" plain type="warning" :icon="CloseBold" @click="changeStatus(scope.row, 'disable')">禁用</el-button>
               <el-button v-else size="small" plain type="success" :icon="Check" @click="changeStatus(scope.row, 'enable')">启用</el-button>
@@ -386,47 +474,40 @@ onMounted(() => {
                 <el-button size="small" circle :icon="MoreFilled" aria-label="更多操作" />
                 <template #dropdown>
                   <el-dropdown-menu>
-                                      <el-dropdown-item command="edit" :icon="EditPen" divided>编辑资料</el-dropdown-item>
+                    <el-dropdown-item command="edit" :icon="EditPen">编辑资料</el-dropdown-item>
                     <el-dropdown-item command="delete" :icon="Delete" divided>删除用户</el-dropdown-item>
                   </el-dropdown-menu>
                 </template>
               </el-dropdown>
             </template>
+            <span v-else class="admin-row-hint">不可编辑</span>
           </div>
         </template>
       </el-table-column>
     </el-table>
     <el-empty v-if="!loading && !users.length" description="暂无用户" />
 
-    <el-dialog v-model="editDialogVisible" title="编辑用户" width="min(520px, calc(100vw - 32px))" :close-on-click-modal="false" destroy-on-close>
+    <!-- 权限面板：单个 / 批量共用 -->
+    <PermissionEditor
+      v-model="permissionVisible"
+      :users="permissionUsers"
+      :catalog="catalog"
+      :categories="categoryOptions"
+      @saved="onPermissionsSaved"
+    />
+
+    <el-dialog v-model="editDialogVisible" title="编辑用户资料" width="min(520px, calc(100vw - 32px))" :close-on-click-modal="false" destroy-on-close>
       <el-form label-position="top" @submit.prevent="saveUser">
         <el-form-item label="用户名"><el-input v-model="editForm.username" maxlength="80" autocomplete="off" /></el-form-item>
         <el-form-item label="显示名称"><el-input v-model="editForm.display_name" maxlength="120" placeholder="请输入显示名称" /></el-form-item>
         <el-form-item label="管理员备注"><el-input v-model="editForm.note" type="textarea" :rows="3" maxlength="500" show-word-limit placeholder="仅管理员可见" /></el-form-item>
         <el-form-item label="重置密码"><el-input v-model="editForm.password" type="password" show-password maxlength="128" autocomplete="new-password" placeholder="不修改密码请留空" /></el-form-item>
-        <el-form-item label="模块权限">
-          <el-checkbox-group v-model="editForm.modules">
-            <el-checkbox v-for="m in MODULE_OPTIONS" :key="m.key" :value="m.key">{{ m.label }}</el-checkbox>
-          </el-checkbox-group>
-          <p class="perm-hint">未勾选的模块，该用户登录后看不到入口，直接输地址也会被拦回首页</p>
-        </el-form-item>
-        <el-form-item v-if="editForm.modules.includes('store')" label="店铺管理内的模块">
-          <el-checkbox-group v-model="editForm.store_modules">
-            <el-checkbox v-for="m in STORE_MODULE_OPTIONS" :key="m.key" :value="m.key">{{ m.label }}</el-checkbox>
-          </el-checkbox-group>
-          <p class="perm-hint">只勾「商品查询」时，该用户只能看看商品，不能创建商品</p>
-        </el-form-item>
-        <el-form-item label="品类权限">
-          <el-checkbox-group v-if="categoryOptions.length" v-model="editForm.categories">
-            <el-checkbox v-for="c in categoryOptions" :key="c.code" :value="c.code">{{ c.name }}</el-checkbox>
-          </el-checkbox-group>
-          <span v-else class="perm-empty">还没有品类，请先在「品类管理」里新建</span>
-          <p class="perm-hint">
-            不勾 = 没有任何品类权限，订单计算/库存/报名活动都是空的
-          </p>
-        </el-form-item>
+        <p class="perm-hint">功能权限和品类范围在列表的「权限」里设置。</p>
       </el-form>
-      <template #footer><el-button @click="editDialogVisible = false">取消</el-button><el-button type="primary" :loading="saving" :disabled="editForm.username.trim().length < 3 || (!!editForm.password && editForm.password.length < 8)" @click="saveUser">保存</el-button></template>
+      <template #footer>
+        <el-button @click="editDialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="saving" :disabled="editForm.username.trim().length < 3 || (!!editForm.password && editForm.password.length < 8)" @click="saveUser">保存</el-button>
+      </template>
     </el-dialog>
 
     <el-dialog v-model="bulkDialogVisible" title="批量编辑用户" width="min(520px, calc(100vw - 32px))" :close-on-click-modal="false" destroy-on-close>
@@ -441,47 +522,15 @@ onMounted(() => {
           <el-input v-model="bulkForm.note" type="textarea" :rows="3" :disabled="!bulkForm.setNote" maxlength="500" show-word-limit placeholder="留空可清除所选用户的备注" />
         </el-form-item>
       </el-form>
-      <template #footer><el-button @click="bulkDialogVisible = false">取消</el-button><el-button type="primary" :loading="bulkSaving" :disabled="!canBulkEdit" @click="saveBulkEdit">应用到所选用户</el-button></template>
+      <template #footer>
+        <el-button @click="bulkDialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="bulkSaving" :disabled="!canBulkEdit" @click="saveBulkEdit">应用到所选用户</el-button>
+      </template>
     </el-dialog>
-
-
   </section>
 </template>
 
 <style scoped>
-.perm-empty {
-  font-size: 12px;
-  color: #909399;
-}
-
-.credential-password {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 13px;
-}
-
-.acct-main {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 13px;
-}
-
-.acct-sub {
-  color: var(--muted, #6b7280);
-  font-size: 12px;
-}
-
-.binding-error {
-  color: var(--danger, #dc2626);
-  font-size: 12px;
-}
-
-.credential-note {
-  margin: 10px 0 0;
-  color: var(--muted, #6b7280);
-  font-size: 12px;
-}
-
 .user-toolbar,
 .row-actions {
   display: flex;
@@ -494,12 +543,117 @@ onMounted(() => {
   justify-content: flex-end;
 }
 
-.users-hint {
-  margin: 12px 0;
+.filter-search {
+  width: 260px;
 }
 
-.store-filter {
-  width: 168px;
+.filter-select {
+  width: 150px;
+}
+
+.user-cell {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.user-avatar {
+  width: 32px;
+  height: 32px;
+  display: grid;
+  place-items: center;
+  flex: 0 0 32px;
+  color: var(--primary);
+  background: #eff4ff;
+  border-radius: 50%;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.user-avatar.is-admin {
+  color: #b54708;
+  background: #fff6e8;
+}
+
+.user-cell-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.user-cell strong {
+  font-size: 13px;
+  color: var(--text-strong);
+  font-weight: 600;
+}
+
+.user-cell span {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.user-note {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 220px;
+}
+
+.perm-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.perm-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.perm-pill {
+  padding: 1px 8px;
+  font-size: 12px;
+  color: var(--text-regular);
+  background: #f2f4f7;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.perm-pill--more {
+  color: var(--text-muted);
+}
+
+.perm-pill--dim {
+  color: var(--text-placeholder);
+  background: transparent;
+  border: 1px dashed var(--border);
+}
+
+.perm-none {
+  font-size: 12px;
+  color: #b54708;
+}
+
+.perm-admin {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.perm-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.perm-warn {
+  color: #b54708;
+}
+
+.perm-sub-sep {
+  color: var(--text-placeholder);
 }
 
 .user-date {
@@ -518,14 +672,20 @@ onMounted(() => {
   font-size: 13px;
 }
 
-@media (max-width: 760px) {
-  .user-toolbar {
-    justify-content: flex-start;
-  }
-}
 .perm-hint {
   margin: 4px 0 0;
   color: var(--muted, #9ca3af);
   font-size: 12px;
+}
+
+@media (max-width: 760px) {
+  .user-toolbar {
+    justify-content: flex-start;
+  }
+
+  .filter-search,
+  .filter-select {
+    width: 100%;
+  }
 }
 </style>

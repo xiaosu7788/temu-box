@@ -1512,8 +1512,12 @@ def list_users() -> list[dict]:
     with db_session() as session:
         return [user_dict(row) for row in session.scalars(select(User).order_by(User.id.desc())).all()]
 
-def bulk_update_users(user_ids: list[int], *, display_name: Optional[str] = None, note: Optional[str] = None, status: Optional[str] = None, store_access: Optional[bool] = None) -> list[dict]:
-    """原子批量更新普通用户资料/状态，禁止混入管理员账号。"""
+def bulk_update_users(user_ids: list[int], *, display_name: Optional[str] = None, note: Optional[str] = None, status: Optional[str] = None, store_access: Optional[bool] = None, modules: Optional[list] = None, store_modules: Optional[list] = None, categories: Optional[list] = None) -> list[dict]:
+    """原子批量更新普通用户资料/状态/权限，禁止混入管理员账号。
+
+    `modules` / `store_modules` / `categories` 传 `None` 表示不动；传列表（含空列表）按传入值覆盖。
+    哨兵与通配符的翻译在 main.py 用 permissions 完成，这里只负责落库。
+    """
     ids = list(dict.fromkeys(user_ids))
     if status is not None and status not in {"approved", "rejected"}:
         raise ValueError("批量状态只能设为启用或禁用")
@@ -1533,6 +1537,14 @@ def bulk_update_users(user_ids: list[int], *, display_name: Optional[str] = None
                 row.approved_at = datetime.now(timezone.utc) if status == "approved" else None
             if store_access is not None:
                 row.store_access = bool(store_access)
+            if modules is not None:
+                row.modules = _dump_json_list(modules)
+                # store_access 与 modules 里的 "store" 保持同步（老代码仍读它）
+                row.store_access = "store" in [str(x) for x in modules]
+            if store_modules is not None:
+                row.store_modules = _dump_json_list(store_modules)
+            if categories is not None:
+                row.categories = json.dumps(list(categories), ensure_ascii=False)
         return [user_dict(row) for row in rows]
 
 

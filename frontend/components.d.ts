@@ -11,10 +11,13 @@ export {}
 /* prettier-ignore */
 declare module 'vue' {
   export interface GlobalComponents {
+    AdminFilterBar: typeof import('./src/components/AdminFilterBar.vue')['default']
     AdminLayout: typeof import('./src/components/AdminLayout.vue')['default']
+    AdminPageHeader: typeof import('./src/components/AdminPageHeader.vue')['default']
     AnimatedNumber: typeof import('./src/components/AnimatedNumber.vue')['default']
     CategoryPicker: typeof import('./src/components/CategoryPicker.vue')['default']
     ColorPicker: typeof import('./src/components/ColorPicker.vue')['default']
+    CommandPalette: typeof import('./src/components/CommandPalette.vue')['default']
     CopyableText: typeof import('./src/components/CopyableText.vue')['default']
     CostRules: typeof import('./src/components/CostRules.vue')['default']
     ElAlert: typeof import('element-plus/es')['ElAlert']
@@ -70,6 +73,7 @@ declare module 'vue' {
     ImageCropper: typeof import('./src/components/ImageCropper.vue')['default']
     InventoryTopbar: typeof import('./src/components/InventoryTopbar.vue')['default']
     MaterialPicker: typeof import('./src/components/MaterialPicker.vue')['default']
+    PermissionEditor: typeof import('./src/components/PermissionEditor.vue')['default']
     ProductCreateBatch: typeof import('./src/components/ProductCreateBatch.vue')['default']
     ProductCreateManual: typeof import('./src/components/ProductCreateManual.vue')['default']
     RegionPicker: typeof import('./src/components/RegionPicker.vue')['default']

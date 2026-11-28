@@ -1,5 +1,5 @@
 import axios from 'axios'
-import type { ActivityIdProfitRule, ActivitySkuPreview, ActivitySkuPreviewItem, ActivitySkuRules, ActivityTaskItem, AdminStoreSession, AppSettings, AuditLogPage, BulkActivityResult, CategoryPage, CategorySummary, CleanupResult, HalfHeadcostItem, InventoryCategory, InventoryDiffItem, InventoryPreview, InventoryStatus, MonitoringSnapshot, ProductCategoryChildren, ProductCategoryPathInfo, ProductConstants, ProductRegions, ProductSizeSpecConfig, ProductSizeTemplate, ProductCategorySuggest, ProductBatchState, ProductCreateForm, ProductCreateResult, ProductDescribeResult, ProductMaterialImage, ProductPreviewResult, ProductStoreEnv, ProductTemplateInfo, RegionProfile, RegionSummary, SkuResult, AdminUserStoreAccounts, AdminUserStoreBinding, StoreAccount, StoreGoodsDetail, StoreGoodsFilters, StoreGoodsLifecycle, StoreGoodsPage, StoreKefuAction, StoreKefuActionPayload, StoreKefuBatchPayload, StoreKefuBatchView, StoreKefuCard, StoreKefuMessage, StoreKefuQueryBatchResult, StoreKefuQueryResult, StoreKefuTool, StoreLoginLog, StoreSession, StoreSite, SystemSettings, SystemSettingsInfo, TaskItem, User, UpdateJobResponse, UpdateStartResponse, UpdateStatusResponse, VersionInfo, WeightHeadcostItem } from './types'
+import type { ActivityIdProfitRule, ActivitySkuPreview, ActivitySkuPreviewItem, ActivitySkuRules, ActivityTaskItem, AdminStoreSession, AppSettings, AuditLogPage, BulkActivityResult, CategoryPage, CategorySummary, CleanupResult, HalfHeadcostItem, InventoryCategory, InventoryDiffItem, InventoryPreview, InventoryStatus, MonitoringSnapshot, ProductCategoryChildren, ProductCategoryPathInfo, ProductConstants, ProductRegions, ProductSizeSpecConfig, ProductSizeTemplate, ProductCategorySuggest, ProductBatchState, ProductCreateForm, ProductCreateResult, ProductDescribeResult, ProductMaterialImage, ProductPreviewResult, PermissionCatalog, ProductStoreEnv, ProductTemplateInfo, RegionProfile, RegionSummary, SkuResult, AdminUserStoreAccounts, AdminUserStoreBinding, StoreAccount, StoreGoodsDetail, StoreGoodsFilters, StoreGoodsLifecycle, StoreGoodsPage, StoreKefuAction, StoreKefuActionPayload, StoreKefuBatchPayload, StoreKefuBatchView, StoreKefuCard, StoreKefuMessage, StoreKefuQueryBatchResult, StoreKefuQueryResult, StoreKefuTool, StoreLoginLog, StoreSession, StoreSite, SystemSettings, SystemSettingsInfo, TaskItem, User, UpdateJobResponse, UpdateStartResponse, UpdateStatusResponse, VersionInfo, WeightHeadcostItem } from './types'
 
 const http = axios.create({
   baseURL: '/api',
@@ -1134,6 +1134,12 @@ export async function getAdminUsers() {
   return data.items
 }
 
+/** 权限面板的模块 / 模板元数据（后端单一来源，新增模块不用改前端） */
+export async function getPermissionCatalog() {
+  const { data } = await http.get<PermissionCatalog>('/permissions')
+  return data
+}
+
 export type AdminUserStatusAction = 'approve' | 'enable' | 'disable'
 
 export async function updateUserStatus(id: number, status: AdminUserStatusAction) {
@@ -1141,12 +1147,31 @@ export async function updateUserStatus(id: number, status: AdminUserStatusAction
   return data
 }
 
-export async function updateAdminUser(id: number, payload: { username?: string; display_name?: string; note?: string; password?: string; store_access?: boolean; modules?: string[]; store_modules?: string[]; categories?: string[] }) {
+export interface AdminUserPermissionPayload {
+  /** 空数组 = 显式关掉全部（服务端写哨兵，不会退回默认） */
+  modules?: string[]
+  store_modules?: string[]
+  /** `['*']` = 全部品类（含以后新增）；空数组 = 没有任何品类 */
+  categories?: string[]
+}
+
+export async function updateAdminUser(
+  id: number,
+  payload: { username?: string; display_name?: string; note?: string; password?: string; store_access?: boolean } & AdminUserPermissionPayload,
+) {
   const { data } = await http.patch<User>(`/admin/users/${id}`, payload)
   return data
 }
 
-export async function bulkUpdateAdminUsers(payload: { user_ids: number[]; display_name?: string; note?: string; status?: 'approved' | 'rejected'; store_access?: boolean }) {
+export async function bulkUpdateAdminUsers(
+  payload: {
+    user_ids: number[]
+    display_name?: string
+    note?: string
+    status?: 'approved' | 'rejected'
+    store_access?: boolean
+  } & AdminUserPermissionPayload,
+) {
   const { data } = await http.patch<{ items: User[]; updated: number; store_sessions_revoked?: number }>('/admin/users/bulk', payload)
   return data
 }

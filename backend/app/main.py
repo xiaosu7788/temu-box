@@ -280,6 +280,7 @@ def allowed_category_codes(user: dict) -> Optional[list[str]]:
     """用户有权限的品类 code 列表。
 
     - None：管理员，不受限；
+    - ["*"]：显式「全部品类」，包含以后新增的品类；
     - []  ：普通用户但一个品类都没配 → 任何品类都不可用（不是"全部"）。
     """
     if user.get("role") == "admin":
@@ -287,17 +288,23 @@ def allowed_category_codes(user: dict) -> Optional[list[str]]:
     return [str(x).strip() for x in (user.get("categories") or []) if str(x).strip()]
 
 
+def unrestricted_categories(user: dict) -> bool:
+    """品类是否不受限（管理员或勾了「全部品类」）。"""
+    allowed = allowed_category_codes(user)
+    return allowed is None or permissions.ALL_CATEGORIES in allowed
+
+
 def guard_category(user: dict, code: Optional[str]) -> Optional[str]:
     """校验品类权限。
 
-    - 管理员（None）：原样返回；
+    - 管理员 / 全部品类：原样返回；
     - 普通用户一个品类都没配：403，页面据此显示空；
     - 有权限但没传 code：落到第一个有权限的；
     - 传了但不在白名单：403。
     """
-    allowed = allowed_category_codes(user)
-    if allowed is None:
+    if unrestricted_categories(user):
         return code
+    allowed = allowed_category_codes(user) or []
     if not allowed:
         raise HTTPException(status_code=403, detail="未配置品类权限")
     if not code:
@@ -313,8 +320,8 @@ def allowed_inventory_categories(user: dict) -> list[str]:
     品类通过 Category.inventory_category 绑定库存类目；空列表 = 不限。
     """
     codes = allowed_category_codes(user)
-    if codes is None:
-        return []          # 管理员：不限
+    if codes is None or permissions.ALL_CATEGORIES in codes:
+        return []          # 管理员 / 全部品类：不限
     out: list[str] = []
     for c in list_categories():
         if str(c.get("code")) in codes:
@@ -341,8 +348,8 @@ def guard_inventory_category(user: dict, inventory_category: Optional[str]) -> s
 def public_categories(region_code: Optional[str] = Query(None, max_length=16), _user: dict = Depends(current_user)):
     items = list_categories(region_code=region_code)
     allowed = allowed_category_codes(_user)
-    if allowed is not None:
-        items = [c for c in items if str(c.get("code")) in allowed]
+    if not unrestricted_categories(_user):
+        items = [c for c in items if str(c.get("code")) in (allowed or [])]
     return {"items": items}
 
 
@@ -2249,7 +2256,9 @@ def permission_catalog(_user: dict = Depends(current_user)):
 
 @app.get("/api/admin/users")
 def admin_users(_admin: dict = Depends(admin_user)):
-    return {"items": list_users()}
+    """用户列表。每项带权限快照：区分「未配置（走默认）」与「显式全关」，
+    并把品类通配符翻译成 `categories_all`，前端不需要知道哨兵与 `*`。"""
+    return {"items": [{**user, **permissions.snapshot_for_admin(user)} for user in list_users()]}
 
 
 @app.get("/api/admin/users/{user_id}/store-accounts")
@@ -2350,9 +2359,16 @@ def disable_user(user_id: int, request: Request, _admin: dict = Depends(admin_us
 
 @app.patch("/api/admin/users/bulk")
 def admin_bulk_update_users(payload: AdminUserBulkUpdateRequest, request: Request, _admin: dict = Depends(admin_user)):
+    """批量改资料 / 状态 / 权限。
+
+    权限字段和模块权限面板同构：`modules` / `store_modules` 传空数组 = 显式全关，
+    `categories` 传 `["*"]` = 全部品类。
+    """
     fields = payload.model_fields_set
-    if not fields.intersection({"display_name", "note", "status", "store_access"}):
+    permission_fields = {"modules", "store_modules", "categories"}
+    if not fields.intersection({"display_name", "note", "status", "store_access"} | permission_fields):
         raise HTTPException(status_code=400, detail="请至少选择一个要批量修改的字段")
+    known_categories = {str(c.get("code")) for c in list_categories()}
     try:
         items = bulk_update_users(
             payload.user_ids,
@@ -2360,17 +2376,29 @@ def admin_bulk_update_users(payload: AdminUserBulkUpdateRequest, request: Reques
             note=(payload.note or "").strip() if "note" in fields else None,
             status=payload.status if "status" in fields else None,
             store_access=payload.store_access if "store_access" in fields else None,
+            modules=permissions.modules_for_storage(payload.modules) if "modules" in fields else None,
+            store_modules=permissions.store_modules_for_storage(payload.store_modules) if "store_modules" in fields else None,
+            categories=permissions.normalize_categories(payload.categories, known_categories) if "categories" in fields else None,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    # 收回模块权限时必须同时销毁店铺会话：否则会话仍占着该 Temu 账号，别处无法登录
+    # 收回店铺权限时必须同时销毁店铺会话：否则会话仍占着该 Temu 账号，别处无法登录
     revoked = 0
-    if "store_access" in fields and payload.store_access is False:
+    if fields.intersection({"store_access", "modules"}):
         for item in items:
+            if "store" in permissions.modules_of(item):
+                continue
             if store_session.revoke(item["id"], reason="access_revoked", ip=_client_ip(request)):
                 revoked += 1
-    audit.record(_admin, "user.bulk_update", "user", "bulk", f"批量更新 {len(items)} 个用户", request)
-    return {"items": items, "updated": len(items), "store_sessions_revoked": revoked}
+    detail = f"批量更新 {len(items)} 个用户"
+    if fields & permission_fields:
+        detail += "（含权限）"
+    audit.record(_admin, "user.bulk_update", "user", "bulk", detail, request)
+    return {
+        "items": [{**item, **permissions.snapshot_for_admin(item)} for item in items],
+        "updated": len(items),
+        "store_sessions_revoked": revoked,
+    }
 
 
 @app.post("/api/admin/users/bulk-delete")
@@ -2399,19 +2427,14 @@ def admin_update_user(user_id: int, payload: AdminUserUpdateRequest, request: Re
         if existing and existing["id"] != user_id:
             raise HTTPException(status_code=409, detail="用户名已存在")
     store_access = payload.store_access if "store_access" in fields else None
-    # 模块权限：只传了的才改，未传保持原样
-    modules = payload.modules if "modules" in fields else None
-    store_modules = payload.store_modules if "store_modules" in fields else None
-    # 品类权限：只接受真实存在的品类 code，去重保序；空列表 = 全部品类
+    # 模块权限：只传了的才改，未传保持原样；空列表 = 显式全关（写哨兵，不退化成默认）
+    modules = permissions.modules_for_storage(payload.modules) if "modules" in fields else None
+    store_modules = permissions.store_modules_for_storage(payload.store_modules) if "store_modules" in fields else None
+    # 品类权限：接受真实存在的品类 code 与通配符 `*`，去重保序；空列表 = 没有任何品类
     categories = None
     if "categories" in fields:
         known = {str(c.get("code")) for c in list_categories()}
-        seen: list[str] = []
-        for code in payload.categories or []:
-            code = str(code).strip()
-            if code in known and code not in seen:
-                seen.append(code)
-        categories = seen
+        categories = permissions.normalize_categories(payload.categories, known)
     user = update_user_credentials(
         user_id,
         username=username if payload.username is not None else None,
@@ -2426,12 +2449,15 @@ def admin_update_user(user_id: int, payload: AdminUserUpdateRequest, request: Re
     if not user:
         raise HTTPException(status_code=404, detail="用户不存在")
     # 关闭店铺管理模块 → 立刻销毁该用户的店铺会话（释放被占用的 Temu 账号）
-    revoked = False
-    if store_access is False:
-        revoked = store_session.revoke(user_id, reason="access_revoked", ip=_client_ip(request))
+    store_removed = store_access is False or ("modules" in fields and "store" not in permissions.modules_of(user))
+    revoked = store_session.revoke(user_id, reason="access_revoked", ip=_client_ip(request)) if store_removed else False
     changed = [name for name in ("username", "display_name", "note", "store_access") if name in fields]
     if payload.password:
         changed.append("password")
+    if fields.intersection({"modules", "store_modules"}):
+        changed.append("权限")
+    if "categories" in fields:
+        changed.append("品类权限")
     audit.record(_admin, "user.update", "user", user["username"], f"修改用户账号（{', '.join(changed) or '无字段变化'}）", request)
     if store_access is not None:
         audit.record(
@@ -2443,7 +2469,7 @@ def admin_update_user(user_id: int, payload: AdminUserUpdateRequest, request: Re
             + ("（已强制退出店铺会话）" if revoked else ""),
             request,
         )
-    return user
+    return {**user, **permissions.snapshot_for_admin(user)}
 
 
 @app.delete("/api/admin/users/{user_id}")
