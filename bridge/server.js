@@ -301,6 +301,15 @@ async function login(account, password, mallId, verifyCode) {
     throw error;
   }
 
+  // ⚠️ 登录前必须清掉该账号的残留会话文件。
+  //    GloClient.loadKjCookies() 只要文件存在就复用其中的 cookie，**不看是否过期**；
+  //    拿两天前的失效 cookie 去登录，Temu 会判定「账号异常」（errorCode=40002），
+  //    用户看到的就是「Temu 账号异常，无法登录」。
+  //    走到登录接口本来就是要重建会话，旧文件没有任何保留价值。
+  try {
+    require('./lib/kj_local').dropSession(account);
+  } catch (err) { /* 清理失败不阻塞登录 */ }
+
   if (!state.booting) {
     state.booting = (async () => {
       // 带验证码：先用 fast_login 建立 KJ 会话（ops.login 之后会复用存量会话，
@@ -347,13 +356,19 @@ async function login(account, password, mallId, verifyCode) {
     };
   } catch (e) {
     state.ops = null;
-  if (state._product) state._product = null;
-  try {
-    require('./lib/product').clearCache();
-  } catch (e) { /* 忽略 */ }
+    if (state._product) state._product = null;
+    try {
+      require('./lib/product').clearCache();
+    } catch (err) { /* 忽略 */ }
     state.lastError = e.message;
     state.lastErrorCode = e.code || 'ERR';
     const code = e && e.code ? String(e.code) : '';
+    // 40001/40002 是会话/cookie 层面的冲突：把残留会话文件清掉，
+    // 否则下次登录仍会读到同一份坏 cookie（loadKjCookies 不看是否过期）。
+    // 这里不自动重试——40002 多为平台风控，连续重试只会让限制更重。
+    if (/4000[12]/.test(code) || /4000[12]/.test(e.message || '')) {
+      try { require('./lib/kj_local').dropSession(account); } catch (err) { /* 忽略 */ }
+    }
     if (code === '54001' || code === 'CAPTCHA' || /54001|验证码/.test(e.message || '')) {
       // 已经提交过验证码还失败 → 是码错了/过期，别把用户锁进 30 分钟冷却
       if (verifyCode) {
