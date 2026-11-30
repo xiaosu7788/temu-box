@@ -32,6 +32,8 @@ export interface InventoryPreview {
     added: InventoryDiffItem[]
     removed: InventoryDiffItem[]
     unchanged: string[]
+    /** 手工维护项：Excel 里没有，自动保留，不计入待删除 */
+    protected?: InventoryDiffItem[]
   }
 }
 

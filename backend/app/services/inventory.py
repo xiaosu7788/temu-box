@@ -25,6 +25,9 @@ LogFn = Optional[Callable[[str], None]]
 WorkbookInput = Union[str, Path, bytes, bytearray]
 
 CODE_RE = re.compile(r"MB131-[A-Za-z0-9]+")
+# 后台「添加库存」手工录入的项：只存在于数据库，Excel 里永远没有。
+# 上传新表时不能把它们当成「已删除」，否则每次传表都会清掉手工维护的数据。
+MANUAL_SOURCE_SHEET = "手动维护"
 PRICE_HEADER_RE = re.compile(r"(价格|货值|单价|售价|成本价|price)", re.IGNORECASE)
 # 件数匹配：中文数字 + 阿拉伯数字，用前后界锚定避免 "15件套" 被切成 "5件套"
 SET_RE = re.compile(
@@ -60,6 +63,14 @@ EXTRACTION_PROFILES: Dict[str, dict] = {
             "Sheet1", "美东", "加拿大1仓", "加拿大2仓（美国S仓）", "美西2仓",
             "澳-日-英", "内衣", "cos，丝袜", "玩具", "个人单品", "库存0",
         ],
+        # sheet 改名兼容：实际工作表名 → 规则里的名字。
+        # WPS 里改个名（Sheet1 → J仓、加拿大1仓 → 加拿大1仓（纽约仓））表格结构不变，
+        # 但按名字精确匹配会让整张表不被扫描，结果是这些 SKU 全部被判成「待删除」。
+        # 以后改名只需在这里加一行，不用动 sheet_rules。
+        "sheet_aliases": {
+            "J仓": "Sheet1",
+            "加拿大1仓（纽约仓）": "加拿大1仓",
+        },
         "price_max": 100.0,
     },
     "B": {
@@ -298,27 +309,48 @@ def _scan_sheet_auto(
                 })
 
 
+def normalize_sheet_name(name: str) -> str:
+    """工作表名归一化：去掉括号注释与空白，用于容忍改名（`加拿大1仓（纽约仓）` ≈ `加拿大1仓`）。"""
+    return re.sub(r"[（(][^）)]*[）)]", "", str(name or "")).strip().upper()
+
+
 def build_price_catalog(source: WorkbookInput, log: LogFn = None, category: Optional[str] = "A") -> Dict[str, dict]:
     profile = resolve_profile(category)
     code_re = re.compile(profile["code_pattern"])
     price_max = float(profile.get("price_max", 100.0))
     sheet_rules: dict = profile["sheet_rules"]
     priority_names: list = profile["priority"]
+    sheet_aliases: dict = profile.get("sheet_aliases") or {}
 
     if isinstance(source, (bytes, bytearray)):
         wb = load_workbook(io.BytesIO(source), data_only=True, keep_links=False)
     else:
         wb = load_workbook(source, data_only=True, keep_links=False)
 
+    def locate_sheet(wanted: str) -> Optional[str]:
+        """规则名 → 实际工作表名：精确 → 别名表 → 去掉括号注释后比较。"""
+        if wanted in wb.sheetnames:
+            return wanted
+        for actual in wb.sheetnames:
+            if sheet_aliases.get(actual) == wanted:
+                return actual
+        base = normalize_sheet_name(wanted)
+        for actual in wb.sheetnames:
+            if normalize_sheet_name(actual) == base:
+                return actual
+        return None
+
     candidates: Dict[str, list] = {}
     try:
         if sheet_rules:
             # 固定列映射模式（A 类目既有逻辑）
-            for priority, sheet_name in enumerate(priority_names):
-                if sheet_name not in wb.sheetnames:
+            for priority, wanted_name in enumerate(priority_names):
+                actual_name = locate_sheet(wanted_name)
+                if not actual_name:
                     continue
-                ws = wb[sheet_name]
-                rules = sheet_rules.get(sheet_name, {})
+                ws = wb[actual_name]
+                # 规则按「规则名」取，来源记录实际工作表名（前端展示的是用户看到的名字）
+                rules = sheet_rules.get(wanted_name, {})
                 if not rules:
                     continue
                 header_index = build_price_header_index(ws)
@@ -359,7 +391,7 @@ def build_price_catalog(source: WorkbookInput, log: LogFn = None, category: Opti
                                 "sku": code,
                                 "price": price,
                                 "set_type": set_type,
-                                "source_sheet": sheet_name,
+                                "source_sheet": actual_name,
                                 "source_row": row,
                                 "source_column": actual_price_col,
                                 "priority": priority,
@@ -549,8 +581,19 @@ def _preview_item(item: dict) -> dict:
     return {key: item.get(key) for key in ("price", "set_type", "source_sheet", "source_row", "source_column")}
 
 
+def is_manual_item(item: dict) -> bool:
+    """是否是后台手工录入的库存明细（不在 Excel 里）。"""
+    return str(item.get("source_sheet") or "").strip() == MANUAL_SOURCE_SHEET
+
+
 def build_inventory_diff(old_catalog: dict, new_catalog: dict) -> dict:
-    changed, added, removed, unchanged = [], [], [], []
+    """对比新旧 catalog。
+
+    返回四类：changed / added / removed / unchanged，外加 `protected`——
+    旧表里有、新表没有，但属于**手工维护**的项。它们不该出现在「待删除」里：
+    Excel 本来就没有这些记录，判成删除等于每次上传都清掉后台手工加的数据。
+    """
+    changed, added, removed, unchanged, protected = [], [], [], [], []
     old_skus, new_skus = set(old_catalog), set(new_catalog)
     for sku in sorted(old_skus & new_skus):
         old_item, new_item = old_catalog[sku], new_catalog[sku]
@@ -565,8 +608,19 @@ def build_inventory_diff(old_catalog: dict, new_catalog: dict) -> dict:
     for sku in sorted(new_skus - old_skus):
         added.append({"sku": sku, "new": _preview_item(new_catalog[sku])})
     for sku in sorted(old_skus - new_skus):
-        removed.append({"sku": sku, "old": _preview_item(old_catalog[sku])})
-    return {"changed": changed, "added": added, "removed": removed, "unchanged": unchanged}
+        old_item = old_catalog[sku]
+        entry = {"sku": sku, "old": _preview_item(old_item)}
+        if is_manual_item(old_item):
+            protected.append(entry)
+        else:
+            removed.append(entry)
+    return {
+        "changed": changed,
+        "added": added,
+        "removed": removed,
+        "unchanged": unchanged,
+        "protected": protected,
+    }
 
 
 def pending_upload(category: Optional[str] = "A") -> Optional[dict]:
@@ -632,7 +686,9 @@ def apply_pending_upload(keep_skus: List[str], skip_skus: List[str], category: O
                     merged[sku] = old_catalog[sku]
                 else:
                     merged[sku] = new_catalog[sku]
-            elif sku in skip:
+            elif sku in skip or is_manual_item(item):
+                # 手工维护项默认保留：它们本来就不在 Excel 里，
+                # 不特殊处理的话每次上传都会被当成「已删除」清掉。
                 merged[sku] = old_catalog[sku]
         for sku, item in new_catalog.items():
             if sku not in merged and sku not in skip:

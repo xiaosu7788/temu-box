@@ -380,3 +380,62 @@ def test_unknown_category_endpoints_return_400(monkeypatch):
         assert "库存类目" in response.json()["detail"]
     finally:
         app.dependency_overrides.clear()
+
+
+# ==================== sheet 改名兼容 / 手工项保护 ====================
+def test_sheet_alias_matches_renamed_sheet():
+    """工作表改名（Sheet1 → J仓）后仍应按原规则解析。
+
+    WPS 里改个名字不该让整张表不被扫描——那会把表里所有 SKU 判成「待删除」。
+    """
+    from app.services.inventory import build_price_catalog
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "J仓"
+    sheet.cell(1, 3, "货号")
+    sheet.cell(1, 6, "单价")
+    sheet.cell(1, 10, "标签")
+    sheet.cell(2, 3, "MB131-9001")
+    sheet.cell(2, 6, 12.5)
+    sheet.cell(2, 10, "MB131-9002")
+
+    import io
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+    catalog = build_price_catalog(buffer.getvalue(), category="A")
+
+    assert catalog["MB131-9001"]["price"] == 12.5
+    assert catalog["MB131-9002"]["price"] == 12.5
+    # 来源记录实际工作表名，前端展示的是用户看到的名字
+    assert catalog["MB131-9001"]["source_sheet"] == "J仓"
+
+
+def test_sheet_alias_handles_bracket_suffix():
+    """`加拿大1仓（纽约仓）` 应能匹配规则里的 `加拿大1仓`。"""
+    from app.services.inventory import normalize_sheet_name
+
+    assert normalize_sheet_name("加拿大1仓（纽约仓）") == normalize_sheet_name("加拿大1仓")
+    assert normalize_sheet_name("加拿大1仓(纽约仓)") == normalize_sheet_name("加拿大1仓")
+
+
+def test_manual_items_go_to_protected_not_removed():
+    """手工维护项不在 Excel 里，上传新表时不能算「待删除」。"""
+    from app.services.inventory import build_inventory_diff
+
+    old = {
+        "MB131-7001": {"sku": "MB131-7001", "price": 10.0, "set_type": "单品", "source_sheet": "手动维护"},
+        "MB131-7002": {"sku": "MB131-7002", "price": 9.0, "set_type": "单品", "source_sheet": "美东"},
+    }
+    diff = build_inventory_diff(old, {})
+
+    assert [item["sku"] for item in diff["removed"]] == ["MB131-7002"]
+    assert [item["sku"] for item in diff["protected"]] == ["MB131-7001"]
+
+
+def test_is_manual_item():
+    from app.services.inventory import is_manual_item
+
+    assert is_manual_item({"source_sheet": "手动维护"})
+    assert not is_manual_item({"source_sheet": "美东"})
+    assert not is_manual_item({})

@@ -364,6 +364,35 @@ function toggleSkip(sku: string) {
   skipSkus.value = next
 }
 
+/** 当前 tab 过滤后可见的 SKU（批量勾选只作用于搜索结果，符合所见即所选的预期） */
+function visibleSkus(tab: 'changed' | 'added' | 'removed'): string[] {
+  const list = tab === 'changed' ? filteredChanged.value : tab === 'added' ? filteredAdded.value : filteredRemoved.value
+  return list.map((item) => item.sku)
+}
+
+/** 当前 tab 已经被勾选的条数 */
+function selectedCount(tab: 'changed' | 'added' | 'removed'): number {
+  const set = tab === 'changed' ? keepSkus.value : skipSkus.value
+  return visibleSkus(tab).filter((sku) => set.has(sku)).length
+}
+
+function setTabSelection(tab: 'changed' | 'added' | 'removed', select: boolean) {
+  const skus = visibleSkus(tab)
+  if (!skus.length) return
+  if (tab === 'changed') {
+    const next = new Set(keepSkus.value)
+    skus.forEach((sku) => (select ? next.add(sku) : next.delete(sku)))
+    keepSkus.value = next
+    return
+  }
+  const next = new Set(skipSkus.value)
+  skus.forEach((sku) => (select ? next.add(sku) : next.delete(sku)))
+  skipSkus.value = next
+}
+
+/** 手工维护项：Excel 里没有，后端自动保留 */
+const protectedItems = computed(() => pendingPreview.value?.diff.protected ?? [])
+
 function openPreviewDialog() {
   previewTab.value = 'changed'
   previewQuery.value = ''
@@ -637,11 +666,25 @@ onMounted(async () => {
         <el-alert type="info" :closable="false">
           【{{ categoryLabel(pendingPreview.inventory_category ?? inventoryCategory) }}】上传于 {{ pendingPreview.uploaded_at }}，新表共 {{ pendingPreview.sku_count }} 个 SKU。默认应用全部变更，勾选条目可逐项调整。
         </el-alert>
+        <el-alert
+          v-if="protectedItems.length"
+          class="preview-protected"
+          type="success"
+          :closable="false"
+          show-icon
+          :title="`另有 ${protectedItems.length} 条手工维护的库存记录已自动保留`"
+          description="这些是后台「添加库存」手工录入的 SKU，Excel 里没有对应行。它们不会出现在「删除」里，本次变更也不会删掉它们。"
+        />
         <div class="inventory-preview-search">
           <el-input v-model="previewQuery" clearable placeholder="输入 SKU 过滤" :prefix-icon="Search" />
         </div>
         <el-tabs v-model="previewTab">
           <el-tab-pane :label="`变更 (${pendingPreview.diff.changed.length})`" name="changed">
+            <div class="preview-bulk">
+              <span class="preview-bulk__count">已勾选 {{ selectedCount('changed') }} / {{ visibleSkus('changed').length }}</span>
+              <el-button size="small" :disabled="!visibleSkus('changed').length" @click="setTabSelection('changed', true)">全选保留旧值</el-button>
+              <el-button size="small" :disabled="!selectedCount('changed')" @click="setTabSelection('changed', false)">取消全选</el-button>
+            </div>
             <el-table :data="filteredChanged" max-height="380">
               <el-table-column prop="sku" label="SKU" min-width="150" />
               <el-table-column label="当前值" min-width="120"><template #default="scope">{{ formatPreview(scope.row.old) }}</template></el-table-column>
@@ -654,6 +697,11 @@ onMounted(async () => {
             </el-table>
           </el-tab-pane>
           <el-tab-pane :label="`新增 (${pendingPreview.diff.added.length})`" name="added">
+            <div class="preview-bulk">
+              <span class="preview-bulk__count">已勾选 {{ selectedCount('added') }} / {{ visibleSkus('added').length }}</span>
+              <el-button size="small" :disabled="!visibleSkus('added').length" @click="setTabSelection('added', true)">全选跳过</el-button>
+              <el-button size="small" :disabled="!selectedCount('added')" @click="setTabSelection('added', false)">取消全选</el-button>
+            </div>
             <el-table :data="filteredAdded" max-height="380">
               <el-table-column prop="sku" label="SKU" min-width="150" />
               <el-table-column label="新值" min-width="120"><template #default="scope">{{ formatPreview(scope.row.new) }}</template></el-table-column>
@@ -665,6 +713,11 @@ onMounted(async () => {
             </el-table>
           </el-tab-pane>
           <el-tab-pane :label="`删除 (${pendingPreview.diff.removed.length})`" name="removed">
+            <div class="preview-bulk">
+              <span class="preview-bulk__count">已勾选 {{ selectedCount('removed') }} / {{ visibleSkus('removed').length }}</span>
+              <el-button size="small" :disabled="!visibleSkus('removed').length" @click="setTabSelection('removed', true)">全选保留</el-button>
+              <el-button size="small" :disabled="!selectedCount('removed')" @click="setTabSelection('removed', false)">取消全选</el-button>
+            </div>
             <el-table :data="filteredRemoved" max-height="380">
               <el-table-column prop="sku" label="SKU" min-width="150" />
               <el-table-column label="当前值" min-width="120"><template #default="scope">{{ formatPreview(scope.row.old) }}</template></el-table-column>
@@ -704,6 +757,22 @@ onMounted(async () => {
 </template>
 
 <style scoped>
+/* 预览弹窗：每条 tab 的批量勾选工具条 */
+.preview-bulk {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.preview-bulk__count {
+  margin-right: auto;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.preview-protected {
+  margin-top: 8px;
+}
+
 .admin-inventory-page--fixed {
   height: 100%;
   min-height: 0;
