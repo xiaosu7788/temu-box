@@ -3,7 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import { Delete, Edit, Filter, More, Plus, Refresh, Search, Upload } from '@element-plus/icons-vue'
 import { isAdminUser } from '../permissions'
 import type { UploadFile } from 'element-plus'
-import { applyPendingInventory, createInventoryCategory, createInventoryItem, deleteInventoryItem, discardPendingInventory, getAdminInventory, getAdminInventoryItems, getInventoryCategories, getPendingInventory, previewInventory, rebuildInventory, updateInventoryCategory, updateInventoryItem } from '../api'
+import { applyPendingInventory, createInventoryCategory, createInventoryItem, deleteInventoryItem, discardPendingInventory, getAdminInventory, getAdminInventoryItems, getCategories, getInventoryCategories, getPendingInventory, previewInventory, rebuildInventory, updateInventoryCategory, updateInventoryItem } from '../api'
 import type { InventoryItemFilters } from '../api'
 import { confirmAction, notifyError, notifySuccess } from '../feedback'
 import type { InventoryCategory, InventoryDiffItem, InventoryPreview, InventoryStatus, SkuResult } from '../types'
@@ -134,6 +134,45 @@ async function loadCategories() {
     if (items.length) inventoryCategories.value = items
   } catch {
     // 回退为仅 A 类目
+  }
+}
+
+/**
+ * 可操作的库存类目范围。
+ *
+ * 管理员 / 「全部品类」= null（不限）；受限账号由 `GET /api/categories`
+ * （服务端已按品类权限过滤）推导出对应的库存类目集合。
+ * 后端对每个库存接口都做了同样的校验，这里只是别把无权类目摆到用户面前。
+ */
+const allowedInventoryKeys = ref<Set<string> | null>(null)
+
+async function loadCategoryScope() {
+  if (isAdminUser.value) {
+    allowedInventoryKeys.value = null
+    return
+  }
+  try {
+    const categories = await getCategories()
+    allowedInventoryKeys.value = new Set(
+      categories.map((item) => String(item.inventory_category || 'A')),
+    )
+  } catch {
+    allowedInventoryKeys.value = null
+  }
+}
+
+const visibleCategories = computed(() =>
+  allowedInventoryKeys.value
+    ? inventoryCategories.value.filter((item) => allowedInventoryKeys.value!.has(item.key))
+    : inventoryCategories.value,
+)
+
+/** 当前选中的类目若不在可操作范围内，落到第一个可选类目 */
+function syncSelectedCategory() {
+  const list = visibleCategories.value
+  if (!list.length) return
+  if (!list.some((item) => item.key === inventoryCategory.value)) {
+    inventoryCategory.value = list[0].key
   }
 }
 
@@ -413,10 +452,13 @@ async function remove(item: SkuResult) {
   }
 }
 
-onMounted(() => {
+onMounted(async () => {
   // 挂载完成后顶栏目标元素才确定存在于文档中，此时再启用 Teleport
   topbarReady.value = true
-  void loadCategories()
+  // 先确定可操作范围，再拉类目列表：避免受限账号先请求到无权类目的数据
+  await loadCategoryScope()
+  await loadCategories()
+  syncSelectedCategory()
   void load()
   void checkPendingUpload()
 })
@@ -429,11 +471,21 @@ onMounted(() => {
     <Teleport v-if="topbarReady" to="#inventory-topbar-target">
       <InventoryTopbar :admin="isAdminUser">
         <el-select :model-value="inventoryCategory" class="inventory-category-select" title="库存类目" @change="switchCategory">
-          <el-option v-for="cat in inventoryCategories" :key="cat.key" :value="cat.key" :label="cat.label" />
+          <el-option v-for="cat in visibleCategories" :key="cat.key" :value="cat.key" :label="cat.label" />
         </el-select>
         <el-button :icon="Refresh" :loading="loading" @click="refreshActiveTab">刷新</el-button>
       </InventoryTopbar>
     </Teleport>
+
+    <el-alert
+      v-if="activeTab === 'inventory' && !visibleCategories.length"
+      class="inventory-scope-alert"
+      type="warning"
+      :closable="false"
+      show-icon
+      title="没有可管理的库存类目"
+      description="后台权限已开通，但账号还没有授权任何品类，因此看不到库存数据。请让管理员在「用户管理 → 权限 → 品类范围」里配置。"
+    />
 
     <div v-if="activeTab === 'inventory' && status" class="inventory-overview-strip">
       <div class="inventory-overview-card">

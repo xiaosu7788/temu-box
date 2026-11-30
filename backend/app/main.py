@@ -319,14 +319,19 @@ def guard_category(user: dict, code: Optional[str]) -> Optional[str]:
     return code
 
 
-def allowed_inventory_categories(user: dict) -> list[str]:
+def allowed_inventory_categories(user: dict) -> Optional[list[str]]:
     """用户可访问的库存类目（由品类权限推导）。
 
-    品类通过 Category.inventory_category 绑定库存类目；空列表 = 不限。
+    品类通过 `Category.inventory_category` 绑定库存类目。
+
+    ⚠️ 返回值必须是三态，不能用 `[]` 同时表示「不限」和「无权限」：
+    - `None`：不限（管理员或勾了「全部品类」）；
+    - `[]`  ：一个品类都没配 → 任何库存类目都不可用；
+    - 列表 ：只有这些库存类目。
     """
     codes = allowed_category_codes(user)
     if codes is None or permissions.ALL_CATEGORIES in codes:
-        return []          # 管理员 / 全部品类：不限
+        return None
     out: list[str] = []
     for c in list_categories():
         if str(c.get("code")) in codes:
@@ -342,6 +347,8 @@ def guard_inventory_category(user: dict, inventory_category: Optional[str]) -> s
     if user.get("role") == "admin":
         return ic
     allowed = allowed_inventory_categories(user)
+    if allowed is None:
+        return ic
     if not allowed:
         raise HTTPException(status_code=403, detail="未配置品类权限")
     if ic not in allowed:
@@ -1394,6 +1401,19 @@ def inventory_categories(_user: dict = Depends(current_user)):
     from app.services.inventory import inventory_categories as list_inventory_categories
     return {"items": list_inventory_categories()}
 
+def ensure_category_config_owner(user: dict) -> None:
+    """库存类目定义是**全局配置**：只有管理员或「全部品类」的账号能改。
+
+    被授予「库存管理」但只限某几个品类的账号，不能新建/停用/删除库存类目——
+    那会影响到别的品类，等于绕过品类边界。
+    """
+    if not unrestricted_categories(user):
+        raise HTTPException(
+            status_code=403,
+            detail="库存类目属于全局配置，只有管理员或「全部品类」的账号可以维护",
+        )
+
+
 @app.get("/api/admin/inventory/categories")
 def admin_inventory_categories(_admin: dict = Depends(admin_access)):
     return {"items": list_inventory_category_defs(True)}
@@ -1401,6 +1421,7 @@ def admin_inventory_categories(_admin: dict = Depends(admin_access)):
 
 @app.post("/api/admin/inventory/categories", status_code=201)
 def admin_create_inventory_category(payload: InventoryCategoryCreateRequest, request: Request, _admin: dict = Depends(admin_access)):
+    ensure_category_config_owner(_admin)
     key = payload.key.strip().upper()
     if not key.replace("_", "").replace("-", "").isalnum():
         raise HTTPException(status_code=400, detail="库存类目代码只能包含字母、数字、下划线或短横线")
@@ -1414,6 +1435,7 @@ def admin_create_inventory_category(payload: InventoryCategoryCreateRequest, req
 
 @app.put("/api/admin/inventory/categories/{key}")
 def admin_update_inventory_category(key: str, payload: InventoryCategoryUpdateRequest, request: Request, _admin: dict = Depends(admin_access)):
+    ensure_category_config_owner(_admin)
     try:
         result = update_inventory_category_def(key.strip().upper(), payload.label.strip(), payload.code_pattern, payload.price_max, payload.enabled, payload.sort_order)
     except ValueError as exc:
@@ -1424,6 +1446,7 @@ def admin_update_inventory_category(key: str, payload: InventoryCategoryUpdateRe
 
 @app.delete("/api/admin/inventory/categories/{key}")
 def admin_delete_inventory_category(key: str, request: Request, _admin: dict = Depends(admin_access)):
+    ensure_category_config_owner(_admin)
     try:
         delete_inventory_category_def(key.strip().upper())
     except ValueError as exc:
@@ -1470,7 +1493,7 @@ def list_inventory_items(
 @app.post("/api/inventory/preview")
 async def stage_inventory_preview(request: Request, file: UploadFile = File(...), inventory_category: Optional[str] = Form(None), _admin: dict = Depends(admin_access)):
     from app.services.inventory import resolve_profile
-    category = resolve_inventory_category(inventory_category)
+    category = resolve_inventory_category(guard_inventory_category(_admin, inventory_category))
     candidate = INVENTORY_DIR / f"pending_inventory_{category}.candidate.xlsx"
     await save_upload(file, candidate)
     try:
@@ -1485,6 +1508,11 @@ async def stage_inventory_preview(request: Request, file: UploadFile = File(...)
 @app.get("/api/inventory/pending")
 def get_pending_inventory(_admin: dict = Depends(admin_access)):
     all_states = all_pending_uploads()
+    # 只暴露自己被授权库存类目的待确认任务，别把别的类目状态漏出来
+    # （None = 不限；[] = 一个品类都没配，过滤后自然为空）
+    allowed = allowed_inventory_categories(_admin)
+    if allowed is not None:
+        all_states = {key: state for key, state in all_states.items() if key in allowed}
     pending = next((state for state in all_states.values() if state is not None), None)
     return {"pending": pending, "all": all_states}
 
@@ -1492,7 +1520,7 @@ def get_pending_inventory(_admin: dict = Depends(admin_access)):
 @app.post("/api/inventory/pending/apply")
 def apply_pending_inventory(payload: InventoryApplyRequest, request: Request, _admin: dict = Depends(admin_access)):
     from app.services.inventory import resolve_profile
-    category = resolve_inventory_category(payload.inventory_category)
+    category = resolve_inventory_category(guard_inventory_category(_admin, payload.inventory_category))
     keep_skus = sorted({sku.strip().upper() for sku in payload.keep_skus if sku.strip()})
     skip_skus = sorted({sku.strip().upper() for sku in payload.skip_skus if sku.strip()})
     try:
@@ -1519,7 +1547,7 @@ def discard_pending_inventory(request: Request, payload: Optional[InventoryApply
     category = None
     if payload is not None and payload.inventory_category:
         from app.services.inventory import resolve_profile
-        category = resolve_inventory_category(payload.inventory_category)
+        category = resolve_inventory_category(guard_inventory_category(_admin, payload.inventory_category))
     discarded = discard_pending_upload(category)
     if discarded:
         audit.record(_admin, "inventory.discard", "inventory", "库存统计表", f"取消[{category or 'A'}类目]待确认的库存上传", request)
@@ -1529,7 +1557,7 @@ def discard_pending_inventory(request: Request, payload: Optional[InventoryApply
 @app.post("/api/inventory")
 async def upload_inventory(request: Request, file: UploadFile = File(...), inventory_category: Optional[str] = Form(None), _admin: dict = Depends(admin_access)):
     from app.services.inventory import inventory_path_for, resolve_profile
-    category = resolve_inventory_category(inventory_category)
+    category = resolve_inventory_category(guard_inventory_category(_admin, inventory_category))
     destination = inventory_path_for(category)
     candidate = destination.with_name(f"库存统计表_{category}.candidate.xlsx")
     await save_upload(file, candidate)
@@ -1743,7 +1771,7 @@ def download_activity(job_id: str, user: dict = Depends(current_user)):
 
 @app.post("/api/inventory/rebuild")
 async def rebuild_inventory(request: Request, inventory_category: Optional[str] = Form(None), _admin: dict = Depends(admin_access)):
-    category = resolve_inventory_category(inventory_category)
+    category = resolve_inventory_category(guard_inventory_category(_admin, inventory_category))
     invalidate_cache(category)
     catalog = await run_in_threadpool(load_price_catalog, category=category)
     audit.record(_admin, "inventory.rebuild", "inventory", "price_cache", f"重建[{category}类目]库存缓存，共 {len(catalog)} 个 SKU", request)
@@ -1752,7 +1780,7 @@ async def rebuild_inventory(request: Request, inventory_category: Optional[str] 
 
 @app.get("/api/admin/inventory")
 def admin_inventory_status(inventory_category: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_access)):
-    return inventory_status(inventory_category or "A")
+    return inventory_status(guard_inventory_category(_admin, inventory_category))
 
 
 @app.get("/api/admin/inventory/items")
@@ -1769,10 +1797,13 @@ def admin_inventory_items(
     inventory_category: Optional[str] = Query(None, max_length=16),
     _admin: dict = Depends(admin_access),
 ):
+    # 后台模块权限之外再按品类约束库存类目：只被授予「库存管理」的用户
+    # 只能看自己被授权品类对应的库存类目（Category.inventory_category 映射）。
+    inventory_category = guard_inventory_category(_admin, inventory_category)
     # 还没上传库存表时给 404 + 说明，别把 FileNotFoundError 抛成 500：
     # 被授予「库存管理」后台权限的用户第一次进来就会撞上这个空状态。
     try:
-        catalog = load_price_catalog(category=inventory_category or "A")
+        catalog = load_price_catalog(category=inventory_category)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=f"{exc}，请先上传库存统计表") from exc
     items = filter_catalog_items(
@@ -1794,12 +1825,13 @@ def admin_create_inventory_item(payload: InventoryItemCreateRequest, request: Re
     normalized = payload.sku.strip().upper()
     if not normalized:
         raise HTTPException(status_code=400, detail="SKU 不能为空")
+    category = guard_inventory_category(_admin, payload.inventory_category)
     try:
-        item = create_inventory_item(normalized, payload.price, payload.set_type.strip() or "单品", payload.inventory_category or "A", payload.manual_combo)
+        item = create_inventory_item(normalized, payload.price, payload.set_type.strip() or "单品", category, payload.manual_combo)
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     audit.record(_admin, "inventory.item_create", "inventory_item", normalized, f"新增库存明细：{normalized}{'（手动组合）' if payload.manual_combo else ''}", request)
-    return {"message": "库存明细已添加", "item": item, **inventory_status(payload.inventory_category or "A")}
+    return {"message": "库存明细已添加", "item": item, **inventory_status(category)}
 
 
 @app.put("/api/admin/inventory/items/{sku}")
@@ -1808,23 +1840,25 @@ def admin_update_inventory_item(sku: str, payload: InventoryItemUpdateRequest, r
     normalized = payload.sku.strip().upper()
     if not old_sku or not normalized:
         raise HTTPException(status_code=400, detail="SKU 不能为空")
+    category = guard_inventory_category(_admin, payload.inventory_category)
     try:
-        item = update_inventory_item(old_sku, normalized, payload.price, payload.set_type.strip() or "单品", payload.inventory_category or "A", payload.manual_combo)
+        item = update_inventory_item(old_sku, normalized, payload.price, payload.set_type.strip() or "单品", category, payload.manual_combo)
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     if not item:
         raise HTTPException(status_code=404, detail="库存 SKU 不存在")
     audit.record(_admin, "inventory.item_update", "inventory_item", normalized, f"更新库存明细：{old_sku} → {normalized}{'（手动组合）' if payload.manual_combo else ''}", request)
-    return {"message": "库存明细已更新", "item": item, **inventory_status(payload.inventory_category or "A")}
+    return {"message": "库存明细已更新", "item": item, **inventory_status(category)}
 
 
 @app.delete("/api/admin/inventory/items/{sku}")
 def admin_delete_inventory_item(sku: str, request: Request, inventory_category: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_access)):
     normalized = sku.strip().upper()
-    if not normalized or not delete_inventory_item(normalized, inventory_category or "A"):
+    category = guard_inventory_category(_admin, inventory_category)
+    if not normalized or not delete_inventory_item(normalized, category):
         raise HTTPException(status_code=404, detail="库存 SKU 不存在")
     audit.record(_admin, "inventory.item_delete", "inventory_item", normalized, f"删除库存明细：{normalized}", request)
-    return {"message": "库存明细已删除", "sku": normalized, **inventory_status(inventory_category or "A")}
+    return {"message": "库存明细已删除", "sku": normalized, **inventory_status(category)}
 
 
 @app.post("/api/skus/query")
@@ -1879,6 +1913,10 @@ async def import_half_headcost(
     await file.close()
     if len(content) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="上传文件超过服务器限制")
+    # 后台模块权限之外再按品类收口：只被授予「库存管理」的用户
+    # 只能导入自己被授权品类（及其库存类目）的头程名单。
+    category_code = guard_category(_admin, category_code)
+    inventory_category = guard_inventory_category(_admin, inventory_category)
     try:
         category = get_category(category_code, include_disabled=True)
     except ValueError as exc:
@@ -1895,6 +1933,9 @@ async def import_half_headcost(
 @app.delete("/api/half-headcost/{sku}")
 def remove_half_headcost(sku: str, request: Request, category_code: Optional[str] = Query(None, max_length=16), inventory_category: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_access)):
     normalized = sku.strip().upper()
+    # 删除同样按品类收口：越权的品类/库存类目直接 403，不静默改到别的类目上
+    category_code = guard_category(_admin, category_code)
+    inventory_category = guard_inventory_category(_admin, inventory_category)
     try:
         category = get_category(category_code, include_disabled=True)
     except ValueError as exc:
@@ -1913,10 +1954,10 @@ def admin_create_half_headcost(payload: HalfHeadcostCreateRequest, request: Requ
     if not normalized:
         raise HTTPException(status_code=400, detail="SKU 不能为空")
     try:
-        category = get_category(payload.category_code, include_disabled=True)
+        category = get_category(guard_category(_admin, payload.category_code), include_disabled=True)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    inventory_key = resolve_inventory_category(payload.inventory_category)
+    inventory_key = resolve_inventory_category(guard_inventory_category(_admin, payload.inventory_category))
     existed = entry_exists(normalized, category["id"], inventory_key)
     try:
         item = save_entry(normalized, payload.set_type, category["id"], inventory_key)
@@ -1940,10 +1981,10 @@ def admin_update_half_headcost(sku: str, payload: HalfHeadcostUpdateRequest, req
     if not normalized:
         raise HTTPException(status_code=400, detail="SKU 不能为空")
     try:
-        category = get_category(payload.category_code, include_disabled=True)
+        category = get_category(guard_category(_admin, payload.category_code), include_disabled=True)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    inventory_key = resolve_inventory_category(payload.inventory_category)
+    inventory_key = resolve_inventory_category(guard_inventory_category(_admin, payload.inventory_category))
     if not entry_exists(normalized, category["id"], inventory_key):
         raise HTTPException(status_code=404, detail="SKU 不在头程减半名单中")
     try:
@@ -1997,6 +2038,10 @@ async def import_weight_headcost(
     await file.close()
     if len(content) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="上传文件超过服务器限制")
+    # 后台模块权限之外再按品类收口：只被授予「库存管理」的用户
+    # 只能导入自己被授权品类（及其库存类目）的头程名单。
+    category_code = guard_category(_admin, category_code)
+    inventory_category = guard_inventory_category(_admin, inventory_category)
     try:
         category = get_category(category_code, include_disabled=True)
     except ValueError as exc:
@@ -2013,6 +2058,9 @@ async def import_weight_headcost(
 @app.delete("/api/weight-headcost/{sku}")
 def remove_weight_headcost(sku: str, request: Request, category_code: Optional[str] = Query(None, max_length=16), inventory_category: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_access)):
     normalized = sku.strip().upper()
+    # 删除同样按品类收口：越权的品类/库存类目直接 403，不静默改到别的类目上
+    category_code = guard_category(_admin, category_code)
+    inventory_category = guard_inventory_category(_admin, inventory_category)
     try:
         category = get_category(category_code, include_disabled=True)
     except ValueError as exc:
@@ -2030,10 +2078,10 @@ def admin_create_weight_headcost(payload: WeightHeadcostCreateRequest, request: 
     if not normalized:
         raise HTTPException(status_code=400, detail="编号不能为空")
     try:
-        category = get_category(payload.category_code, include_disabled=True)
+        category = get_category(guard_category(_admin, payload.category_code), include_disabled=True)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    inventory_key = resolve_inventory_category(payload.inventory_category)
+    inventory_key = resolve_inventory_category(guard_inventory_category(_admin, payload.inventory_category))
     existed = weight_entry_exists(normalized, category["id"], inventory_key)
     try:
         item = save_weight_entry(normalized, payload.weight_g, category["id"], inventory_key)
@@ -2056,10 +2104,10 @@ def admin_update_weight_headcost(sku: str, payload: WeightHeadcostUpdateRequest,
     if not normalized:
         raise HTTPException(status_code=400, detail="编号不能为空")
     try:
-        category = get_category(payload.category_code, include_disabled=True)
+        category = get_category(guard_category(_admin, payload.category_code), include_disabled=True)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    inventory_key = resolve_inventory_category(payload.inventory_category)
+    inventory_key = resolve_inventory_category(guard_inventory_category(_admin, payload.inventory_category))
     if not weight_entry_exists(normalized, category["id"], inventory_key):
         raise HTTPException(status_code=404, detail="编号不在克重计算头程名单中")
     try:

@@ -328,6 +328,13 @@ ADMIN_PATH_MODULES = (
     ("/api/admin/inventory", "inventory"),
     ("/api/admin/half-headcost", "inventory"),
     ("/api/admin/weight-headcost", "inventory"),
+    # 后台库存页的上传/预览/重建与头程导入走的是不带 admin 前缀的老路径，
+    # 但依赖同样是 admin_access。不登记这里，被授权用户会被当成「未登记路径」403。
+    # 注意：`/api/inventory/categories`、`/api/inventory/items`(GET)、`/api/inventory/status`
+    # 是**用户端**接口（current_user），不走 admin_access，登记不会影响它们。
+    ("/api/inventory", "inventory"),
+    ("/api/half-headcost", "inventory"),
+    ("/api/weight-headcost", "inventory"),
     ("/api/admin/categories", "categories"),
     ("/api/admin/regions", "regions"),
     ("/api/admin/settings", "settings"),

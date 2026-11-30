@@ -159,3 +159,88 @@ def test_bulk_grant_admin_modules():
         assert response.status_code == 200, response.text
         for item in response.json()["items"]:
             assert item["effective_admin_modules"] == ["categories", "regions"]
+
+
+# ==================== 后台权限 × 品类范围 ====================
+def test_inventory_admin_scoped_to_granted_categories():
+    """只给「品类 A」+后台库存权限：能管库存类目 A，碰不到 B。
+
+    品类通过 `Category.inventory_category` 映射到库存类目（默认同名）。
+    """
+    with TestClient(app) as client:
+        create_user("scope_root", hash_password("root-pass-12345"), role="admin", status="approved")
+        target = create_user(
+            "scope_ops", hash_password("ops-pass-12345"), role="user", status="approved", categories=["A"]
+        )
+
+        _login(client, "scope_root", "root-pass-12345")
+        client.patch(f"/api/admin/users/{target['id']}", json={"admin_modules": ["inventory"]})
+
+        _login(client, "scope_ops", "ops-pass-12345")
+        # 授权范围内：放行
+        assert client.get("/api/admin/inventory?inventory_category=A").status_code == 200
+        # 越界：后台模块有权限、品类没有 → 403 且提示库存类目
+        denied = client.get("/api/admin/inventory?inventory_category=B")
+        assert denied.status_code == 403
+        assert "B" in denied.json()["detail"]
+
+
+def test_inventory_admin_cannot_touch_other_category_items():
+    """新增/删除库存明细也要受库存类目约束。"""
+    with TestClient(app) as client:
+        create_user("scope_root2", hash_password("root-pass-12345"), role="admin", status="approved")
+        target = create_user(
+            "scope_ops2", hash_password("ops-pass-12345"), role="user", status="approved", categories=["A"]
+        )
+
+        _login(client, "scope_root2", "root-pass-12345")
+        client.patch(f"/api/admin/users/{target['id']}", json={"admin_modules": ["inventory"]})
+
+        _login(client, "scope_ops2", "ops-pass-12345")
+        response = client.post(
+            "/api/admin/inventory/items",
+            json={"sku": "SCOPE-TEST-1", "price": 10, "set_type": "单品", "inventory_category": "B"},
+        )
+        assert response.status_code == 403
+        assert "B" in response.json()["detail"]
+
+
+def test_inventory_category_config_requires_unrestricted_scope():
+    """库存类目定义是全局配置：限品类的用户不能增删。"""
+    with TestClient(app) as client:
+        create_user("scope_root3", hash_password("root-pass-12345"), role="admin", status="approved")
+        target = create_user(
+            "scope_ops3", hash_password("ops-pass-12345"), role="user", status="approved", categories=["A"]
+        )
+
+        _login(client, "scope_root3", "root-pass-12345")
+        client.patch(f"/api/admin/users/{target['id']}", json={"admin_modules": ["inventory"]})
+
+        _login(client, "scope_ops3", "ops-pass-12345")
+        created = client.post(
+            "/api/admin/inventory/categories",
+            json={"key": "ZZ", "label": "ZZ 类目", "price_max": 100},
+        )
+        assert created.status_code == 403
+        assert "全局配置" in created.json()["detail"]
+
+
+def test_admin_inventory_upload_path_is_reachable_for_grantee():
+    """后台库存的上传/预览走 /api/inventory/* 老路径，被授权用户不能被当成「未登记路径」。"""
+    from app.services import permissions
+
+    assert permissions.resolve_admin_module("/api/inventory") == "inventory"
+    assert permissions.resolve_admin_module("/api/inventory/preview") == "inventory"
+    assert permissions.resolve_admin_module("/api/inventory/pending/apply") == "inventory"
+    assert permissions.resolve_admin_module("/api/half-headcost/import") == "inventory"
+    assert permissions.resolve_admin_module("/api/weight-headcost/SKU1") == "inventory"
+
+
+def test_all_categories_marker_does_not_block_inventory():
+    """勾了「全部品类」的普通用户，库存类目应视为不限（曾经被当成无权限 403）。"""
+    from app.main import allowed_inventory_categories, guard_inventory_category
+
+    user = {"role": "user", "categories": ["*"]}
+    assert allowed_inventory_categories(user) is None
+    assert guard_inventory_category(user, "A") == "A"
+    assert guard_inventory_category(user, "B") == "B"
