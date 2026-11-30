@@ -12,6 +12,7 @@ from fastapi import HTTPException, Request
 
 from app.config import AUTH_SECRET, SESSION_COOKIE_NAME, SESSION_MAX_AGE
 from app.database import get_user, get_user_by_username
+from app.services import permissions
 
 PASSWORD_ITERATIONS = 600_000
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,80}$")
@@ -86,9 +87,35 @@ def current_user(request: Request) -> dict:
 
 
 def admin_user(request: Request) -> dict:
+    """纯管理员判定（不看后台模块）。
+
+    用在前端路由守卫那类「必须真管理员」的场景；后台接口一律用 `admin_access`，
+    这样只被授予部分后台模块的用户也能进自己那一页。
+    """
     user = current_user(request)
     if user["role"] != "admin":
         raise HTTPException(status_code=403, detail="只有管理员可以执行此操作")
+    return user
+
+
+def admin_access(request: Request) -> dict:
+    """后台准入：管理员全通；普通用户按 `admin_modules` 逐页放行。
+
+    按**请求路径**判定需要哪个后台模块（映射表在 `permissions.ADMIN_PATH_MODULES`），
+    这样 60+ 个 `/api/admin/*` 路由不需要逐个改依赖，新增路由只要登记映射即可。
+    未登记的后台路径一律拒绝——宁可 403 也不要默认放行。
+    """
+    user = current_user(request)
+    if user["role"] == "admin":
+        return user
+    module = permissions.resolve_admin_module(request.url.path)
+    if not module:
+        raise HTTPException(status_code=403, detail="只有管理员可以执行此操作")
+    if not permissions.has_admin_module(user, module):
+        raise HTTPException(
+            status_code=403,
+            detail=f"没有「{permissions.label_of(module)}」的后台管理权限，请联系管理员开通",
+        )
     return user
 
 

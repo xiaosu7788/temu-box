@@ -58,7 +58,7 @@ from app.database import (
     save_activity_skc_rules,
 )
 from app.schemas import ActivitySkuRulesPayload, AdminUserBulkDeleteRequest, AdminUserBulkUpdateRequest, AdminUserUpdateRequest, CategoryCreateRequest, CategoryUpdateRequest, HalfHeadcostCreateRequest, HalfHeadcostUpdateRequest, InventoryApplyRequest, InventoryCategoryCreateRequest, InventoryCategoryUpdateRequest, InventoryItemCreateRequest, InventoryItemUpdateRequest, LoginRequest, RegionCreateRequest, RegionUpdateRequest, RegisterRequest, SettingsPayload, SkuQueryRequest, StoreKefuActionRequest, StoreKefuBatchRequest, StoreKefuQueryBatchRequest, StoreKefuQueryRequest, StoreLoginRequest, SystemSettingsPayload, WeightHeadcostCreateRequest, WeightHeadcostUpdateRequest
-from app.services.auth import admin_user, current_user, hash_password, login_user, make_session, public_user, store_user, validate_username
+from app.services.auth import admin_access, current_user, hash_password, login_user, make_session, public_user, store_user, validate_username
 from app.services import audit, permissions, credential_cipher, product_create, product_templates, store_accounts, store_goods, store_kefu, store_kefu_actions, store_kefu_batch, store_kefu_retry, store_session, system, updater
 from app.services.store_session import StoreError
 from app.services.categories import category_allowed_pieces, category_skc_rules, create_category, delete_category, get_category, list_categories, TEMPLATE_TYPES, update_category
@@ -115,8 +115,13 @@ def _module_rule(path: str, method: str) -> Optional[tuple[str, Optional[str]]]:
     # 公共接口：登录、健康检查、自身信息、模块清单
     if path.startswith(("/api/auth/", "/api/health", "/api/permissions", "/api/version", "/api/status", "/api/categories")):
         return None
+    # 库存类目定义（key/label/mode）：只读、无业务数据。后台「库存管理」「品类管理」
+    # 页也要用它渲染类目选择器，而只被授予后台权限的账号没有 inventory 业务模块，
+    # 不放进白名单会让后台页直接 403。
+    if path.rstrip("/") == "/api/inventory/categories" and method == "GET":
+        return None
     if path.startswith("/api/admin/"):
-        return None  # 由 admin_user 依赖负责
+        return None  # 由 admin_access 依赖按后台模块逐页判定
     if path.startswith("/api/store/"):
         sub = path[len("/api/store/"):]
         if sub.startswith("kefu"):
@@ -1291,7 +1296,7 @@ def admin_kefu_actions(
     keyword: str = Query("", max_length=80),
     start: Optional[str] = Query(None, max_length=32),
     end: Optional[str] = Query(None, max_length=32),
-    _admin: dict = Depends(admin_user),
+    _admin: dict = Depends(admin_access),
 ):
     """跨用户的客服写操作审计。支持关键字（账号/工具/商品）与时间范围。"""
     def _parse(v):
@@ -1314,7 +1319,7 @@ def admin_kefu_actions(
 
 
 @app.delete("/api/admin/kefu-actions")
-def admin_kefu_actions_delete(payload: dict, _admin: dict = Depends(admin_user)):
+def admin_kefu_actions_delete(payload: dict, _admin: dict = Depends(admin_access)):
     """批量删除客服操作审计记录。"""
     return {"deleted": delete_kefu_actions(payload.get("ids") or [])}
 
@@ -1327,7 +1332,7 @@ def admin_store_logs(
     keyword: str = Query("", max_length=80),
     start: Optional[str] = Query(None, max_length=32),
     end: Optional[str] = Query(None, max_length=32),
-    _admin: dict = Depends(admin_user),
+    _admin: dict = Depends(admin_access),
 ):
     """店铺登录/退出/失效事件（含 54001 冷却记录）。支持关键字与时间范围筛选。"""
     def _parse(v):
@@ -1351,7 +1356,7 @@ def admin_store_logs(
 
 
 @app.delete("/api/admin/store-logs")
-def admin_store_logs_delete(payload: dict, _admin: dict = Depends(admin_user)):
+def admin_store_logs_delete(payload: dict, _admin: dict = Depends(admin_access)):
     """批量删除登录日志。"""
     ids = payload.get("ids") or []
     return {"deleted": delete_temu_login_logs(ids)}
@@ -1390,12 +1395,12 @@ def inventory_categories(_user: dict = Depends(current_user)):
     return {"items": list_inventory_categories()}
 
 @app.get("/api/admin/inventory/categories")
-def admin_inventory_categories(_admin: dict = Depends(admin_user)):
+def admin_inventory_categories(_admin: dict = Depends(admin_access)):
     return {"items": list_inventory_category_defs(True)}
 
 
 @app.post("/api/admin/inventory/categories", status_code=201)
-def admin_create_inventory_category(payload: InventoryCategoryCreateRequest, request: Request, _admin: dict = Depends(admin_user)):
+def admin_create_inventory_category(payload: InventoryCategoryCreateRequest, request: Request, _admin: dict = Depends(admin_access)):
     key = payload.key.strip().upper()
     if not key.replace("_", "").replace("-", "").isalnum():
         raise HTTPException(status_code=400, detail="库存类目代码只能包含字母、数字、下划线或短横线")
@@ -1408,7 +1413,7 @@ def admin_create_inventory_category(payload: InventoryCategoryCreateRequest, req
 
 
 @app.put("/api/admin/inventory/categories/{key}")
-def admin_update_inventory_category(key: str, payload: InventoryCategoryUpdateRequest, request: Request, _admin: dict = Depends(admin_user)):
+def admin_update_inventory_category(key: str, payload: InventoryCategoryUpdateRequest, request: Request, _admin: dict = Depends(admin_access)):
     try:
         result = update_inventory_category_def(key.strip().upper(), payload.label.strip(), payload.code_pattern, payload.price_max, payload.enabled, payload.sort_order)
     except ValueError as exc:
@@ -1418,7 +1423,7 @@ def admin_update_inventory_category(key: str, payload: InventoryCategoryUpdateRe
 
 
 @app.delete("/api/admin/inventory/categories/{key}")
-def admin_delete_inventory_category(key: str, request: Request, _admin: dict = Depends(admin_user)):
+def admin_delete_inventory_category(key: str, request: Request, _admin: dict = Depends(admin_access)):
     try:
         delete_inventory_category_def(key.strip().upper())
     except ValueError as exc:
@@ -1463,7 +1468,7 @@ def list_inventory_items(
 
 
 @app.post("/api/inventory/preview")
-async def stage_inventory_preview(request: Request, file: UploadFile = File(...), inventory_category: Optional[str] = Form(None), _admin: dict = Depends(admin_user)):
+async def stage_inventory_preview(request: Request, file: UploadFile = File(...), inventory_category: Optional[str] = Form(None), _admin: dict = Depends(admin_access)):
     from app.services.inventory import resolve_profile
     category = resolve_inventory_category(inventory_category)
     candidate = INVENTORY_DIR / f"pending_inventory_{category}.candidate.xlsx"
@@ -1478,14 +1483,14 @@ async def stage_inventory_preview(request: Request, file: UploadFile = File(...)
 
 
 @app.get("/api/inventory/pending")
-def get_pending_inventory(_admin: dict = Depends(admin_user)):
+def get_pending_inventory(_admin: dict = Depends(admin_access)):
     all_states = all_pending_uploads()
     pending = next((state for state in all_states.values() if state is not None), None)
     return {"pending": pending, "all": all_states}
 
 
 @app.post("/api/inventory/pending/apply")
-def apply_pending_inventory(payload: InventoryApplyRequest, request: Request, _admin: dict = Depends(admin_user)):
+def apply_pending_inventory(payload: InventoryApplyRequest, request: Request, _admin: dict = Depends(admin_access)):
     from app.services.inventory import resolve_profile
     category = resolve_inventory_category(payload.inventory_category)
     keep_skus = sorted({sku.strip().upper() for sku in payload.keep_skus if sku.strip()})
@@ -1510,7 +1515,7 @@ def apply_pending_inventory(payload: InventoryApplyRequest, request: Request, _a
 
 
 @app.post("/api/inventory/pending/discard")
-def discard_pending_inventory(request: Request, payload: Optional[InventoryApplyRequest] = None, _admin: dict = Depends(admin_user)):
+def discard_pending_inventory(request: Request, payload: Optional[InventoryApplyRequest] = None, _admin: dict = Depends(admin_access)):
     category = None
     if payload is not None and payload.inventory_category:
         from app.services.inventory import resolve_profile
@@ -1522,7 +1527,7 @@ def discard_pending_inventory(request: Request, payload: Optional[InventoryApply
 
 
 @app.post("/api/inventory")
-async def upload_inventory(request: Request, file: UploadFile = File(...), inventory_category: Optional[str] = Form(None), _admin: dict = Depends(admin_user)):
+async def upload_inventory(request: Request, file: UploadFile = File(...), inventory_category: Optional[str] = Form(None), _admin: dict = Depends(admin_access)):
     from app.services.inventory import inventory_path_for, resolve_profile
     category = resolve_inventory_category(inventory_category)
     destination = inventory_path_for(category)
@@ -1737,7 +1742,7 @@ def download_activity(job_id: str, user: dict = Depends(current_user)):
 
 
 @app.post("/api/inventory/rebuild")
-async def rebuild_inventory(request: Request, inventory_category: Optional[str] = Form(None), _admin: dict = Depends(admin_user)):
+async def rebuild_inventory(request: Request, inventory_category: Optional[str] = Form(None), _admin: dict = Depends(admin_access)):
     category = resolve_inventory_category(inventory_category)
     invalidate_cache(category)
     catalog = await run_in_threadpool(load_price_catalog, category=category)
@@ -1746,7 +1751,7 @@ async def rebuild_inventory(request: Request, inventory_category: Optional[str] 
 
 
 @app.get("/api/admin/inventory")
-def admin_inventory_status(inventory_category: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_user)):
+def admin_inventory_status(inventory_category: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_access)):
     return inventory_status(inventory_category or "A")
 
 
@@ -1762,9 +1767,14 @@ def admin_inventory_items(
     page: int = Query(1, ge=1),
     page_size: int = Query(30, ge=10, le=200),
     inventory_category: Optional[str] = Query(None, max_length=16),
-    _admin: dict = Depends(admin_user),
+    _admin: dict = Depends(admin_access),
 ):
-    catalog = load_price_catalog(category=inventory_category or "A")
+    # 还没上传库存表时给 404 + 说明，别把 FileNotFoundError 抛成 500：
+    # 被授予「库存管理」后台权限的用户第一次进来就会撞上这个空状态。
+    try:
+        catalog = load_price_catalog(category=inventory_category or "A")
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"{exc}，请先上传库存统计表") from exc
     items = filter_catalog_items(
         catalog,
         query=query,
@@ -1780,7 +1790,7 @@ def admin_inventory_items(
 
 
 @app.post("/api/admin/inventory/items", status_code=201)
-def admin_create_inventory_item(payload: InventoryItemCreateRequest, request: Request, _admin: dict = Depends(admin_user)):
+def admin_create_inventory_item(payload: InventoryItemCreateRequest, request: Request, _admin: dict = Depends(admin_access)):
     normalized = payload.sku.strip().upper()
     if not normalized:
         raise HTTPException(status_code=400, detail="SKU 不能为空")
@@ -1793,7 +1803,7 @@ def admin_create_inventory_item(payload: InventoryItemCreateRequest, request: Re
 
 
 @app.put("/api/admin/inventory/items/{sku}")
-def admin_update_inventory_item(sku: str, payload: InventoryItemUpdateRequest, request: Request, _admin: dict = Depends(admin_user)):
+def admin_update_inventory_item(sku: str, payload: InventoryItemUpdateRequest, request: Request, _admin: dict = Depends(admin_access)):
     old_sku = sku.strip().upper()
     normalized = payload.sku.strip().upper()
     if not old_sku or not normalized:
@@ -1809,7 +1819,7 @@ def admin_update_inventory_item(sku: str, payload: InventoryItemUpdateRequest, r
 
 
 @app.delete("/api/admin/inventory/items/{sku}")
-def admin_delete_inventory_item(sku: str, request: Request, inventory_category: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_user)):
+def admin_delete_inventory_item(sku: str, request: Request, inventory_category: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_access)):
     normalized = sku.strip().upper()
     if not normalized or not delete_inventory_item(normalized, inventory_category or "A"):
         raise HTTPException(status_code=404, detail="库存 SKU 不存在")
@@ -1862,7 +1872,7 @@ async def import_half_headcost(
     file: UploadFile = File(...),
     category_code: Optional[str] = Form(None),
     inventory_category: Optional[str] = Form(None),
-    _admin: dict = Depends(admin_user),
+    _admin: dict = Depends(admin_access),
 ):
     validate_excel(file)
     content = await file.read(MAX_UPLOAD_BYTES + 1)
@@ -1883,7 +1893,7 @@ async def import_half_headcost(
 
 
 @app.delete("/api/half-headcost/{sku}")
-def remove_half_headcost(sku: str, request: Request, category_code: Optional[str] = Query(None, max_length=16), inventory_category: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_user)):
+def remove_half_headcost(sku: str, request: Request, category_code: Optional[str] = Query(None, max_length=16), inventory_category: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_access)):
     normalized = sku.strip().upper()
     try:
         category = get_category(category_code, include_disabled=True)
@@ -1898,7 +1908,7 @@ def remove_half_headcost(sku: str, request: Request, category_code: Optional[str
 
 
 @app.post("/api/admin/half-headcost", status_code=201)
-def admin_create_half_headcost(payload: HalfHeadcostCreateRequest, request: Request, _admin: dict = Depends(admin_user)):
+def admin_create_half_headcost(payload: HalfHeadcostCreateRequest, request: Request, _admin: dict = Depends(admin_access)):
     normalized = payload.sku.strip().upper()
     if not normalized:
         raise HTTPException(status_code=400, detail="SKU 不能为空")
@@ -1925,7 +1935,7 @@ def admin_create_half_headcost(payload: HalfHeadcostCreateRequest, request: Requ
 
 
 @app.put("/api/admin/half-headcost/{sku}")
-def admin_update_half_headcost(sku: str, payload: HalfHeadcostUpdateRequest, request: Request, _admin: dict = Depends(admin_user)):
+def admin_update_half_headcost(sku: str, payload: HalfHeadcostUpdateRequest, request: Request, _admin: dict = Depends(admin_access)):
     normalized = sku.strip().upper()
     if not normalized:
         raise HTTPException(status_code=400, detail="SKU 不能为空")
@@ -1980,7 +1990,7 @@ async def import_weight_headcost(
     file: UploadFile = File(...),
     category_code: Optional[str] = Form(None),
     inventory_category: Optional[str] = Form(None),
-    _admin: dict = Depends(admin_user),
+    _admin: dict = Depends(admin_access),
 ):
     validate_excel(file)
     content = await file.read(MAX_UPLOAD_BYTES + 1)
@@ -2001,7 +2011,7 @@ async def import_weight_headcost(
 
 
 @app.delete("/api/weight-headcost/{sku}")
-def remove_weight_headcost(sku: str, request: Request, category_code: Optional[str] = Query(None, max_length=16), inventory_category: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_user)):
+def remove_weight_headcost(sku: str, request: Request, category_code: Optional[str] = Query(None, max_length=16), inventory_category: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_access)):
     normalized = sku.strip().upper()
     try:
         category = get_category(category_code, include_disabled=True)
@@ -2015,7 +2025,7 @@ def remove_weight_headcost(sku: str, request: Request, category_code: Optional[s
 
 
 @app.post("/api/admin/weight-headcost", status_code=201)
-def admin_create_weight_headcost(payload: WeightHeadcostCreateRequest, request: Request, _admin: dict = Depends(admin_user)):
+def admin_create_weight_headcost(payload: WeightHeadcostCreateRequest, request: Request, _admin: dict = Depends(admin_access)):
     normalized = payload.sku.strip().upper()
     if not normalized:
         raise HTTPException(status_code=400, detail="编号不能为空")
@@ -2041,7 +2051,7 @@ def admin_create_weight_headcost(payload: WeightHeadcostCreateRequest, request: 
 
 
 @app.put("/api/admin/weight-headcost/{sku}")
-def admin_update_weight_headcost(sku: str, payload: WeightHeadcostUpdateRequest, request: Request, _admin: dict = Depends(admin_user)):
+def admin_update_weight_headcost(sku: str, payload: WeightHeadcostUpdateRequest, request: Request, _admin: dict = Depends(admin_access)):
     normalized = sku.strip().upper()
     if not normalized:
         raise HTTPException(status_code=400, detail="编号不能为空")
@@ -2139,7 +2149,7 @@ def download_task(task_id: str, user: dict = Depends(current_user)):
 
 
 @app.get("/api/admin/tasks")
-def admin_tasks(limit: int = Query(100, ge=1, le=500), _admin: dict = Depends(admin_user)):
+def admin_tasks(limit: int = Query(100, ge=1, le=500), _admin: dict = Depends(admin_access)):
     users = {user["id"]: user for user in list_users()}
     items = []
     for task in task_manager.list(limit):
@@ -2153,7 +2163,7 @@ def admin_tasks(limit: int = Query(100, ge=1, le=500), _admin: dict = Depends(ad
 
 
 @app.get("/api/admin/activity-tasks")
-def admin_activity_tasks(limit: int = Query(100, ge=1, le=500), _admin: dict = Depends(admin_user)):
+def admin_activity_tasks(limit: int = Query(100, ge=1, le=500), _admin: dict = Depends(admin_access)):
     users = {user["id"]: user for user in list_users()}
     items = []
     for task in activity_task_manager.list_admin(limit):
@@ -2167,7 +2177,7 @@ def admin_activity_tasks(limit: int = Query(100, ge=1, le=500), _admin: dict = D
 
 
 @app.delete("/api/admin/tasks/{task_id}")
-def admin_delete_task(task_id: str, request: Request, _admin: dict = Depends(admin_user)):
+def admin_delete_task(task_id: str, request: Request, _admin: dict = Depends(admin_access)):
     result = task_manager.delete(task_id, None)
     if result == "active":
         raise HTTPException(status_code=409, detail="处理中任务暂不能删除，请等待任务完成")
@@ -2178,7 +2188,7 @@ def admin_delete_task(task_id: str, request: Request, _admin: dict = Depends(adm
 
 
 @app.get("/api/admin/tasks/{task_id}/download")
-def admin_download_task(task_id: str, _admin: dict = Depends(admin_user)):
+def admin_download_task(task_id: str, _admin: dict = Depends(admin_access)):
     result = task_manager.result_path(task_id, None)
     if not result:
         raise HTTPException(status_code=404, detail="结果文件尚未生成")
@@ -2190,7 +2200,7 @@ def admin_download_task(task_id: str, _admin: dict = Depends(admin_user)):
 
 
 @app.delete("/api/admin/activity-tasks/{job_id}")
-def admin_delete_activity_task(job_id: str, request: Request, _admin: dict = Depends(admin_user)):
+def admin_delete_activity_task(job_id: str, request: Request, _admin: dict = Depends(admin_access)):
     result = activity_task_manager.delete(job_id, None)
     if result == "active":
         raise HTTPException(status_code=409, detail="处理中任务暂不能删除，请等待任务完成")
@@ -2201,7 +2211,7 @@ def admin_delete_activity_task(job_id: str, request: Request, _admin: dict = Dep
 
 
 @app.get("/api/admin/activity-tasks/{job_id}/download")
-def admin_download_activity(job_id: str, _admin: dict = Depends(admin_user)):
+def admin_download_activity(job_id: str, _admin: dict = Depends(admin_access)):
     output_path = activity_task_manager.result_path(job_id, None)
     if not output_path:
         raise HTTPException(status_code=404, detail="处理结果不存在或已过期")
@@ -2212,19 +2222,19 @@ def admin_download_activity(job_id: str, _admin: dict = Depends(admin_user)):
     )
 
 @app.get("/api/admin/store-users")
-def admin_store_users(_admin: dict = Depends(admin_user)):
+def admin_store_users(_admin: dict = Depends(admin_access)):
     """后台店铺管理：开通店铺的用户 + 建品统计 + 模板数 + 会话状态。"""
     return product_templates.admin_user_overview()
 
 
 @app.get("/api/admin/store-users/{user_id}/templates")
-def admin_store_user_templates(user_id: int, _admin: dict = Depends(admin_user)):
+def admin_store_user_templates(user_id: int, _admin: dict = Depends(admin_access)):
     """某用户保存的表单模板（后台只读查看 + 删除）。"""
     return product_templates.admin_user_templates(user_id)
 
 
 @app.delete("/api/admin/store-users/{user_id}/templates/{template_id}")
-def admin_store_user_template_delete(user_id: int, template_id: int, _admin: dict = Depends(admin_user)):
+def admin_store_user_template_delete(user_id: int, template_id: int, _admin: dict = Depends(admin_access)):
     """管理员删除某用户的模板。"""
     try:
         return product_templates.delete_template(user_id, template_id)
@@ -2233,13 +2243,13 @@ def admin_store_user_template_delete(user_id: int, template_id: int, _admin: dic
 
 
 @app.get("/api/admin/store-sessions")
-def admin_store_sessions(_admin: dict = Depends(admin_user)):
+def admin_store_sessions(_admin: dict = Depends(admin_access)):
     """店铺会话总览（账号一律脱敏；用于排障与强制下线）。"""
     return {"items": store_session.list_all()}
 
 
 @app.delete("/api/admin/store-sessions/{user_id}")
-def admin_revoke_store_session(user_id: int, request: Request, _admin: dict = Depends(admin_user)):
+def admin_revoke_store_session(user_id: int, request: Request, _admin: dict = Depends(admin_access)):
     target = get_user(user_id)
     if not target:
         raise HTTPException(status_code=404, detail="用户不存在")
@@ -2255,7 +2265,7 @@ def permission_catalog(_user: dict = Depends(current_user)):
 
 
 @app.get("/api/admin/users")
-def admin_users(_admin: dict = Depends(admin_user)):
+def admin_users(_admin: dict = Depends(admin_access)):
     """用户列表。每项带权限快照：区分「未配置（走默认）」与「显式全关」，
     并把品类通配符翻译成 `categories_all`，前端不需要知道哨兵与 `*`。"""
     return {"items": [{**user, **permissions.snapshot_for_admin(user)} for user in list_users()]}
@@ -2266,7 +2276,7 @@ def admin_view_store_accounts(
     user_id: int,
     request: Request,
     with_password: bool = Query(False),
-    admin: dict = Depends(admin_user),
+    admin: dict = Depends(admin_access),
 ):
     """管理员查看某个用户保存的所有店铺。
 
@@ -2294,7 +2304,7 @@ def admin_view_store_accounts(
 
 
 @app.get("/api/admin/users/{user_id}/store-binding")
-def admin_view_store_binding(user_id: int, admin: dict = Depends(admin_user)):
+def admin_view_store_binding(user_id: int, admin: dict = Depends(admin_access)):
     """管理员查看某个用户已绑定的店铺信息（账号脱敏，不含密码）。"""
     if not get_user(user_id):
         raise HTTPException(status_code=404, detail="用户不存在")
@@ -2302,7 +2312,7 @@ def admin_view_store_binding(user_id: int, admin: dict = Depends(admin_user)):
 
 
 @app.get("/api/admin/users/{user_id}/store-credential")
-def admin_view_store_credential(user_id: int, request: Request, admin: dict = Depends(admin_user)):
+def admin_view_store_credential(user_id: int, request: Request, admin: dict = Depends(admin_access)):
     """管理员查看某个用户保存的店铺账号密码（明文，操作会写审计）。"""
     target = get_user(user_id)
     if not target:
@@ -2333,7 +2343,7 @@ def admin_view_store_credential(user_id: int, request: Request, admin: dict = De
 
 @app.post("/api/admin/users/{user_id}/approve")
 @app.post("/api/admin/users/{user_id}/enable", include_in_schema=False)
-def approve_user(user_id: int, request: Request, _admin: dict = Depends(admin_user)):
+def approve_user(user_id: int, request: Request, _admin: dict = Depends(admin_access)):
     target = get_user(user_id)
     if not target or target["role"] == "admin":
         raise HTTPException(status_code=404, detail="普通用户不存在")
@@ -2346,7 +2356,7 @@ def approve_user(user_id: int, request: Request, _admin: dict = Depends(admin_us
 
 @app.post("/api/admin/users/{user_id}/disable")
 @app.post("/api/admin/users/{user_id}/reject", include_in_schema=False)
-def disable_user(user_id: int, request: Request, _admin: dict = Depends(admin_user)):
+def disable_user(user_id: int, request: Request, _admin: dict = Depends(admin_access)):
     target = get_user(user_id)
     if not target or target["role"] == "admin":
         raise HTTPException(status_code=404, detail="普通用户不存在")
@@ -2358,14 +2368,14 @@ def disable_user(user_id: int, request: Request, _admin: dict = Depends(admin_us
 
 
 @app.patch("/api/admin/users/bulk")
-def admin_bulk_update_users(payload: AdminUserBulkUpdateRequest, request: Request, _admin: dict = Depends(admin_user)):
+def admin_bulk_update_users(payload: AdminUserBulkUpdateRequest, request: Request, _admin: dict = Depends(admin_access)):
     """批量改资料 / 状态 / 权限。
 
     权限字段和模块权限面板同构：`modules` / `store_modules` 传空数组 = 显式全关，
     `categories` 传 `["*"]` = 全部品类。
     """
     fields = payload.model_fields_set
-    permission_fields = {"modules", "store_modules", "categories"}
+    permission_fields = {"modules", "store_modules", "categories", "admin_modules"}
     if not fields.intersection({"display_name", "note", "status", "store_access"} | permission_fields):
         raise HTTPException(status_code=400, detail="请至少选择一个要批量修改的字段")
     known_categories = {str(c.get("code")) for c in list_categories()}
@@ -2379,6 +2389,7 @@ def admin_bulk_update_users(payload: AdminUserBulkUpdateRequest, request: Reques
             modules=permissions.modules_for_storage(payload.modules) if "modules" in fields else None,
             store_modules=permissions.store_modules_for_storage(payload.store_modules) if "store_modules" in fields else None,
             categories=permissions.normalize_categories(payload.categories, known_categories) if "categories" in fields else None,
+            admin_modules=permissions.admin_modules_for_storage(payload.admin_modules) if "admin_modules" in fields else None,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2402,7 +2413,7 @@ def admin_bulk_update_users(payload: AdminUserBulkUpdateRequest, request: Reques
 
 
 @app.post("/api/admin/users/bulk-delete")
-def admin_bulk_delete_users(payload: AdminUserBulkDeleteRequest, request: Request, _admin: dict = Depends(admin_user)):
+def admin_bulk_delete_users(payload: AdminUserBulkDeleteRequest, request: Request, _admin: dict = Depends(admin_access)):
     try:
         items = bulk_delete_users(payload.user_ids)
     except ValueError as exc:
@@ -2412,7 +2423,7 @@ def admin_bulk_delete_users(payload: AdminUserBulkDeleteRequest, request: Reques
 
 
 @app.patch("/api/admin/users/{user_id}")
-def admin_update_user(user_id: int, payload: AdminUserUpdateRequest, request: Request, _admin: dict = Depends(admin_user)):
+def admin_update_user(user_id: int, payload: AdminUserUpdateRequest, request: Request, _admin: dict = Depends(admin_access)):
     target = get_user(user_id)
     if not target or target["role"] == "admin":
         raise HTTPException(status_code=404, detail="普通用户不存在")
@@ -2435,6 +2446,9 @@ def admin_update_user(user_id: int, payload: AdminUserUpdateRequest, request: Re
     if "categories" in fields:
         known = {str(c.get("code")) for c in list_categories()}
         categories = permissions.normalize_categories(payload.categories, known)
+    # 后台管理权限：空列表 = 没有任何后台权限（不走哨兵）；`*` = 全部可下放模块。
+    # `users` / `system` 在 normalize 里被过滤，防止借「用户管理」给自己提权。
+    admin_modules = permissions.admin_modules_for_storage(payload.admin_modules) if "admin_modules" in fields else None
     user = update_user_credentials(
         user_id,
         username=username if payload.username is not None else None,
@@ -2445,6 +2459,7 @@ def admin_update_user(user_id: int, payload: AdminUserUpdateRequest, request: Re
         modules=modules,
         store_modules=store_modules,
         categories=categories,
+        admin_modules=admin_modules,
     )
     if not user:
         raise HTTPException(status_code=404, detail="用户不存在")
@@ -2458,6 +2473,8 @@ def admin_update_user(user_id: int, payload: AdminUserUpdateRequest, request: Re
         changed.append("权限")
     if "categories" in fields:
         changed.append("品类权限")
+    if "admin_modules" in fields:
+        changed.append("后台权限")
     audit.record(_admin, "user.update", "user", user["username"], f"修改用户账号（{', '.join(changed) or '无字段变化'}）", request)
     if store_access is not None:
         audit.record(
@@ -2473,7 +2490,7 @@ def admin_update_user(user_id: int, payload: AdminUserUpdateRequest, request: Re
 
 
 @app.delete("/api/admin/users/{user_id}")
-def admin_delete_user(user_id: int, request: Request, _admin: dict = Depends(admin_user)):
+def admin_delete_user(user_id: int, request: Request, _admin: dict = Depends(admin_access)):
     target = get_user(user_id)
     if not target or target["role"] == "admin":
         raise HTTPException(status_code=404, detail="普通用户不存在")
@@ -2487,7 +2504,7 @@ def admin_delete_user(user_id: int, request: Request, _admin: dict = Depends(adm
 def admin_get_settings(
     region_code: Optional[str] = Query(None, max_length=16),
     category_code: Optional[str] = Query(None, max_length=16),
-    _admin: dict = Depends(admin_user),
+    _admin: dict = Depends(admin_access),
 ):
     try:
         category_code = guard_category(_admin, category_code)
@@ -2502,7 +2519,7 @@ def admin_update_settings(
     request: Request,
     region_code: Optional[str] = Query(None, max_length=16),
     category_code: Optional[str] = Query(None, max_length=16),
-    admin: dict = Depends(admin_user),
+    admin: dict = Depends(admin_access),
 ):
     try:
         category_code = guard_category(admin, category_code)
@@ -2515,12 +2532,12 @@ def admin_update_settings(
 
 
 @app.get("/api/admin/categories")
-def admin_categories(_admin: dict = Depends(admin_user)):
+def admin_categories(_admin: dict = Depends(admin_access)):
     return {"items": list_categories(include_disabled=True), "template_types": TEMPLATE_TYPES}
 
 
 @app.post("/api/admin/categories", status_code=201)
-def admin_create_category(payload: CategoryCreateRequest, request: Request, _admin: dict = Depends(admin_user)):
+def admin_create_category(payload: CategoryCreateRequest, request: Request, _admin: dict = Depends(admin_access)):
     try:
         category = create_category(payload.model_dump(), _admin["id"])
     except ValueError as exc:
@@ -2530,7 +2547,7 @@ def admin_create_category(payload: CategoryCreateRequest, request: Request, _adm
 
 
 @app.put("/api/admin/categories/{code}")
-def admin_update_category(code: str, payload: CategoryUpdateRequest, request: Request, _admin: dict = Depends(admin_user)):
+def admin_update_category(code: str, payload: CategoryUpdateRequest, request: Request, _admin: dict = Depends(admin_access)):
     try:
         category = update_category(code, payload.model_dump(), _admin["id"])
     except ValueError as exc:
@@ -2540,7 +2557,7 @@ def admin_update_category(code: str, payload: CategoryUpdateRequest, request: Re
 
 
 @app.delete("/api/admin/categories/{code}")
-def admin_delete_category(code: str, request: Request, _admin: dict = Depends(admin_user)):
+def admin_delete_category(code: str, request: Request, _admin: dict = Depends(admin_access)):
     try:
         delete_category(code)
         audit.record(_admin, "category.delete", "category", code.strip().upper(), "删除品类及其配置", request)
@@ -2550,7 +2567,7 @@ def admin_delete_category(code: str, request: Request, _admin: dict = Depends(ad
 
 
 @app.get("/api/admin/activity-settings/skc-rules")
-def admin_get_activity_skc_rules(category_code: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_user)):
+def admin_get_activity_skc_rules(category_code: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_access)):
     try:
         category = get_category(category_code, include_disabled=True)
     except ValueError as exc:
@@ -2563,7 +2580,7 @@ def admin_update_activity_skc_rules(
     payload: ActivitySkuRulesPayload,
     request: Request,
     category_code: Optional[str] = Query(None, max_length=16),
-    _admin: dict = Depends(admin_user),
+    _admin: dict = Depends(admin_access),
 ):
     try:
         category = get_category(category_code, include_disabled=True)
@@ -2580,12 +2597,12 @@ def admin_update_activity_skc_rules(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 @app.get("/api/admin/regions")
-def admin_regions(_admin: dict = Depends(admin_user)):
+def admin_regions(_admin: dict = Depends(admin_access)):
     return {"items": list_regions(include_disabled=True)}
 
 
 @app.get("/api/admin/regions/{code}")
-def admin_region(code: str, category_code: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_user)):
+def admin_region(code: str, category_code: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_access)):
     try:
         category_code = guard_category(_admin, category_code)
         return get_region_profile(code, category_code, include_disabled=True)
@@ -2594,7 +2611,7 @@ def admin_region(code: str, category_code: Optional[str] = Query(None, max_lengt
 
 
 @app.post("/api/admin/regions", status_code=201)
-def admin_create_region(payload: RegionCreateRequest, request: Request, admin: dict = Depends(admin_user)):
+def admin_create_region(payload: RegionCreateRequest, request: Request, admin: dict = Depends(admin_access)):
     try:
         region = create_region(payload.model_dump(), admin["id"])
         audit.record(admin, "region.create", "region", region["code"], f"新增区域 {region['name']}", request)
@@ -2604,7 +2621,7 @@ def admin_create_region(payload: RegionCreateRequest, request: Request, admin: d
 
 
 @app.put("/api/admin/regions/{code}")
-def admin_update_region(code: str, payload: RegionUpdateRequest, request: Request, category_code: Optional[str] = Query(None, max_length=16), admin: dict = Depends(admin_user)):
+def admin_update_region(code: str, payload: RegionUpdateRequest, request: Request, category_code: Optional[str] = Query(None, max_length=16), admin: dict = Depends(admin_access)):
     try:
         region = update_region(code, payload.model_dump(), admin["id"], category_code=category_code)
         audit.record(admin, "region.update", "region", region["code"], "更新区域配置", request)
@@ -2614,7 +2631,7 @@ def admin_update_region(code: str, payload: RegionUpdateRequest, request: Reques
 
 
 @app.delete("/api/admin/regions/{code}")
-def admin_delete_region(code: str, request: Request, _admin: dict = Depends(admin_user)):
+def admin_delete_region(code: str, request: Request, _admin: dict = Depends(admin_access)):
     try:
         delete_region(code)
         audit.record(_admin, "region.delete", "region", code.strip().upper(), "删除区域", request)
@@ -2624,7 +2641,7 @@ def admin_delete_region(code: str, request: Request, _admin: dict = Depends(admi
 
 
 @app.get("/api/admin/system-settings")
-def admin_get_system_settings(_admin: dict = Depends(admin_user)):
+def admin_get_system_settings(_admin: dict = Depends(admin_access)):
     return {
         "settings": system.get(),
         "pools": {
@@ -2640,7 +2657,7 @@ def admin_get_system_settings(_admin: dict = Depends(admin_user)):
 
 
 @app.put("/api/admin/system-settings")
-def admin_update_system_settings(payload: SystemSettingsPayload, request: Request, _admin: dict = Depends(admin_user)):
+def admin_update_system_settings(payload: SystemSettingsPayload, request: Request, _admin: dict = Depends(admin_access)):
     try:
         settings = system.update(payload.model_dump())
     except ValueError as exc:
@@ -2666,7 +2683,7 @@ def admin_audit_logs(
     keyword: str = Query("", max_length=80),
     start: Optional[str] = Query(None, max_length=32),
     end: Optional[str] = Query(None, max_length=32),
-    _admin: dict = Depends(admin_user),
+    _admin: dict = Depends(admin_access),
 ):
     def _parse(v):
         if not v:
@@ -2688,30 +2705,34 @@ def admin_audit_logs(
 
 
 @app.delete("/api/admin/audit-logs")
-def admin_audit_logs_delete(payload: dict, _admin: dict = Depends(admin_user)):
+def admin_audit_logs_delete(payload: dict, _admin: dict = Depends(admin_access)):
     """批量删除审计日志。"""
     return {"deleted": delete_audit_logs(payload.get("ids") or [])}
 
 
 @app.get("/api/admin/monitoring")
-def admin_monitoring(_admin: dict = Depends(admin_user)):
+def admin_monitoring(_admin: dict = Depends(admin_access)):
     return monitoring_snapshot()
 
 @app.get("/api/version")
-def read_version(_admin: dict = Depends(admin_user)):
-    """当前版本号与更新日志。版本号唯一来源是仓库根目录的 VERSION 文件。"""
+def read_version(_user: dict = Depends(current_user)):
+    """当前版本号与更新日志。
+
+    任何已登录用户可读：后台顶栏的版本胶囊对「只有部分后台权限」的用户也要显示，
+    而版本号本身不含敏感信息。升级/回滚接口仍然只走 `admin_access` 的 system 模块。
+    """
     return version_info()
 
 
 @app.post("/api/admin/maintenance/cleanup")
-def admin_run_cleanup(request: Request, _admin: dict = Depends(admin_user)):
+def admin_run_cleanup(request: Request, _admin: dict = Depends(admin_access)):
     result = run_cleanup_once()
     audit.record(_admin, "maintenance.cleanup", "system", "cleanup", f"手动执行清理：{result}", request)
     return result
 
 
 @app.post("/api/admin/maintenance/purge")
-def admin_run_purge(request: Request, _admin: dict = Depends(admin_user)):
+def admin_run_purge(request: Request, _admin: dict = Depends(admin_access)):
     result = purge_all()
     audit.record(_admin, "maintenance.purge", "system", "purge", f"清空全部历史数据：{result}", request)
     return result
@@ -2728,7 +2749,7 @@ def _start_update_action(action: str, admin: dict, request: Request) -> dict:
 
 
 @app.get("/api/admin/update/status")
-def admin_update_status(_admin: dict = Depends(admin_user)):
+def admin_update_status(_admin: dict = Depends(admin_access)):
     """运维边车状态：当前版本、落后提交、镜像、回滚点。未启用时回 enabled=False。"""
     try:
         return updater.status()
@@ -2737,7 +2758,7 @@ def admin_update_status(_admin: dict = Depends(admin_user)):
 
 
 @app.get("/api/admin/update/job")
-def admin_update_job(since: int = Query(0, ge=0), _admin: dict = Depends(admin_user)):
+def admin_update_job(since: int = Query(0, ge=0), _admin: dict = Depends(admin_access)):
     """按 since 增量拉取当前任务的步骤与日志。"""
     try:
         return updater.job(since)
@@ -2746,12 +2767,12 @@ def admin_update_job(since: int = Query(0, ge=0), _admin: dict = Depends(admin_u
 
 
 @app.post("/api/admin/update", status_code=202)
-def admin_update_run(request: Request, admin: dict = Depends(admin_user)):
+def admin_update_run(request: Request, admin: dict = Depends(admin_access)):
     """一键更新：备份 → 拉代码 → 拉镜像 → 重启 → 健康检查，全部由边车串行执行。"""
     return _start_update_action("update", admin, request)
 
 
 @app.post("/api/admin/update/rollback", status_code=202)
-def admin_update_rollback(request: Request, admin: dict = Depends(admin_user)):
+def admin_update_rollback(request: Request, admin: dict = Depends(admin_access)):
     """回滚到「上一次在本页执行更新之前」的代码 + 镜像，回滚点是一次性的。"""
     return _start_update_action("rollback", admin, request)

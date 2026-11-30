@@ -16,7 +16,7 @@ import { computed, ref, watch } from 'vue'
 import { Close } from '@element-plus/icons-vue'
 import { bulkUpdateAdminUsers, updateAdminUser } from '../api'
 import { confirmAction, notifyError, notifySuccess } from '../feedback'
-import type { PermissionCatalog, PermissionTemplate, User } from '../types'
+import type { PermissionCatalog, PermissionModule, PermissionTemplate, User } from '../types'
 
 const props = defineProps<{
   modelValue: boolean
@@ -36,6 +36,8 @@ const visible = computed({
 const saving = ref(false)
 const modules = ref<string[]>([])
 const storeModules = ref<string[]>([])
+/** 后台管理权限：空 = 一个后台页面都进不去（与业务模块的默认值语义不同） */
+const adminModules = ref<string[]>([])
 const categoryScope = ref<'all' | 'list'>('list')
 const selectedCategories = ref<string[]>([])
 const bulkConfirmed = ref(false)
@@ -47,6 +49,22 @@ const isBulk = computed(() => props.users.length > 1)
 const single = computed(() => (props.users.length === 1 ? props.users[0] : null))
 const moduleCatalog = computed(() => props.catalog?.modules ?? [])
 const storeCatalog = computed(() => props.catalog?.store_modules ?? [])
+const adminCatalog = computed(() => props.catalog?.admin_modules ?? [])
+const adminOnlyKeys = computed(() => new Set(props.catalog?.admin_only ?? ['users', 'system']))
+/** 后台模块按 group（概览/业务配置/店铺/系统）分组展示 */
+const adminGroups = computed<Array<{ name: string; items: PermissionModule[] }>>(() => {
+  const groups: Array<{ name: string; items: PermissionModule[] }> = []
+  for (const item of adminCatalog.value) {
+    const name = item.group || '其他'
+    let bucket = groups.find((group) => group.name === name)
+    if (!bucket) {
+      bucket = { name, items: [] }
+      groups.push(bucket)
+    }
+    bucket.items.push(item)
+  }
+  return groups
+})
 const templates = computed(() => props.catalog?.templates ?? [])
 const allCategoriesMarker = computed(() => props.catalog?.all_categories ?? '*')
 const storeEnabled = computed(() => modules.value.includes('store'))
@@ -79,6 +97,7 @@ function reset() {
   if (!props.users.length || !props.catalog) {
     modules.value = []
     storeModules.value = []
+    adminModules.value = []
     categoryScope.value = 'list'
     selectedCategories.value = []
     baselined.value = !props.catalog
@@ -88,6 +107,7 @@ function reset() {
     // 批量从空白开始：必须明确选择要给的权限，避免「什么都不选就覆盖成空权限」
     modules.value = []
     storeModules.value = []
+    adminModules.value = []
     categoryScope.value = 'list'
     selectedCategories.value = []
     baselined.value = true
@@ -101,6 +121,13 @@ function reset() {
     storeCatalog.value.map((m) => m.key),
     user.store_modules_configured === false ? (user.effective_store_modules ?? []) : (user.store_modules ?? []),
   )
+  // 后台权限没有「未配置走默认」这回事：`*` 展开成全部可下放模块，其余按原值回填
+  adminModules.value = orderedKeys(
+    adminCatalog.value.map((m) => m.key),
+    user.admin_modules_all
+      ? adminCatalog.value.filter((m) => !adminOnlyKeys.value.has(m.key)).map((m) => m.key)
+      : (user.admin_modules ?? []),
+  )
   categoryScope.value = user.categories_all ? 'all' : 'list'
   selectedCategories.value = [...(user.categories ?? [])]
   baselined.value = true
@@ -113,12 +140,16 @@ watch(
 
 const baseline = computed(() => {
   const user = single.value
-  if (!user) return { modules: [] as string[], storeModules: [] as string[], scope: 'list' as 'all' | 'list', categories: [] as string[], storeEnabled: false }
+  if (!user) return { modules: [] as string[], storeModules: [] as string[], adminModules: [] as string[], scope: 'list' as 'all' | 'list', categories: [] as string[], storeEnabled: false }
   const startModules = user.modules_configured === false ? (user.effective_modules ?? []) : (user.modules ?? [])
   const startSubs = user.store_modules_configured === false ? (user.effective_store_modules ?? []) : (user.store_modules ?? [])
+  const startAdmin = user.admin_modules_all
+    ? adminCatalog.value.filter((m) => !adminOnlyKeys.value.has(m.key)).map((m) => m.key)
+    : (user.admin_modules ?? [])
   return {
     modules: orderedKeys(moduleCatalog.value.map((m) => m.key), startModules),
     storeModules: orderedKeys(storeCatalog.value.map((m) => m.key), startSubs),
+    adminModules: orderedKeys(adminCatalog.value.map((m) => m.key), startAdmin),
     scope: user.categories_all ? ('all' as const) : ('list' as const),
     categories: [...(user.categories ?? [])],
     storeEnabled: startModules.includes('store'),
@@ -127,6 +158,7 @@ const baseline = computed(() => {
 
 const modulesChanged = computed(() => !sameSet(modules.value, baseline.value.modules))
 const storeModulesChanged = computed(() => !sameSet(storeModules.value, baseline.value.storeModules))
+const adminModulesChanged = computed(() => !sameSet(adminModules.value, baseline.value.adminModules))
 const categoriesChanged = computed(() => categoryScope.value !== baseline.value.scope || !sameSet(selectedCategories.value, baseline.value.categories))
 
 const addedCount = computed(() => {
@@ -141,7 +173,7 @@ const removedCount = computed(() => {
 const dirty = computed(() => {
   if (!baselined.value) return false
   if (isBulk.value) return interacted.value
-  return modulesChanged.value || storeModulesChanged.value || categoriesChanged.value
+  return modulesChanged.value || storeModulesChanged.value || adminModulesChanged.value || categoriesChanged.value
 })
 
 const canSave = computed(() => {
@@ -189,16 +221,28 @@ function toggleStoreModule(key: string) {
   storeModules.value = orderedKeys(storeCatalog.value.map((m) => m.key), [...next])
 }
 
+/** 后台管理权限：`users` / `system` 不可下放（否则等于能给自己提权） */
+function toggleAdminModule(key: string) {
+  interacted.value = true
+  if (adminOnlyKeys.value.has(key)) return
+  const next = new Set(adminModules.value)
+  if (next.has(key)) next.delete(key)
+  else next.add(key)
+  adminModules.value = orderedKeys(adminCatalog.value.map((m) => m.key), [...next])
+}
+
 function selectAll() {
   interacted.value = true
   modules.value = moduleCatalog.value.map((m) => m.key)
   storeModules.value = storeCatalog.value.map((m) => m.key)
+  adminModules.value = adminCatalog.value.filter((m) => !adminOnlyKeys.value.has(m.key)).map((m) => m.key)
 }
 
 function clearAll() {
   interacted.value = true
   modules.value = []
   storeModules.value = []
+  adminModules.value = []
 }
 
 function toggleCategory(code: string) {
@@ -219,6 +263,13 @@ const previewCategoryText = computed(() => {
   const names = props.categories.filter((c) => selectedCategories.value.includes(c.code)).map((c) => c.name || c.code)
   return names.length ? names.join('、') : selectedCategories.value.join('、')
 })
+const previewAdminText = computed(() => {
+  if (isBulk.value) {
+    return adminModules.value.length ? `共 ${adminModules.value.length} 个后台页面` : '无后台权限'
+  }
+  const labels = adminCatalog.value.filter((m) => adminModules.value.includes(m.key)).map((m) => m.label)
+  return labels.length ? labels.join('、') : '无后台权限'
+})
 const diffText = computed(() => {
   if (isBulk.value) return interacted.value ? `将覆盖 ${props.users.length} 个用户` : '还没有选择要授予的权限'
   if (!dirty.value) return '没有改动'
@@ -226,6 +277,7 @@ const diffText = computed(() => {
   if (addedCount.value) parts.push(`+${addedCount.value}`)
   if (removedCount.value) parts.push(`−${removedCount.value}`)
   if (categoriesChanged.value) parts.push('品类有改动')
+  if (adminModulesChanged.value) parts.push('后台权限有改动')
   return parts.length ? `未保存：${parts.join(' ')}` : '未保存'
 })
 
@@ -249,6 +301,7 @@ async function save() {
         modules: modules.value,
         store_modules: storeEnabled.value ? storeModules.value : [],
         categories: categoryScope.value === 'all' ? [allCategoriesMarker.value] : selectedCategories.value,
+        admin_modules: adminModules.value,
       })
       const revoked = result.store_sessions_revoked || 0
       notifySuccess(`已更新 ${result.updated} 个用户的权限${revoked ? `，强制退出 ${revoked} 个店铺会话` : ''}`)
@@ -261,6 +314,7 @@ async function save() {
       if (categoriesChanged.value) {
         payload.categories = categoryScope.value === 'all' ? [allCategoriesMarker.value] : selectedCategories.value
       }
+      if (adminModulesChanged.value) payload.admin_modules = adminModules.value
       await updateAdminUser(user.id, payload)
       notifySuccess('权限已更新')
     }
@@ -429,6 +483,47 @@ function resetAll() {
           </template>
         </section>
 
+        <section class="perm-block">
+          <div class="perm-block-head">
+            <div>
+              <h4>后台管理权限</h4>
+              <p>勾选后这个用户能进 <code>/admin</code> 的对应页面；不勾就是普通工作台用户</p>
+            </div>
+          </div>
+
+          <div class="admin-chip-groups">
+            <div v-for="group in adminGroups" :key="group.name" class="admin-chip-group">
+              <span class="admin-chip-group__label">{{ group.name }}</span>
+              <div class="module-chips">
+                <button
+                  v-for="item in group.items"
+                  :key="item.key"
+                  type="button"
+                  class="perm-chip"
+                  :class="{ on: adminModules.includes(item.key), locked: adminOnlyKeys.has(item.key) }"
+                  :title="adminOnlyKeys.has(item.key) ? `${item.desc}（仅管理员，不可下放）` : item.desc"
+                  :disabled="adminOnlyKeys.has(item.key)"
+                  @click="toggleAdminModule(item.key)"
+                >
+                  {{ item.label }}
+                  <span v-if="adminOnlyKeys.has(item.key)" class="perm-chip__lock">仅管理员</span>
+                </button>
+              </div>
+            </div>
+          </div>
+          <p class="perm-hint">
+            用户管理、系统设置含改权限与清空数据，只留给管理员；其余页面都可以按需下放。
+          </p>
+          <el-alert
+            v-if="!adminModules.length"
+            class="perm-alert"
+            type="info"
+            :closable="false"
+            show-icon
+            title="没有后台权限：该用户只能用自己的工作台"
+          />
+        </section>
+
         <section class="preview-card">
           <h4>生效预览</h4>
           <template v-if="previewModules.length">
@@ -445,6 +540,10 @@ function resetAll() {
                   {{ sub.label }}
                 </el-tag>
               </div>
+            </div>
+            <div class="preview-line">
+              <span class="preview-label">后台权限</span>
+              <span class="preview-value">{{ previewAdminText }}</span>
             </div>
             <div class="preview-line">
               <span class="preview-label">品类范围</span>
@@ -531,6 +630,15 @@ function resetAll() {
 }
 .perm-chip:hover { border-color: #b6c2d2; }
 .perm-chip.on { color: var(--primary); background: #eff4ff; border-color: var(--primary); }
+/* 不可下放的后台模块（用户管理 / 系统设置） */
+.perm-chip.locked { opacity: .5; cursor: not-allowed; }
+.perm-chip.locked:hover { border-color: var(--border); }
+.perm-chip__lock { margin-left: 5px; font-size: 10px; color: var(--text-placeholder); }
+
+.admin-chip-groups { display: flex; flex-direction: column; gap: 10px; }
+.admin-chip-group { display: flex; gap: 12px; align-items: flex-start; }
+.admin-chip-group__label { flex: 0 0 60px; padding-top: 5px; font-size: 12px; color: var(--text-muted); }
+.admin-chip-group .module-chips { flex: 1 1 auto; }
 
 .scope-group { align-self: flex-start; }
 .category-chips { display: flex; flex-wrap: wrap; gap: 6px; }

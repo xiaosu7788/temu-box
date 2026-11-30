@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { Delete, Edit, Filter, More, Plus, Refresh, Search, Upload } from '@element-plus/icons-vue'
+import { isAdminUser } from '../permissions'
 import type { UploadFile } from 'element-plus'
 import { applyPendingInventory, createInventoryCategory, createInventoryItem, deleteInventoryItem, discardPendingInventory, getAdminInventory, getAdminInventoryItems, getInventoryCategories, getPendingInventory, previewInventory, rebuildInventory, updateInventoryCategory, updateInventoryItem } from '../api'
 import type { InventoryItemFilters } from '../api'
@@ -426,7 +427,7 @@ onMounted(() => {
     <!-- topbarReady 在 onMounted 后置真：冷启动时整棵组件树先构建、再插入文档，
          Teleport 只能查询已在文档中的元素，故必须等挂载完成后再 Teleport。 -->
     <Teleport v-if="topbarReady" to="#inventory-topbar-target">
-      <InventoryTopbar admin>
+      <InventoryTopbar :admin="isAdminUser">
         <el-select :model-value="inventoryCategory" class="inventory-category-select" title="库存类目" @change="switchCategory">
           <el-option v-for="cat in inventoryCategories" :key="cat.key" :value="cat.key" :label="cat.label" />
         </el-select>

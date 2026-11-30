@@ -76,6 +76,29 @@ function categoryText(user: User): string {
   return count ? `${count} 个品类` : '未配置品类'
 }
 
+/** 后台管理权限的中文名（列表里只显示前 1~2 个，多了显示数量） */
+const adminLabels: Record<string, string> = {
+  monitoring: '系统监控',
+  tasks: '任务记录',
+  inventory: '库存管理',
+  categories: '品类管理',
+  regions: '区域设置',
+  settings: '成本参数',
+  activity: '活动设置',
+  store_users: '店铺用户',
+  store_center: '店铺日志',
+  users: '用户管理',
+  system: '系统设置',
+}
+
+function adminTag(user: User): string {
+  const keys = user.effective_admin_modules ?? user.admin_modules ?? []
+  if (!keys.length) return ''
+  if (user.admin_modules_all) return '后台 · 全部'
+  const labels = keys.map((key) => adminLabels[key] || key)
+  return `后台 · ${labels.slice(0, 2).join('/')}${labels.length > 2 ? ` 等 ${labels.length} 页` : ''}`
+}
+
 const filteredUsers = computed(() => {
   const text = keyword.value.trim().toLowerCase()
   return users.value.filter((user) => {
@@ -452,6 +475,7 @@ onMounted(() => {
                 {{ categoryText(scope.row) }}
               </span>
               <span v-if="storeTag(scope.row)" class="perm-sub-sep">· {{ storeTag(scope.row) }}</span>
+              <span v-if="adminTag(scope.row)" class="perm-sub-sep perm-sub-admin">· {{ adminTag(scope.row) }}</span>
             </div>
           </div>
         </template>
@@ -654,6 +678,11 @@ onMounted(() => {
 
 .perm-sub-sep {
   color: var(--text-placeholder);
+}
+
+/* 后台权限在列表里要能一眼看到，用主色区分于品类/店铺 */
+.perm-sub-admin {
+  color: var(--primary);
 }
 
 .user-date {

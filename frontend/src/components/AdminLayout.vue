@@ -8,6 +8,7 @@
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { canAdminModule, firstAllowedPath } from '../permissions'
 import {
   ArrowDown,
   ArrowLeft,
@@ -48,17 +49,18 @@ const inventoryPage = computed(() => route.path === '/admin/inventory')
 const displayName = computed(() => props.user.display_name || props.user.username)
 const avatarText = computed(() => [...displayName.value][0]?.toUpperCase() || '管')
 
-type NavLeaf = { path: string; label: string; icon: Component; keywords?: string }
+type NavLeaf = { path: string; label: string; icon: Component; keywords?: string; module: string }
 type NavGroup = { key: string; label: string; icon: Component; children: NavLeaf[] }
 
+// `module` 对应后端 permissions.ADMIN_MODULES 的 key，导航按当前用户的后台权限过滤
 const navGroups: NavGroup[] = [
   {
     key: 'overview',
     label: '概览',
     icon: Monitor,
     children: [
-      { path: '/admin/monitoring', label: '系统监控', icon: Monitor, keywords: '磁盘 内存 队列 健康' },
-      { path: '/admin/tasks', label: '任务记录', icon: Clock, keywords: '订单 活动 结果 下载' },
+      { path: '/admin/monitoring', label: '系统监控', icon: Monitor, keywords: '磁盘 内存 队列 健康', module: 'monitoring' },
+      { path: '/admin/tasks', label: '任务记录', icon: Clock, keywords: '订单 活动 结果 下载', module: 'tasks' },
     ],
   },
   {
@@ -66,8 +68,8 @@ const navGroups: NavGroup[] = [
     label: '用户与权限',
     icon: UserFilled,
     children: [
-      { path: '/admin/users', label: '用户管理', icon: UserFilled, keywords: '账号 权限 品类 角色' },
-      { path: '/admin/store-users', label: '店铺用户', icon: UserFilled, keywords: '会员 店铺账号 准入' },
+      { path: '/admin/users', label: '用户管理', icon: UserFilled, keywords: '账号 权限 品类 角色', module: 'users' },
+      { path: '/admin/store-users', label: '店铺用户', icon: UserFilled, keywords: '会员 店铺账号 准入', module: 'store_users' },
     ],
   },
   {
@@ -75,11 +77,11 @@ const navGroups: NavGroup[] = [
     label: '业务配置',
     icon: SetUp,
     children: [
-      { path: '/admin/regions', label: '区域设置', icon: Location, keywords: '站点 国家 币种' },
-      { path: '/admin/categories', label: '品类管理', icon: Goods, keywords: 'A B C SKC 模板' },
-      { path: '/admin/settings', label: '成本参数', icon: SetUp, keywords: '头程 操作费 利润' },
-      { path: '/admin/activity-settings', label: '活动设置', icon: PriceTag, keywords: '报名 SKC 规则' },
-      { path: '/admin/inventory', label: '库存管理', icon: Box, keywords: '库存表 上传 明细' },
+      { path: '/admin/regions', label: '区域设置', icon: Location, keywords: '站点 国家 币种', module: 'regions' },
+      { path: '/admin/categories', label: '品类管理', icon: Goods, keywords: 'A B C SKC 模板', module: 'categories' },
+      { path: '/admin/settings', label: '成本参数', icon: SetUp, keywords: '头程 操作费 利润', module: 'settings' },
+      { path: '/admin/activity-settings', label: '活动设置', icon: PriceTag, keywords: '报名 SKC 规则', module: 'activity' },
+      { path: '/admin/inventory', label: '库存管理', icon: Box, keywords: '库存表 上传 明细', module: 'inventory' },
     ],
   },
   {
@@ -87,7 +89,7 @@ const navGroups: NavGroup[] = [
     label: '日志与审计',
     icon: Tickets,
     children: [
-      { path: '/admin/store-center', label: '店铺日志与审计', icon: Tickets, keywords: '登录 客服 会话 操作记录' },
+      { path: '/admin/store-center', label: '店铺日志与审计', icon: Tickets, keywords: '登录 客服 会话 操作记录', module: 'store_center' },
     ],
   },
   {
@@ -95,21 +97,28 @@ const navGroups: NavGroup[] = [
     label: '系统',
     icon: Tools,
     children: [
-      { path: '/admin/system', label: '系统设置', icon: Tools, keywords: '并发 队列 清理 开关' },
+      { path: '/admin/system', label: '系统设置', icon: Tools, keywords: '并发 队列 清理 开关', module: 'system' },
     ],
   },
 ]
 
-const allLeaves = navGroups.flatMap((group) => group.children)
+/** 只保留当前用户有权限的后台页面；组内empty的整组隐藏。 */
+const visibleGroups = computed<NavGroup[]>(() =>
+  navGroups
+    .map((group) => ({ ...group, children: group.children.filter((leaf) => canAdminModule(leaf.module)) }))
+    .filter((group) => group.children.length > 0),
+)
+
+const allLeaves = computed(() => visibleGroups.value.flatMap((group) => group.children))
 const commandItems = computed<CommandItem[]>(() =>
-  allLeaves.map((leaf) => {
-    const group = navGroups.find((item) => item.children.includes(leaf))!
+  allLeaves.value.map((leaf) => {
+    const group = visibleGroups.value.find((item) => item.children.includes(leaf))!
     return { path: leaf.path, label: leaf.label, group: group.label, keywords: leaf.keywords }
   }),
 )
 
-const currentGroup = computed(() => navGroups.find((group) => group.children.some((leaf) => leaf.path === route.path)))
-const currentLeaf = computed(() => allLeaves.find((leaf) => leaf.path === route.path))
+const currentGroup = computed(() => visibleGroups.value.find((group) => group.children.some((leaf) => leaf.path === route.path)))
+const currentLeaf = computed(() => allLeaves.value.find((leaf) => leaf.path === route.path))
 
 const NAV_STATE_KEY = 'temubox.admin.expanded-groups'
 function loadExpanded(): string[] {
@@ -136,7 +145,7 @@ watch(
 watch(
   () => route.path,
   (path) => {
-    const group = navGroups.find((item) => item.children.some((leaf) => leaf.path === path))
+    const group = visibleGroups.value.find((item) => item.children.some((leaf) => leaf.path === path))
     if (group && !expandedGroups.value.includes(group.key)) {
       expandedGroups.value = [...expandedGroups.value, group.key]
     }
@@ -156,7 +165,9 @@ function navigate(path: string) {
 }
 
 function backToWorkspace() {
-  navigate('/orders')
+  // 只有后台权限的账号没有业务首页，退回「无可用权限」而不是硬跳 /orders
+  const home = firstAllowedPath()
+  navigate(home && home !== '/' ? home : '/no-access')
 }
 
 function handleUserCommand(command: string) {
@@ -198,7 +209,7 @@ onBeforeUnmount(() => {
       </div>
 
       <nav class="nav-list admin-nav-list" aria-label="后台导航">
-        <template v-for="group in navGroups" :key="group.key">
+        <template v-for="group in visibleGroups" :key="group.key">
           <button
             class="nav-item nav-item--group"
             :class="{ active: currentGroup?.key === group.key }"

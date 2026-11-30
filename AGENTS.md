@@ -122,9 +122,13 @@ npx vue-tsc -b --force
 - 任务（`services/taskpool.py` + `services/tasks.py` / `activity_tasks.py`）：提交入队 → 后台线程执行 →
   结果落 `data/`，任务记录在库。
 - 权限（`services/permissions.py`）：一级模块 + 店铺二级（`users.modules` / `users.store_modules`）+ 品类范围
-  （`users.categories`）。**三种状态必须分清**：未配置 `[]` = 按默认策略（除店铺外全开，兼容老用户）；
+  （`users.categories`）+ **后台管理权限**（`users.admin_modules`）。**三种状态必须分清**：未配置 `[]` = 按默认策略（除店铺外全开，兼容老用户）；
   显式全关 = 哨兵 `["none"]`；正常 key 列表。写入一律走 `modules_for_storage` / `store_modules_for_storage`
   （空列表 → 哨兵），API 调用方不需要知道哨兵。品类 `["*"]` = 全部品类（含以后新增）。
+  后台权限是**独立的第四条线**：`admin_modules` 空 = 没有任何后台权限（**没有默认值兜底**），
+  `["*"]` = 全部可下放模块，`users` / `system` 由 `ADMIN_ONLY_KEYS` 永久排除（防止借后台提权）。
+  接口判定走 `auth.admin_access` → `permissions.resolve_admin_module(path)`，**新增 `/api/admin/*` 路由
+  必须在 `ADMIN_PATH_MODULES` 登记一行**，未登记的路径一律 403。
   前端面板 `components/PermissionEditor.vue`；模块名/说明/模板由 `GET /api/permissions` 下发，
   **新增模块只改 `permissions.py` 一处**，前端不用跟着改。
 

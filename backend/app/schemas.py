@@ -118,6 +118,9 @@ class AdminUserUpdateRequest(BaseModel):
     store_modules: Optional[list[str]] = None
     # 品类权限（Category.code 列表）：`["*"]` = 全部品类（含以后新增）；空列表 = 没有任何品类
     categories: Optional[list[str]] = None
+    # 后台管理权限（/admin/* 页面 key）：空列表 = 没有任何后台权限；`["*"]` = 全部可下放模块。
+    # `users` / `system` 不下放，传了也会被服务端过滤掉。
+    admin_modules: Optional[list[str]] = None
 
 
 
@@ -131,6 +134,7 @@ class AdminUserBulkUpdateRequest(BaseModel):
     modules: Optional[list[str]] = None
     store_modules: Optional[list[str]] = None
     categories: Optional[list[str]] = None
+    admin_modules: Optional[list[str]] = None
 
 
 class StoreLoginRequest(BaseModel):

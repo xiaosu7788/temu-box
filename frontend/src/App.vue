@@ -17,7 +17,7 @@ import {
 } from '@element-plus/icons-vue'
 import { getMe, getStatus, logout } from './api'
 import type { User } from './types'
-import { applyPermissions, allowedModules as permModules, allowedStoreModules as permStoreModules, canVisit, firstAllowedPath } from './permissions'
+import { applyPermissions, allowedModules as permModules, allowedStoreModules as permStoreModules, canVisit, canVisitAdmin, firstAllowedAdminPath, firstAllowedPath, hasAnyAdminAccess } from './permissions'
 import AuthView from './views/AuthView.vue'
 import RegionPicker from './components/RegionPicker.vue'
 import CategoryPicker from './components/CategoryPicker.vue'
@@ -134,9 +134,21 @@ async function checkHealth() {
  */
 function ensureLanding() {
   if (!user.value) return
+  if (route.path.startsWith('/admin')) {
+    if (canVisitAdmin(route.path)) return
+    const adminHome = firstAllowedAdminPath()
+    const bizHome = firstAllowedPath()
+    router.replace(adminHome || (bizHome && bizHome !== '/' ? bizHome : '/no-access'))
+    return
+  }
   if (canVisit(route.path)) return
   const fallback = firstAllowedPath()
-  router.replace(!fallback || fallback === '/' ? '/no-access' : fallback)
+  if (fallback && fallback !== '/') {
+    router.replace(fallback)
+    return
+  }
+  // 没有业务模块、但有后台权限的账号（例如只被授予「库存管理」后台）：落到后台首页
+  router.replace(firstAllowedAdminPath() || '/no-access')
 }
 
 async function bootstrap() {
@@ -227,7 +239,7 @@ onMounted(bootstrap)
         </template>
       </nav>
       <div class="sidebar-footer">
-        <button v-if="user.role === 'admin'" class="nav-item sidebar-admin" :class="{ active: route.path.startsWith('/admin') }" type="button" @click="navigate('/admin')">
+        <button v-if="hasAnyAdminAccess()" class="nav-item sidebar-admin" :class="{ active: route.path.startsWith('/admin') }" type="button" @click="navigate(firstAllowedAdminPath() || '/admin')">
           <el-icon><Setting /></el-icon><span>后台管理</span>
         </button>
         <div class="sidebar-status">

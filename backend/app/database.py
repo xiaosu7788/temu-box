@@ -205,6 +205,9 @@ class User(Base):
     modules: Mapped[str] = mapped_column(Text, default="[]", server_default="[]")
     # 店铺管理下的二级模块（JSON 数组）：goods/create/kefu/actions
     store_modules: Mapped[str] = mapped_column(Text, default="[]", server_default="[]")
+    # 后台管理权限（JSON 数组）：monitoring/tasks/inventory/...，见 permissions.ADMIN_MODULES。
+    # 空数组 = 没有任何后台权限（后台默认只属于 role=admin，不能给默认值兜底）。
+    admin_modules: Mapped[str] = mapped_column(Text, default="[]", server_default="[]")
     # 品类权限（JSON 数组，存 Category.code）。
     # 空数组 = 全部品类（默认，老用户行为不变）；非空 = 只能操作这些品类。
     categories: Mapped[str] = mapped_column(Text, default="[]", server_default="[]")
@@ -1438,6 +1441,7 @@ def user_dict(row: Optional[User]) -> Optional[dict]:
         "store_access": bool(row.store_access),
         "modules": _load_json_list(row.modules),
         "store_modules": _load_json_list(row.store_modules),
+        "admin_modules": _load_json_list(getattr(row, "admin_modules", None)),
         "categories": _load_json_list(getattr(row, "categories", None)),
         "created_at": _user_timestamp(row.created_at),
         "approved_at": _user_timestamp(row.approved_at),
@@ -1472,6 +1476,7 @@ def update_user_credentials(
     modules: Optional[list] = None,
     store_modules: Optional[list] = None,
     categories: Optional[list] = None,
+    admin_modules: Optional[list] = None,
 ) -> Optional[dict]:
     with db_session() as session:
         row = session.get(User, user_id)
@@ -1495,6 +1500,8 @@ def update_user_credentials(
             row.store_access = "store" in [str(x) for x in modules]
         if store_modules is not None:
             row.store_modules = _dump_json_list(store_modules)
+        if admin_modules is not None:
+            row.admin_modules = _dump_json_list(admin_modules)
         return user_dict(row)
 
 
@@ -1512,7 +1519,7 @@ def list_users() -> list[dict]:
     with db_session() as session:
         return [user_dict(row) for row in session.scalars(select(User).order_by(User.id.desc())).all()]
 
-def bulk_update_users(user_ids: list[int], *, display_name: Optional[str] = None, note: Optional[str] = None, status: Optional[str] = None, store_access: Optional[bool] = None, modules: Optional[list] = None, store_modules: Optional[list] = None, categories: Optional[list] = None) -> list[dict]:
+def bulk_update_users(user_ids: list[int], *, display_name: Optional[str] = None, note: Optional[str] = None, status: Optional[str] = None, store_access: Optional[bool] = None, modules: Optional[list] = None, store_modules: Optional[list] = None, categories: Optional[list] = None, admin_modules: Optional[list] = None) -> list[dict]:
     """原子批量更新普通用户资料/状态/权限，禁止混入管理员账号。
 
     `modules` / `store_modules` / `categories` 传 `None` 表示不动；传列表（含空列表）按传入值覆盖。
@@ -1543,6 +1550,8 @@ def bulk_update_users(user_ids: list[int], *, display_name: Optional[str] = None
                 row.store_access = "store" in [str(x) for x in modules]
             if store_modules is not None:
                 row.store_modules = _dump_json_list(store_modules)
+            if admin_modules is not None:
+                row.admin_modules = _dump_json_list(admin_modules)
             if categories is not None:
                 row.categories = json.dumps(list(categories), ensure_ascii=False)
         return [user_dict(row) for row in rows]

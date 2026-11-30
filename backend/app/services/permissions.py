@@ -97,6 +97,104 @@ STORE_MODULES = [
 MODULE_KEYS = [m["key"] for m in MODULES]
 STORE_MODULE_KEYS = [m["key"] for m in STORE_MODULES]
 
+# ==================== 后台管理权限 ====================
+# 与「业务模块权限」是**两条独立的线**：`modules` 管用户端能做什么，
+# `admin_modules` 管这个普通用户能不能进 `/admin/*` 后台、能进哪几页。
+#
+# 语义与 modules 不同（故意如此）：
+# - 空数组 / 未配置 = **没有任何后台权限**（后台默认只属于 role=admin，不能靠默认值兜底，
+#   否则一旦加校验，所有用户都会突然拿到后台入口）。
+# - `["*"]` = 全部「可下放」的后台模块（新增模块自动包含，但不含 `ADMIN_ONLY`）。
+# - `role == "admin"` 恒为全量。
+ADMIN_MODULES = [
+    {
+        "key": "monitoring",
+        "label": "系统监控",
+        "path": "/admin/monitoring",
+        "group": "概览",
+        "desc": "数据库、磁盘、内存、任务队列",
+    },
+    {
+        "key": "tasks",
+        "label": "任务记录",
+        "path": "/admin/tasks",
+        "group": "概览",
+        "desc": "查看所有用户的任务、删除记录、下载结果",
+    },
+    {
+        "key": "inventory",
+        "label": "库存管理",
+        "path": "/admin/inventory",
+        "group": "业务配置",
+        "desc": "库存统计表上传、SKU 价格、头程名单",
+    },
+    {
+        "key": "categories",
+        "label": "品类管理",
+        "path": "/admin/categories",
+        "group": "业务配置",
+        "desc": "品类、站点映射、品类计算参数",
+    },
+    {
+        "key": "regions",
+        "label": "区域设置",
+        "path": "/admin/regions",
+        "group": "业务配置",
+        "desc": "区域成本、币种、排序与启停",
+    },
+    {
+        "key": "settings",
+        "label": "成本参数",
+        "path": "/admin/settings",
+        "group": "业务配置",
+        "desc": "操作费、头程、利润区间（直接影响算价）",
+    },
+    {
+        "key": "activity",
+        "label": "活动设置",
+        "path": "/admin/activity-settings",
+        "group": "业务配置",
+        "desc": "活动默认值、SKC 识别规则",
+    },
+    {
+        "key": "store_users",
+        "label": "店铺用户",
+        "path": "/admin/store-users",
+        "group": "店铺",
+        "desc": "店铺账号绑定、模板、会话与强制退出",
+    },
+    {
+        "key": "store_center",
+        "label": "店铺日志与审计",
+        "path": "/admin/store-center",
+        "group": "店铺",
+        "desc": "登录/失效事件、客服写操作、操作审计",
+    },
+    {
+        "key": "users",
+        "label": "用户管理",
+        "path": "/admin/users",
+        "group": "系统",
+        "desc": "审核、权限分配、删除用户",
+    },
+    {
+        "key": "system",
+        "label": "系统设置",
+        "path": "/admin/system",
+        "group": "系统",
+        "desc": "并发队列、自动清理、清空历史、版本更新",
+    },
+]
+
+ADMIN_MODULE_KEYS = [m["key"] for m in ADMIN_MODULES]
+
+# 不可下放的模块：`users` 能改别人的权限（等于能给自己提权），
+# `system` 能清空历史数据并触发升级/回滚。这两个只留给 role=admin。
+ADMIN_ONLY_KEYS = ("users", "system")
+
+# 可以授予普通用户的后台模块
+GRANTABLE_ADMIN_KEYS = [k for k in ADMIN_MODULE_KEYS if k not in ADMIN_ONLY_KEYS]
+
 # 未配置权限时的默认生效值（历史行为，别改）。
 DEFAULT_USER_MODULES = [k for k in MODULE_KEYS if k != "store"]
 
@@ -223,14 +321,82 @@ def has_store_module(user: dict, key: str) -> bool:
     return key in store_modules_of(user)
 
 
+# ==================== 后台管理权限的解析与判定 ====================
+# 后台接口路径 → 所需后台模块。按顺序匹配，靠前的更具体。
+# 未列出的路径一律返回 None，调用方必须拒绝（宁可 403 也不要默认放行）。
+ADMIN_PATH_MODULES = (
+    ("/api/admin/inventory", "inventory"),
+    ("/api/admin/half-headcost", "inventory"),
+    ("/api/admin/weight-headcost", "inventory"),
+    ("/api/admin/categories", "categories"),
+    ("/api/admin/regions", "regions"),
+    ("/api/admin/settings", "settings"),
+    ("/api/admin/activity-settings", "activity"),
+    ("/api/admin/activity-tasks", "tasks"),
+    ("/api/admin/tasks", "tasks"),
+    ("/api/admin/monitoring", "monitoring"),
+    ("/api/admin/store-users", "store_users"),
+    ("/api/admin/store-sessions", "store_users"),
+    ("/api/admin/store-logs", "store_center"),
+    ("/api/admin/kefu-actions", "store_center"),
+    ("/api/admin/audit-logs", "store_center"),
+    ("/api/admin/users", "users"),
+    ("/api/admin/system-settings", "system"),
+    ("/api/admin/maintenance", "system"),
+    ("/api/admin/update", "system"),
+)
+
+
+def resolve_admin_module(path: str) -> Optional[str]:
+    """后台接口路径 → 需要哪个后台模块；未登记返回 None。"""
+    normalized = (path or "").rstrip("/")
+    for prefix, key in ADMIN_PATH_MODULES:
+        if normalized == prefix or normalized.startswith(prefix + "/"):
+            return key
+    return None
+
+
+def normalize_admin_modules(value) -> list[str]:
+    """过滤非法 key 并去重；`*` 单独保留。`ADMIN_ONLY_KEYS` 永远不能写进来。"""
+    items = [str(x).strip() for x in (value or []) if str(x).strip()]
+    if ALL_CATEGORIES in items:
+        return [ALL_CATEGORIES]
+    return [k for k in ADMIN_MODULE_KEYS if k in items and k not in ADMIN_ONLY_KEYS]
+
+
+def admin_modules_for_storage(value) -> list[str]:
+    """写入语义：空列表 = 没有任何后台权限。
+
+    ⚠️ 这里**不用** `NONE_MARKER`：业务模块默认是「除店铺外全开」，所以需要哨兵区分
+    「未配置」和「显式全关」；而后台权限默认就是「没有」，空数组本身就是明确含义。
+    """
+    return normalize_admin_modules(value)
+
+
+def dump_admin_modules(modules) -> str:
+    return _dump_json_list(normalize_admin_modules(modules))
+
+
+def admin_modules_of(user: dict) -> list[str]:
+    """生效的后台模块。管理员恒全量；`*` = 全部可下放模块。"""
+    if (user.get("role") or "") == "admin":
+        return list(ADMIN_MODULE_KEYS)
+    raw = _as_list(user.get("admin_modules"))
+    if ALL_CATEGORIES in raw:
+        return list(GRANTABLE_ADMIN_KEYS)
+    return [k for k in ADMIN_MODULE_KEYS if k in raw and k not in ADMIN_ONLY_KEYS]
+
+
+def has_admin_module(user: dict, key: str) -> bool:
+    return key in admin_modules_of(user)
+
+
 def label_of(key: str) -> str:
     """模块 key → 中文名（错误提示里给用户看）。"""
-    for m in MODULES:
-        if m["key"] == key:
-            return m["label"]
-    for m in STORE_MODULES:
-        if m["key"] == key:
-            return m["label"]
+    for group in (MODULES, STORE_MODULES, ADMIN_MODULES):
+        for m in group:
+            if m["key"] == key:
+                return m["label"]
     return key
 
 
@@ -238,6 +404,8 @@ def catalog() -> dict:
     return {
         "modules": MODULES,
         "store_modules": STORE_MODULES,
+        "admin_modules": ADMIN_MODULES,
+        "admin_only": list(ADMIN_ONLY_KEYS),
         "templates": TEMPLATES,
         "all_categories": ALL_CATEGORIES,
         "defaults": {
@@ -252,6 +420,7 @@ def apply_to_form(user: dict) -> dict:
     return {
         "modules": modules_of(user),
         "store_modules": store_modules_of(user),
+        "admin_modules": admin_modules_of(user),
         "is_admin": (user.get("role") or "") == "admin",
     }
 
@@ -265,6 +434,7 @@ def snapshot_for_admin(user: dict) -> dict:
     raw_modules = user.get("modules")
     raw_store = user.get("store_modules")
     raw_categories = _as_list(user.get("categories"))
+    raw_admin = _as_list(user.get("admin_modules"))
     store_enabled = "store" in modules_of(user)
     return {
         "modules": [] if has_none_marker(raw_modules) else normalize_modules(_as_list(raw_modules)),
@@ -273,8 +443,11 @@ def snapshot_for_admin(user: dict) -> dict:
         "store_modules_configured": bool(_as_list(raw_store)),
         "categories": [c for c in raw_categories if c != ALL_CATEGORIES],
         "categories_all": ALL_CATEGORIES in raw_categories,
+        "admin_modules": [k for k in raw_admin if k != ALL_CATEGORIES],
+        "admin_modules_all": ALL_CATEGORIES in raw_admin,
         "effective_modules": modules_of(user),
         "effective_store_modules": store_modules_of(user) if store_enabled else [],
+        "effective_admin_modules": admin_modules_of(user),
         "store_enabled": store_enabled,
     }
 

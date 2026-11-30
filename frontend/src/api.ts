@@ -1153,6 +1153,8 @@ export interface AdminUserPermissionPayload {
   store_modules?: string[]
   /** `['*']` = 全部品类（含以后新增）；空数组 = 没有任何品类 */
   categories?: string[]
+  /** 后台管理权限：空数组 = 没有任何后台权限；`['*']` = 全部可下放模块 */
+  admin_modules?: string[]
 }
 
 export async function updateAdminUser(

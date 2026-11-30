@@ -1,5 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router'
-import { canVisit, firstAllowedPath, permissionState, permissionsReady } from './permissions'
+import { canVisit, canVisitAdmin, firstAllowedAdminPath, firstAllowedPath, permissionState, permissionsReady } from './permissions'
 
 const OrderWorkspace = () => import('./views/OrderWorkspace.vue')
 const InventoryManage = () => import('./views/InventoryManage.vue')
@@ -79,10 +79,20 @@ router.beforeEach(async (to) => {
   // 会让普通用户直接进到一个没权限的地址（页面靠接口 403 空掉）。
   await permissionsReady
   if (permissionState.value !== 'ready') return true
-  if (to.path.startsWith('/admin')) return true
   if (to.path === '/no-access') return true
+  // 后台：按「后台管理权限」逐页判定，不再一律放行
+  if (to.path.startsWith('/admin')) {
+    if (canVisitAdmin(to.path)) return true
+    const adminFallback = firstAllowedAdminPath()
+    if (adminFallback && adminFallback !== to.path) return { path: adminFallback }
+    const home = firstAllowedPath()
+    return { path: !home || home === '/' ? '/no-access' : home }
+  }
   if (canVisit(to.path)) return true
   const fallback = firstAllowedPath()
-  if (!fallback || fallback === '/' || fallback === to.path) return { path: '/no-access' }
-  return { path: fallback }
+  if (fallback && fallback !== '/' && fallback !== to.path) return { path: fallback }
+  // 没有业务模块、但有后台权限的账号（例如只被授予「库存管理」后台）：直接进后台
+  const adminFallback = firstAllowedAdminPath()
+  if (adminFallback) return { path: adminFallback }
+  return { path: '/no-access' }
 })

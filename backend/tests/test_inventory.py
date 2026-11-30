@@ -2,7 +2,7 @@ from openpyxl import Workbook
 from fastapi.testclient import TestClient
 
 from app.main import app
-from app.services.auth import admin_user
+from app.services.auth import admin_access
 from app.database import create_inventory_item, update_inventory_item, get_inventory_catalog, save_inventory_catalog
 from app.services.inventory import build_price_catalog, extract_set_type, resolve_profile
 
@@ -369,7 +369,7 @@ def test_unknown_inventory_category_raises_instead_of_falling_back_to_a():
 
 def test_unknown_category_endpoints_return_400(monkeypatch):
     """B1：通过接口传未知类目应得到 400，而不是落到 A 类目上。"""
-    app.dependency_overrides[admin_user] = lambda: {"id": 1, "role": "admin", "status": "approved"}
+    app.dependency_overrides[admin_access] = lambda: {"id": 1, "role": "admin", "status": "approved"}
     try:
         with TestClient(app) as client:
             response = client.post(

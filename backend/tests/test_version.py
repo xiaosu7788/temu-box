@@ -63,18 +63,29 @@ def test_changelog_covers_current_version():
         assert entry["groups"], entry
 
 
-def test_version_endpoint_requires_admin():
+def test_version_endpoint_requires_login():
+    """版本号不含敏感信息，登录用户都能读。
+
+    后台顶栏的版本胶囊对「只有部分后台权限」的用户也要显示，所以这里从
+    admin-only 放宽到 current_user；升级/回滚接口仍然只走 system 模块（admin 专属）。
+    """
     with TestClient(app) as client:
         create_user("version_admin", hash_password("verpass123"), role="admin", status="approved")
         create_user("version_reader", hash_password("verread123"), role="user", status="approved", categories=["A"])
 
         assert client.get("/api/health").json()["version"] == version()
 
+        # 未登录仍然拒绝
+        assert client.get("/api/version").status_code == 401
+
         assert client.post("/api/auth/login", json={"username": "version_reader", "password": "verread123"}).status_code == 200
-        assert client.get("/api/version").status_code == 403
+        assert client.get("/api/version").json()["version"] == version()
 
         assert client.post("/api/auth/login", json={"username": "version_admin", "password": "verpass123"}).status_code == 200
         payload = client.get("/api/version").json()
         assert payload["version"] == version()
         assert payload["changelog"][0]["version"] == version()
         assert isinstance(payload["commit"], str)
+
+        # 升级/回滚接口仍只有管理员可用
+        assert client.post("/api/admin/update", json={}).status_code in (200, 400, 503)

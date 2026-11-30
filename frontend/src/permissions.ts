@@ -4,9 +4,25 @@ import { ref } from 'vue'
 
 export const ALL_MODULES = ['orders', 'inventory', 'activities', 'tasks', 'store'] as const
 export const ALL_STORE_MODULES = ['goods', 'create', 'kefu', 'actions'] as const
+/** 后台模块：与后端 permissions.ADMIN_MODULES 一一对应（顺序也保持一致）。 */
+export const ALL_ADMIN_MODULES = [
+  'monitoring',
+  'tasks',
+  'inventory',
+  'categories',
+  'regions',
+  'settings',
+  'activity',
+  'store_users',
+  'store_center',
+  'users',
+  'system',
+] as const
 
 export const allowedModules = ref<string[]>([])
 export const allowedStoreModules = ref<string[]>([])
+/** 当前用户被授予的后台模块（管理员恒全量）。 */
+export const allowedAdminModules = ref<string[]>([])
 export const isAdminUser = ref(false)
 
 /**
@@ -28,10 +44,12 @@ export function applyPermissions(user: {
   role?: string
   modules?: string[]
   store_modules?: string[]
+  admin_modules?: string[]
 } | null) {
   if (!user) {
     allowedModules.value = []
     allowedStoreModules.value = []
+    allowedAdminModules.value = []
     isAdminUser.value = false
     permissionState.value = 'anonymous'
     markReady()
@@ -42,11 +60,15 @@ export function applyPermissions(user: {
   if (admin) {
     allowedModules.value = [...ALL_MODULES]
     allowedStoreModules.value = [...ALL_STORE_MODULES]
+    allowedAdminModules.value = [...ALL_ADMIN_MODULES]
     permissionState.value = 'ready'
     markReady()
     return
   }
   allowedModules.value = Array.isArray(user.modules) ? user.modules : []
+  // 后端已经过滤过非法 key 与「不可下放」模块，这里只做类型兜底；
+  // 不要再用 ALL_ADMIN_MODULES 二次过滤，否则后端新增后台页面时前端会静默丢掉权限。
+  allowedAdminModules.value = Array.isArray(user.admin_modules) ? [...user.admin_modules] : []
   const sm = Array.isArray(user.store_modules) ? user.store_modules : []
   // 有 store 权限但没配二级时默认全开（与后端一致）
   allowedStoreModules.value = sm.length
@@ -106,4 +128,69 @@ export function canVisit(path: string): boolean {
   const sub = STORE_PATH_MODULE.find(([re]) => re.test(path))
   if (!sub) return true
   return allowedStoreModules.value.includes(sub[1])
+}
+
+/** 后台路径 → 需要的后台模块 */
+const ADMIN_PATH_MODULE: Array<[RegExp, string]> = [
+  [/^\/admin\/monitoring/, 'monitoring'],
+  [/^\/admin\/tasks/, 'tasks'],
+  [/^\/admin\/inventory/, 'inventory'],
+  [/^\/admin\/categories/, 'categories'],
+  [/^\/admin\/regions/, 'regions'],
+  [/^\/admin\/settings/, 'settings'],
+  [/^\/admin\/activity-settings/, 'activity'],
+  [/^\/admin\/store-users/, 'store_users'],
+  [/^\/admin\/store-sessions/, 'store_users'],
+  [/^\/admin\/store-center/, 'store_center'],
+  [/^\/admin\/store-logs/, 'store_center'],
+  [/^\/admin\/kefu-actions/, 'store_center'],
+  [/^\/admin\/audit-logs/, 'store_center'],
+  [/^\/admin\/users/, 'users'],
+  [/^\/admin\/system/, 'system'],
+]
+
+const ADMIN_MODULE_PATH: Record<string, string> = {
+  monitoring: '/admin/monitoring',
+  tasks: '/admin/tasks',
+  inventory: '/admin/inventory',
+  categories: '/admin/categories',
+  regions: '/admin/regions',
+  settings: '/admin/settings',
+  activity: '/admin/activity-settings',
+  store_users: '/admin/store-users',
+  store_center: '/admin/store-center',
+  users: '/admin/users',
+  system: '/admin/system',
+}
+
+export function canAdminModule(key: string): boolean {
+  if (isAdminUser.value) return true
+  return allowedAdminModules.value.includes(key)
+}
+
+/** 后台路径 → 需要的后台模块；不是后台路径返回 null */
+export function adminModuleOfPath(path: string): string | null {
+  const hit = ADMIN_PATH_MODULE.find(([re]) => re.test(path))
+  return hit ? hit[1] : null
+}
+
+/** 能否进入该后台页面。非后台路径一律交给 canVisit。 */
+export function canVisitAdmin(path: string): boolean {
+  if (isAdminUser.value) return true
+  const key = adminModuleOfPath(path)
+  if (!key) return false
+  return allowedAdminModules.value.includes(key)
+}
+
+/** 第一个可访问的后台页面；没有后台权限返回空串 */
+export function firstAllowedAdminPath(): string {
+  for (const key of ALL_ADMIN_MODULES) {
+    if (allowedAdminModules.value.includes(key)) return ADMIN_MODULE_PATH[key]
+  }
+  return ''
+}
+
+/** 是否拥有任意后台权限 */
+export function hasAnyAdminAccess(): boolean {
+  return isAdminUser.value || allowedAdminModules.value.length > 0
 }

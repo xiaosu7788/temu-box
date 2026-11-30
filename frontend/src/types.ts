@@ -233,6 +233,8 @@ export interface User {
   store_modules?: string[]
   /** 品类权限（Category.code）：空 = 没有任何品类 */
   categories?: string[]
+  /** 后台管理权限（/admin 页面 key）：空 = 没有任何后台权限 */
+  admin_modules?: string[]
   is_admin?: boolean
   /** 以下为 /api/admin/users 下发的权限快照 */
   /** 是否被管理员显式配置过（false = 还按默认策略生效） */
@@ -240,9 +242,13 @@ export interface User {
   store_modules_configured?: boolean
   /** 品类范围是否「全部品类（含以后新增）」 */
   categories_all?: boolean
+  /** 后台权限是否「全部可下放模块」 */
+  admin_modules_all?: boolean
   /** 实际生效的模块（未配置时是默认值） */
   effective_modules?: string[]
   effective_store_modules?: string[]
+  /** 实际生效的后台模块（管理员恒全量） */
+  effective_admin_modules?: string[]
   store_enabled?: boolean
 }
 
@@ -267,6 +273,10 @@ export interface PermissionTemplate {
 export interface PermissionCatalog {
   modules: PermissionModule[]
   store_modules: PermissionModule[]
+  /** 后台管理模块（/admin/*），key 与前端路由一一对应 */
+  admin_modules: PermissionModule[]
+  /** 不可下放的模块 key（users / system）：只能 role=admin 使用 */
+  admin_only: string[]
   templates: PermissionTemplate[]
   all_categories: string
   defaults: { modules: string[]; store_modules: string[] }
