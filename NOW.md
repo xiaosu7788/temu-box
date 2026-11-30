@@ -10,6 +10,7 @@
 
 | 事项 | 版本 | 证据 |
 |---|---|---|
+| **生产部署 0.20.1 → 0.21.1**（含 admin_modules 迁移） | 0.21.1 | health 报 0.21.1；`alembic current` = `20261129_01 (head)`；`users` 四列齐全；管理员登录 HTTP 200 |
 | **后台管理权限（按页下放）** | 0.21.0 | `pytest` 233 通过（新增 13 项）；浏览器实测：授权「库存管理」后该用户侧边栏出现后台入口、后台导航只剩库存管理、直连 `/admin/users` 被重定向、接口 403 带模块名 |
 | **修复店铺登录 40002「账号异常」** | 0.20.1 | 清理过期会话文件后同一账号 `2***@qq.com` 于 16:20:29 登录成功，`temu_sessions.status=active`；`node test/smoke.js` 20 项通过 |
 | **生产部署 0.15.2 → 0.20.0**（含缺失迁移） | 0.20.0 | 服务器 `/var/www/temu-box`；health 报版本；`alembic current` = `20261127_01 (head)` |
@@ -29,13 +30,30 @@
 
 **生产**（甲骨文 ARM4H24G，`/var/www/temu-box`，外部 PostgreSQL）：
 
-- 版本 `0.20.1`，`GET /api/health` → `{"status":"ok","version":"0.20.1","database":{"status":"ok","dialect":"postgresql"}}`
-- 迁移 `20261127_01 (head)`；`users.categories` 列已存在
+- 版本 `0.21.1`，`GET /api/health` → `{"status":"ok","version":"0.21.1","database":{"status":"ok","dialect":"postgresql"}}`
+- 迁移 `20261129_01 (head)`；`users` 四个权限列齐全（modules / store_modules / categories / admin_modules）
+- 现有账号的后台权限均为空（管理员 1 个、普通用户 12 个），尚未授权任何人
 - 容器：backend(healthy) / frontend / bridge(healthy) / updater(healthy)
-- 备份：`backups/temu-box-data-20261129-155421.tar.gz`、`backups/temu-box-db-20261129-155702.dump`；
-  被删的过期会话备份在 `/root/temu-box-session-backup-20261129-161917/`；镜像有 `:previous` 标签可回滚
+- 备份：`backups/temu-box-db-20261130-031154.dump`（迁移前的库快照）、
+  `backups/temu-box-data-20261129-155421.tar.gz`；被删的过期会话在 `/root/temu-box-session-backup-20261129-161917/`；
+  镜像有 `:previous` 标签可回滚
 
-**本地**：后端 8089、前端 5173、bridge 8898 均在运行。
+**本地**：后端 8089（0.21.1）、前端 5173、bridge 8898 均在运行。
+
+## 2026-11-30 登录 500 复盘（已修复）
+
+**现象**：本地登录报 `Request failed with status code 500`。
+
+**根因**：0.21.0 给 `users` 加了 `admin_modules` 列，但本地 SQLite 还没这列。SQLAlchemy 的 SELECT
+会带上模型里声明的所有列，缺列直接抛 `no such column` → 登录、用户列表、权限检查全部 500。
+`user_dict()` 里的 `getattr(row, "admin_modules", None)` 挡不住：SQLAlchemy 属性访问会懒加载，
+抛的是数据库异常而不是 `AttributeError`。
+
+**处置**：重启后端，`init_database()` 的通用补列器自动 `ALTER TABLE users ADD COLUMN admin_modules`；
+实测管理员登录 200。生产部署时由容器启动的 `alembic upgrade head` 应用 `20261129_01`，已验证列存在、登录 200。
+
+**教训**：改 `database.py` 的模型字段后，本地必须重启后端（不能只依赖 `--reload`），
+启动日志出现「已补列 users.xxx」才算到位。已写入 [`RUNBOOK.md`](docs/context/RUNBOOK.md)。
 
 ## 2026-11-29 店铺登录故障复盘（已修复）
 
@@ -67,13 +85,14 @@ cookie，**不看是否过期**。11-27 登录成功写入的会话在两天后�
 1. 浏览器 `Ctrl+F5` 强刷后验收：后台导航分组/命令面板、用户管理权限面板、订单首页步骤引导。
 2. 店铺管理各功能（商品查询、客服、写操作）是否恢复正常。
 3. 12 个用户「全部品类」的兜底是否符合预期，需要收紧的按人调整。
-4. 后台管理权限（0.21.0）尚未部署：需要 push → CI 构建 → 服务器更新。
+4. **后台管理权限已上线但还没授权任何人**：在「用户管理 → 权限 → 后台管理权限」里按需勾选。
 
 ## 下一步
 
-1. 部署 0.21.0（迁移 `20261129_01_user_admin_modules` 会由后端启动时的 `alembic upgrade head` 自动应用）。
-2. 决定要授予谁哪个后台页面（建议从「库存管理」「任务记录」这类只影响业务数据的页面开始）。
-3. 按实际运营需要收敛品类权限（默认给 `["*"]` 是权宜之计）。
+1. 决定授予谁哪个后台页面（建议从「库存管理」「任务记录」这类只影响业务数据的页面开始；
+   `users` / `system` 不可下放）。
+2. 按实际运营需要收敛品类权限（默认给 `["*"]` 是权宜之计）。
+3. 建议给本地 `.env` 补一个随机的 `AUTH_SECRET`（见 [`RISKS.md`](docs/context/RISKS.md) R1）。
 
 ## 证据入口
 
