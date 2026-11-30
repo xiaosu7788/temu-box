@@ -91,6 +91,28 @@ netstat -ano | Select-String ":8089\s.*LISTENING"
 `uvicorn --reload` 在 Windows 上被杀父进程后，`multiprocessing` 的 worker 会继续占端口，
 新实例静默启动失败、旧代码继续响应。用 `kill-backend-port.ps1` 清干净再启动。
 
+### 登录（或任何用到 users 的接口）报 500
+
+典型日志：`sqlite3.OperationalError: no such column: users.xxx` 或
+`psycopg.errors.UndefinedColumn: column users.xxx does not exist`。
+
+原因是**模型新增了列，但数据库表还没有**——SQLAlchemy 的 SELECT 会带上新列，缺列直接抛错，
+登录、用户列表、权限检查全部 500。`user_dict()` 里的 `getattr(row, "xxx", None)` 挡不住：
+SQLAlchemy 的属性访问会触发懒加载，抛出的是数据库异常而不是 `AttributeError`。
+
+处理方式：
+
+```powershell
+# 本地：重启后端即可，init_database() 里的通用补列器会自动 ALTER TABLE 补列
+# （启动日志有「已补列 users.xxx」）
+cd backend; .\.venv\Scripts\python.exe -m uvicorn app.main:app --port 8089
+
+# 生产：容器 CMD 是 `alembic upgrade head && uvicorn ...`，重建容器就会执行迁移
+docker compose --env-file .env.docker up -d --force-recreate backend
+```
+
+**不要**手工 `ALTER TABLE` 了事——本地会被补列器覆盖、生产会与 Alembic 版本号不一致。
+
 ### 店铺管理报「服务未配置」或「暂不可用」
 
 两种情况要分开看：
