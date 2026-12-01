@@ -6,6 +6,7 @@ import { getCategories, getInventory, getInventoryCategories, getInventoryItems,
 import type { InventoryItemFilters } from '../api'
 import { notifyError } from '../feedback'
 import type { CategorySummary, InventoryCategory, InventoryStatus, SkuResult } from '../types'
+import CategoryPicker from '../components/CategoryPicker.vue'
 import { selectedCategoryCode } from '../regionState'
 import HalfHeadcost from './HalfHeadcost.vue'
 import WeightHeadcost from './WeightHeadcost.vue'
@@ -185,6 +186,7 @@ onMounted(async () => {
             高级搜索<span v-if="activeFilterCount"> ({{ activeFilterCount }})</span>
           </el-button>
           <div class="inventory-toolbar__actions">
+            <CategoryPicker v-model="selectedCategoryCode" />
             <el-button :icon="Refresh" :loading="loading" @click="refresh">刷新</el-button>
           </div>
         </div>
