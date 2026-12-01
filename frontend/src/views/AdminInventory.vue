@@ -16,7 +16,6 @@ type InventoryTab = 'inventory' | 'half-headcost' | 'weight-headcost'
 const activeTab = ref<InventoryTab>('inventory')
 const halfHeadcostRef = ref<{ reload: () => Promise<void> } | null>(null)
 const weightHeadcostRef = ref<{ reload: () => Promise<void> } | null>(null)
-const topbarReady = ref(false)
 const status = ref<InventoryStatus | null>(null)
 const inventorySummary = computed(() => [
   { label: 'SKU', value: status.value?.sku_count || 0 },
@@ -482,8 +481,6 @@ async function remove(item: SkuResult) {
 }
 
 onMounted(async () => {
-  // 挂载完成后顶栏目标元素才确定存在于文档中，此时再启用 Teleport
-  topbarReady.value = true
   // 先确定可操作范围，再拉类目列表：避免受限账号先请求到无权类目的数据
   await loadCategoryScope()
   await loadCategories()
@@ -495,16 +492,13 @@ onMounted(async () => {
 
 <template>
   <div class="admin-page admin-inventory-page admin-inventory-page--fixed">
-    <!-- topbarReady 在 onMounted 后置真：冷启动时整棵组件树先构建、再插入文档，
-         Teleport 只能查询已在文档中的元素，故必须等挂载完成后再 Teleport。 -->
-    <Teleport v-if="topbarReady" to="#inventory-topbar-target">
-      <InventoryTopbar :admin="isAdminUser">
-        <el-select :model-value="inventoryCategory" class="inventory-category-select" title="库存类目" @change="switchCategory">
-          <el-option v-for="cat in visibleCategories" :key="cat.key" :value="cat.key" :label="cat.label" />
-        </el-select>
-        <el-button :icon="Refresh" :loading="loading" @click="refreshActiveTab">刷新</el-button>
-      </InventoryTopbar>
-    </Teleport>
+    <!-- 页面标题行现在在内容区顶部，全局顶栏恢复成面包屑/搜索/版本/用户，与其他后台页面一致 -->
+    <InventoryTopbar :admin="isAdminUser">
+      <el-select :model-value="inventoryCategory" class="inventory-category-select" title="库存类目" @change="switchCategory">
+        <el-option v-for="cat in visibleCategories" :key="cat.key" :value="cat.key" :label="cat.label" />
+      </el-select>
+      <el-button :icon="Refresh" :loading="loading" @click="refreshActiveTab">刷新</el-button>
+    </InventoryTopbar>
 
     <el-alert
       v-if="activeTab === 'inventory' && !visibleCategories.length"
@@ -516,43 +510,25 @@ onMounted(async () => {
       description="后台权限已开通，但账号还没有授权任何品类，因此看不到库存数据。请让管理员在「用户管理 → 权限 → 品类范围」里配置。"
     />
 
-    <div v-if="activeTab === 'inventory' && status" class="inventory-overview-strip">
-      <div class="inventory-overview-card">
-        <span class="metric-label">SKU 总数</span>
-        <strong class="metric-value">{{ status.sku_count || 0 }}</strong>
-      </div>
-      <div class="inventory-overview-card">
-        <span class="metric-label">文件状态</span>
-        <strong class="metric-value">{{ status.exists ? '正常' : '缺失' }}</strong>
-      </div>
-      <div class="inventory-overview-card">
-        <span class="metric-label">文件大小</span>
-        <strong class="metric-value">{{ formatSize(status.size ?? null) }}</strong>
-      </div>
-      <div class="inventory-overview-card">
-        <span class="metric-label">缓存有效性</span>
-        <strong class="metric-value">{{ status.cache_valid ? '有效' : '待重建' }}</strong>
-      </div>
-      <div class="inventory-overview-card">
-        <span class="metric-label">最近更新</span>
-        <strong class="metric-value">{{ status.modified_at || '-' }}</strong>
-      </div>
-    </div>
-
     <el-tabs v-model="activeTab" class="inventory-tabs inventory-tabs--fixed admin-inventory-tabs">
       <el-tab-pane name="inventory" label="库存数据">
-      <section class="section-band admin-inventory-data-panel">
-      <div class="section-heading">
-        <div class="subpage-title">
-          <div>
-            <h2>库存明细</h2>
-            <p>共 {{ total }} 个 SKU，可单独添加、编辑或删除库存记录；重新上传 Excel 后以新表为准</p>
-          </div>
-        </div>
-        <div class="inventory-actions">
-          <el-button :icon="Filter" :type="activeFilterCount ? 'primary' : 'default'" @click="advancedVisible = !advancedVisible">
-            高级搜索<span v-if="activeFilterCount"> ({{ activeFilterCount }})</span>
-          </el-button>
+      <!-- 搜索与操作统一放在卡片外，和切换器同层；状态信息并入「库存明细」副标题 -->
+      <div class="inventory-toolbar">
+        <el-input
+          v-model="filters.query"
+          clearable
+          placeholder="搜索 SKU / 类型"
+          title="可按 SKU、类型搜索，如 MB131-100 或 6件套"
+          :prefix-icon="Search"
+          @keyup.enter="searchItems"
+          @clear="searchItems"
+        />
+        <el-button type="primary" :icon="Search" :loading="itemsLoading" @click="searchItems">查询</el-button>
+        <el-button :disabled="!filters.query && !activeFilterCount" @click="clearSearch">显示全部</el-button>
+        <el-button :icon="Filter" :type="activeFilterCount ? 'primary' : 'default'" @click="advancedVisible = !advancedVisible">
+          高级搜索<span v-if="activeFilterCount"> ({{ activeFilterCount }})</span>
+        </el-button>
+        <div class="inventory-toolbar__actions">
           <el-upload :show-file-list="false" :auto-upload="false" accept=".xlsx,.xlsm" @change="handleInventoryFile">
             <el-button type="primary" :icon="Upload" :loading="previewLoading">更新库存表</el-button>
           </el-upload>
@@ -601,17 +577,24 @@ onMounted(async () => {
         </div>
       </div>
 
-      <div class="toolbar-row inventory-search-row">
-        <el-input
-          v-model="filters.query"
-          clearable
-          placeholder="搜索 SKU / 类型，如 MB131-100 或 6件套"
-          :prefix-icon="Search"
-          @keyup.enter="searchItems"
-          @clear="searchItems"
-        />
-        <el-button type="primary" :icon="Search" :loading="itemsLoading" @click="searchItems">查询</el-button>
-        <el-button :disabled="!filters.query && !activeFilterCount" @click="clearSearch">显示全部</el-button>
+      <section class="section-band admin-inventory-data-panel">
+      <div class="section-heading">
+        <div class="subpage-title">
+          <div>
+            <h2>
+              库存明细
+              <el-tag v-if="status && !status.cache_valid" type="warning" size="small" effect="plain">缓存待重建</el-tag>
+            </h2>
+            <p>
+              共 {{ total }} 个 SKU
+              <template v-if="status">
+                 · 文件{{ status.exists ? '正常' : '缺失' }}
+                <template v-if="status.size"> · {{ formatSize(status.size) }}</template>
+                <template v-if="status.modified_at"> · 更新于 {{ status.modified_at }}</template>
+              </template>
+            </p>
+          </div>
+        </div>
       </div>
       <div class="inventory-table-scroll">
         <el-table v-loading="itemsLoading" :data="items" stripe>

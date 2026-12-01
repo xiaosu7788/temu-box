@@ -49,6 +49,6 @@ watch(() => route.query.tab, () => { /* computed 已响应 */ }, { immediate: tr
 }
 
 .store-center__tabs :deep(.el-tabs__header) {
-  margin-bottom: 12px;
+  margin-bottom: 16px;
 }
 </style>

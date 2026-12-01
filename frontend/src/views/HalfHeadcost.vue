@@ -60,13 +60,11 @@ onMounted(async () => {
 
 <template>
   <div class="half-headcost-page">
-    <section class="section-band compact-band half-headcost-toolbar">
-      <div class="toolbar-row">
-        <el-input v-model="query" clearable placeholder="搜索 SKU" :prefix-icon="Search" @keyup.enter="search" @clear="search" />
-        <el-button type="primary" :icon="Search" @click="search">查询</el-button>
-        <span class="half-headcost-readonly-hint">名单由管理员在「后台管理 → 库存管理 → 头程减半名单」维护</span>
-      </div>
-    </section>
+    <div class="inventory-toolbar half-headcost-toolbar">
+      <el-input v-model="query" clearable placeholder="搜索 SKU" :prefix-icon="Search" @keyup.enter="search" @clear="search" />
+      <el-button type="primary" :icon="Search" @click="search">查询</el-button>
+      <span class="half-headcost-readonly-hint">名单由管理员在「后台管理 → 库存管理 → 头程减半名单」维护</span>
+    </div>
 
     <section class="section-band half-headcost-content">
       <div class="section-heading"><div><h2>名单数据</h2><p>共 {{ total }} 个 SKU</p></div></div>
@@ -82,17 +80,6 @@ onMounted(async () => {
 <style scoped>
 .half-headcost-toolbar {
   margin-bottom: 0;
-}
-
-.half-headcost-toolbar .toolbar-row {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-
-.half-headcost-toolbar .toolbar-row .el-input {
-  width: min(340px, 100%);
 }
 
 .half-headcost-readonly-hint {

@@ -171,7 +171,6 @@ function backToWorkspace() {
 }
 
 function handleUserCommand(command: string) {
-  if (command === 'workspace') backToWorkspace()
   if (command === 'version') showVersion.value = true
   if (command === 'logout') emit('sign-out')
 }
@@ -251,15 +250,10 @@ onBeforeUnmount(() => {
     </aside>
 
     <div class="workspace">
-      <header class="topbar admin-topbar" :class="{ 'topbar--inventory': inventoryPage }">
+      <header class="topbar admin-topbar">
         <el-button class="menu-button" :icon="MenuIcon" circle @click="mobileMenu = !mobileMenu" />
 
-        <template v-if="inventoryPage">
-          <div id="inventory-topbar-target" class="inventory-topbar-target" />
-        </template>
-
-        <template v-else>
-          <nav class="admin-breadcrumb" aria-label="当前位置">
+        <nav class="admin-breadcrumb" aria-label="当前位置">
             <span class="breadcrumb-root">后台管理</span>
             <template v-if="currentGroup">
               <el-icon class="breadcrumb-sep"><ArrowRight /></el-icon>
@@ -288,14 +282,14 @@ onBeforeUnmount(() => {
               </button>
               <template #dropdown>
                 <el-dropdown-menu>
-                  <el-dropdown-item command="workspace">返回工作台</el-dropdown-item>
-                  <el-dropdown-item command="version">版本与更新</el-dropdown-item>
-                  <el-dropdown-item command="logout" divided>退出登录</el-dropdown-item>
+                  <!-- 「返回工作台」侧边栏底部已有独立按钮（移动端抽屉里也在），这里不重复 -->
+                  <!-- 「版本与更新」桌面端靠顶栏版本胶囊进入，下拉项只在移动端（胶囊被隐藏）出现 -->
+                  <el-dropdown-item command="version" class="admin-version-item">版本与更新</el-dropdown-item>
+                  <el-dropdown-item command="logout">退出登录</el-dropdown-item>
                 </el-dropdown-menu>
               </template>
             </el-dropdown>
           </div>
-        </template>
       </header>
 
       <main

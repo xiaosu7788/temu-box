@@ -6,11 +6,9 @@ import { getCategories, getInventory, getInventoryCategories, getInventoryItems,
 import type { InventoryItemFilters } from '../api'
 import { notifyError } from '../feedback'
 import type { CategorySummary, InventoryCategory, InventoryStatus, SkuResult } from '../types'
-import CategoryPicker from '../components/CategoryPicker.vue'
 import { selectedCategoryCode } from '../regionState'
 import HalfHeadcost from './HalfHeadcost.vue'
 import WeightHeadcost from './WeightHeadcost.vue'
-import InventoryTopbar from '../components/InventoryTopbar.vue'
 import CopyableText from '../components/CopyableText.vue'
 
 const route = useRoute()
@@ -30,7 +28,6 @@ const total = ref(0)
 const page = ref(1)
 const pageSize = 30
 const loading = ref(false)
-const topbarReady = ref(false)
 const itemsLoading = ref(false)
 const isAdmin = ref(false)
 
@@ -89,11 +86,6 @@ watch(selectedCategoryCode, () => {
   void syncInventoryCategory()
 })
 
-function formatSize(size: number | null) {
-  if (size === null) return '-'
-  return size > 1024 * 1024 ? `${(size / 1024 / 1024).toFixed(1)} MB` : `${(size / 1024).toFixed(0)} KB`
-}
-
 async function refresh() {
   try {
     status.value = await getInventory(inventoryCategory.value)
@@ -151,8 +143,6 @@ watch(() => route.query.tab, (value) => {
 })
 
 onMounted(async () => {
-  // 挂载完成后顶栏目标元素才确定存在于文档中，此时再启用 Teleport
-  topbarReady.value = true
   await Promise.all([loadBusinessCategories(), loadInventoryCategories()])
   try {
     const user = await getMe()
@@ -168,31 +158,65 @@ onMounted(async () => {
   <section class="inventory-module inventory-module--fixed">
     <el-tabs v-model="activeTab" class="inventory-tabs inventory-tabs--fixed" @tab-change="changeTab">
       <el-tab-pane name="inventory" label="库存数据">
-        <!-- topbarReady 在 onMounted 后置真：冷启动时组件树先构建、再整体插入文档，
-             Teleport 只能查询已在文档中的元素，故需等挂载完成后再 Teleport。 -->
-        <Teleport v-if="topbarReady" to="#inventory-topbar-target">
-          <InventoryTopbar subtitle="查看库存数据和 SKU 价格">
-            <CategoryPicker v-model="selectedCategoryCode" />
-            <el-button :icon="Refresh" :loading="loading" @click="refresh">刷新</el-button>
-          </InventoryTopbar>
-        </Teleport>
+        <!-- 标题与品类选择由全局顶栏提供，这里只保留页面级操作 -->
+        <div v-if="status && !status.exists" class="inventory-missing">
+          <el-alert
+            type="warning"
+            :closable="false"
+            show-icon
+            title="库存表尚未上传"
+            description="请联系管理员在后台上传库存统计表后再查看。"
+          />
+        </div>
 
-        <div v-if="status" class="inventory-overview-strip">
-          <div class="inventory-overview-card">
-            <span class="metric-label">SKU 总数</span>
-            <strong class="metric-value">{{ status.sku_count || 0 }}</strong>
+        <div class="inventory-toolbar">
+          <el-input
+            v-model="filters.query"
+            clearable
+            placeholder="搜索 SKU / 类型"
+            title="可按 SKU、类型搜索，如 MB131-100 或 6件套"
+            :prefix-icon="Search"
+            @keyup.enter="searchItems"
+            @clear="searchItems"
+          />
+          <el-button type="primary" :icon="Search" :loading="itemsLoading" @click="searchItems">查询</el-button>
+          <el-button :disabled="!filters.query && !activeFilterCount" @click="clearSearch">显示全部</el-button>
+          <el-button :icon="Filter" :type="activeFilterCount ? 'primary' : 'default'" @click="advancedVisible = !advancedVisible">
+            高级搜索<span v-if="activeFilterCount"> ({{ activeFilterCount }})</span>
+          </el-button>
+          <div class="inventory-toolbar__actions">
+            <el-button :icon="Refresh" :loading="loading" @click="refresh">刷新</el-button>
           </div>
-          <div class="inventory-overview-card">
-            <span class="metric-label">数据文件</span>
-            <strong class="metric-value">{{ status.exists ? '正常' : '缺失' }}</strong>
+        </div>
+
+        <div v-show="advancedVisible" class="inventory-advanced-panel">
+          <div class="advanced-fields">
+            <div class="advanced-field">
+              <span>来源工作表</span>
+              <el-select v-model="advancedForm.sourceSheet" clearable filterable allow-create default-first-option placeholder="选择或输入">
+                <el-option v-for="sheet in knownSheets" :key="sheet" :label="sheet" :value="sheet" />
+              </el-select>
+            </div>
+            <div class="advanced-field">
+              <span>价格区间</span>
+              <div class="advanced-range">
+                <el-input-number v-model="advancedForm.priceMin" :min="0" :precision="2" :controls="false" placeholder="最低" />
+                <em>—</em>
+                <el-input-number v-model="advancedForm.priceMax" :min="0" :precision="2" :controls="false" placeholder="最高" />
+              </div>
+            </div>
+            <div class="advanced-field">
+              <span>行号区间</span>
+              <div class="advanced-range">
+                <el-input-number v-model="advancedForm.rowMin" :min="1" :controls="false" placeholder="起始" />
+                <em>—</em>
+                <el-input-number v-model="advancedForm.rowMax" :min="1" :controls="false" placeholder="结束" />
+              </div>
+            </div>
           </div>
-          <div class="inventory-overview-card">
-            <span class="metric-label">文件大小</span>
-            <strong class="metric-value">{{ formatSize(status.size ?? null) }}</strong>
-          </div>
-          <div class="inventory-overview-card">
-            <span class="metric-label">最近更新</span>
-            <strong class="metric-value">{{ status.modified_at || '-' }}</strong>
+          <div class="advanced-actions">
+            <el-button type="primary" :icon="Search" @click="applyAdvanced">应用筛选</el-button>
+            <el-button @click="clearSearch">清空条件</el-button>
           </div>
         </div>
 
@@ -202,55 +226,6 @@ onMounted(async () => {
               <h2>库存明细</h2>
               <p>共 {{ total }} 个 SKU，可按 SKU、类型、价格等条件查询</p>
             </div>
-            <div class="inventory-actions">
-              <el-button :icon="Filter" :type="activeFilterCount ? 'primary' : 'default'" @click="advancedVisible = !advancedVisible">
-                高级搜索<span v-if="activeFilterCount"> ({{ activeFilterCount }})</span>
-              </el-button>
-            </div>
-          </div>
-
-          <div v-show="advancedVisible" class="inventory-advanced-panel">
-            <div class="advanced-fields">
-              <div class="advanced-field">
-                <span>来源工作表</span>
-                <el-select v-model="advancedForm.sourceSheet" clearable filterable allow-create default-first-option placeholder="选择或输入">
-                  <el-option v-for="sheet in knownSheets" :key="sheet" :label="sheet" :value="sheet" />
-                </el-select>
-              </div>
-              <div class="advanced-field">
-                <span>价格区间</span>
-                <div class="advanced-range">
-                  <el-input-number v-model="advancedForm.priceMin" :min="0" :precision="2" :controls="false" placeholder="最低" />
-                  <em>—</em>
-                  <el-input-number v-model="advancedForm.priceMax" :min="0" :precision="2" :controls="false" placeholder="最高" />
-                </div>
-              </div>
-              <div class="advanced-field">
-                <span>行号区间</span>
-                <div class="advanced-range">
-                  <el-input-number v-model="advancedForm.rowMin" :min="1" :controls="false" placeholder="起始" />
-                  <em>—</em>
-                  <el-input-number v-model="advancedForm.rowMax" :min="1" :controls="false" placeholder="结束" />
-                </div>
-              </div>
-            </div>
-            <div class="advanced-actions">
-              <el-button type="primary" :icon="Search" @click="applyAdvanced">应用筛选</el-button>
-              <el-button @click="clearSearch">清空条件</el-button>
-            </div>
-          </div>
-
-          <div class="toolbar-row inventory-search-row">
-            <el-input
-              v-model="filters.query"
-              clearable
-              placeholder="搜索 SKU / 类型，如 MB131-100 或 6件套"
-              :prefix-icon="Search"
-              @keyup.enter="searchItems"
-              @clear="searchItems"
-            />
-            <el-button type="primary" :icon="Search" :loading="itemsLoading" @click="searchItems">查询</el-button>
-            <el-button :disabled="!filters.query && !activeFilterCount" @click="clearSearch">显示全部</el-button>
           </div>
 
           <div class="inventory-table-scroll">
@@ -305,12 +280,18 @@ onMounted(async () => {
 }
 
 .inventory-tabs :deep(.el-tabs__header) {
-  margin-bottom: 0;
-  border-bottom: 1px solid var(--el-border-color-light);
+  /* 原来是 0 + 底边框，导致切换器紧贴下方内容；分段控件也不需要底边框 */
+  margin-bottom: 16px;
+  border-bottom: 0;
 }
 
 .inventory-tabs :deep(.el-tabs__nav-wrap) {
   overflow: visible;
+}
+
+/* 工具条（.inventory-toolbar）样式在全局 styles.css，后台库存页共用 */
+.inventory-missing {
+  flex: 0 0 auto;
 }
 
 .inventory-data-panel {

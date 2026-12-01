@@ -251,21 +251,16 @@ onMounted(bootstrap)
     </aside>
 
     <div class="workspace">
-      <header class="topbar" :class="{ 'topbar--inventory': inventoryPage }">
+      <header class="topbar">
         <el-button class="menu-button" :icon="MenuIcon" circle @click="mobileMenu = !mobileMenu" />
-        <template v-if="inventoryPage">
-          <div id="inventory-topbar-target" class="inventory-topbar-target"></div>
-        </template>
-        <template v-else>
-          <div class="topbar-title">
-            <h1>{{ pageTitle }}</h1>
-            <p>Temu-Box</p>
-          </div>
-          <RegionPicker v-if="showRegionPicker" v-model="selectedRegionCode" compact />
-          <CategoryPicker v-if="showRegionPicker" v-model="selectedCategoryCode" compact filter-by-region />
-        </template>
+        <div class="topbar-title">
+          <h1>{{ pageTitle }}</h1>
+          <p>Temu-Box</p>
+        </div>
+        <RegionPicker v-if="showRegionPicker" v-model="selectedRegionCode" compact />
+        <CategoryPicker v-if="showRegionPicker" v-model="selectedCategoryCode" compact filter-by-region />
         <div id="store-topbar-target" class="store-topbar-target"></div>
-        <el-tag v-if="user.role === 'admin' && !inventoryPage" class="role-tag" type="warning">管理员</el-tag>
+        <el-tag v-if="user.role === 'admin'" class="role-tag" type="warning">管理员</el-tag>
       </header>
       <main class="page-content" :class="{ 'page-content--fixed': fixedDataPage, 'page-content--inventory': inventoryPage }">
         <!-- 页面本身按权限渲染，不再整页替换（无权限的地址由路由守卫处理） -->

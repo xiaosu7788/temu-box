@@ -178,6 +178,27 @@ defineExpose({ reload })
 </script>
 
 <template>
+  <!-- 与「库存数据」一致：搜索与操作裸放在页面背景上，只有内容用白卡片 -->
+  <div class="inventory-toolbar">
+    <el-input
+      v-model="query"
+      clearable
+      placeholder="搜索编号"
+      title="可按编号搜索，如 MB131-260"
+      :prefix-icon="Search"
+      @keyup.enter="search"
+      @clear="search"
+    />
+    <el-button type="primary" :icon="Search" :loading="loading" @click="search">查询</el-button>
+    <el-button :disabled="!query" @click="clearSearch">显示全部</el-button>
+    <div class="inventory-toolbar__actions">
+      <el-upload :show-file-list="false" :auto-upload="false" accept=".xlsx,.xlsm" @change="handleImportFile">
+        <el-button type="primary" :icon="Upload" :loading="uploading">导入参考表</el-button>
+      </el-upload>
+      <el-button type="success" :icon="Plus" @click="openCreateDialog">单条添加</el-button>
+    </div>
+  </div>
+
   <section class="section-band admin-weight-headcost-panel">
     <div class="section-heading">
       <div class="subpage-title">
@@ -186,25 +207,6 @@ defineExpose({ reload })
           <p>共 {{ total }} 个编号（{{ inventoryCategory }} 类目），头程 = 克重 × 0.017，支持导入、单条添加与编辑</p>
         </div>
       </div>
-      <div class="inventory-actions">
-        <el-upload :show-file-list="false" :auto-upload="false" accept=".xlsx,.xlsm" @change="handleImportFile">
-          <el-button type="primary" :icon="Upload" :loading="uploading">导入参考表</el-button>
-        </el-upload>
-        <el-button type="success" :icon="Plus" @click="openCreateDialog">单条添加</el-button>
-      </div>
-    </div>
-
-    <div class="toolbar-row inventory-search-row">
-      <el-input
-        v-model="query"
-        clearable
-        placeholder="搜索编号，如 MB131-260"
-        :prefix-icon="Search"
-        @keyup.enter="search"
-        @clear="search"
-      />
-      <el-button type="primary" :icon="Search" :loading="loading" @click="search">查询</el-button>
-      <el-button :disabled="!query" @click="clearSearch">显示全部</el-button>
     </div>
 
     <div class="inventory-table-scroll">
