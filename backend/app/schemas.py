@@ -154,6 +154,8 @@ class CompanyUpdateRequest(BaseModel):
     name: Optional[str] = Field(default=None, min_length=1, max_length=80)
     status: Optional[str] = Field(default=None, pattern=r"^(active|disabled)$")
     note: Optional[str] = Field(default=None, max_length=500)
+    # 设为「新账号默认归属」的公司；传 true 会自动取消其他公司的默认标记
+    is_default: Optional[bool] = None
 
 
 class StoreLoginRequest(BaseModel):

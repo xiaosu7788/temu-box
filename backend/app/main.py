@@ -2378,6 +2378,7 @@ def admin_update_company(company_id: int, payload: CompanyUpdateRequest, request
             code=payload.code,
             status=payload.status,
             note=payload.note,
+            is_default=payload.is_default,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

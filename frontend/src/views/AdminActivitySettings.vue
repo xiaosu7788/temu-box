@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { Delete, Plus, Refresh, Select } from '@element-plus/icons-vue'
 import { errorMessage, getAdminActivitySkuRules, getAdminCategories, saveAdminActivitySkuRules } from '../api'
 import { notifyError, notifySuccess } from '../feedback'
 import type { ActivitySetMapping, ActivitySingleRule, ActivitySkuRules, CategorySummary } from '../types'
 
 const loading = ref(false)
+const router = useRouter()
 const saving = ref(false)
 const loaded = ref(false)
 const loadError = ref('')
@@ -100,10 +102,16 @@ function removeSetMapping(index: number) {
 }
 
 async function bootstrap() {
+  loadError.value = ''
   try {
     const page = await getAdminCategories()
     categories.value = page.items
     categoryCode.value = (categories.value.find((item) => item.is_default) || categories.value[0])?.code || ''
+    // 活动 SKC 规则按品类存：没有品类就没得配，给出去处而不是让接口报 404
+    if (!categories.value.length) {
+      loadError.value = '这家公司还没有品类。活动规则按品类维护，请先在「品类管理」新建一个品类。'
+      return
+    }
     await load()
   } catch (error) {
     loadError.value = errorMessage(error)
@@ -132,7 +140,13 @@ onMounted(bootstrap)
       </div>
 
       <el-skeleton v-if="!loaded && !loadError" :rows="8" animated />
-      <div v-else-if="loadError" class="settings-load-error"><p>{{ loadError }}</p><el-button :icon="Refresh" :loading="loading" @click="load">重新加载</el-button></div>
+      <div v-else-if="loadError" class="settings-load-error">
+        <p>{{ loadError }}</p>
+        <div class="settings-load-error__actions">
+          <el-button v-if="!categories.length" type="primary" @click="router.push('/admin/categories')">去品类管理</el-button>
+          <el-button :icon="Refresh" :loading="loading" @click="bootstrap()">重新加载</el-button>
+        </div>
+      </div>
       <div v-else class="admin-activity-rule-grid">
         <section class="admin-activity-rule-card">
           <h3>套装识别规则</h3>

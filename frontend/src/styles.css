@@ -113,6 +113,12 @@ a:focus-visible {
 /* 面包屑末尾的数据域标签：让「这一页属于哪家公司」一眼可见 */
 .breadcrumb-company { flex: 0 0 auto; padding: 1px 8px; color: var(--text-muted); background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 999px; font-size: 12px; font-weight: 400; white-space: nowrap; }
 .breadcrumb-company.is-switched { color: #8a4b00; background: #fff7e6; border-color: #f5c77e; }
+/* 普通用户端：只读显示所属公司（不提供切换） */
+.company-badge { display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 10px; color: var(--text-muted); background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 8px; font-size: 12px; white-space: nowrap; }
+/* 配置页：加载失败或缺少前置配置（空公司还没有品类/区域） */
+.settings-load-error { padding: 56px 24px; text-align: center; }
+.settings-load-error p { margin: 0 0 18px; color: var(--text-muted); font-size: 14px; line-height: 1.7; }
+.settings-load-error__actions { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; }
 
 .admin-topbar-actions { flex: 0 0 auto; margin-left: auto; display: flex; align-items: center; gap: 10px; }
 .admin-search-trigger {

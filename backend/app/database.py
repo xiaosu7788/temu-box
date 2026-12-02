@@ -225,6 +225,10 @@ class Company(Base):
     name: Mapped[str] = mapped_column(String(80))
     # active = 可用；disabled = 停用（停用后其下用户无法访问业务数据）
     status: Mapped[str] = mapped_column(String(20), default="active", server_default="active")
+    # 新账号默认归属的公司（同一时间只有一家为 True）。
+    # 注意与「升级锚点」区分：锚点是 code=default 那家，承载升级前的历史数据，
+    # 代号被锁定；默认公司只决定新账号落到哪家，管理员可以随时改。
+    is_default: Mapped[bool] = mapped_column(Boolean, default=False, server_default=sa_false(), nullable=False)
     note: Mapped[str] = mapped_column(Text, default="", server_default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
@@ -831,6 +835,8 @@ def init_database() -> None:
         _ensure_all_columns()
     # 公司分组：确保默认公司存在，并让未绑定的老用户落到它（单公司时等同于不隔离）
     try:
+        # companies.is_default：必须在 ensure_default_company 之前补好（它要写这一列）
+        ensure_company_flag_schema()
         ensure_default_company()
         # app_settings 的主键升级依赖默认公司 id，放在其后
         _ensure_app_settings_schema()
@@ -1624,9 +1630,32 @@ def company_dict(row: Optional[Company]) -> Optional[dict]:
         "code": row.code,
         "name": row.name,
         "status": row.status,
+        "is_default": bool(getattr(row, "is_default", False)),
+        "is_anchor": row.code == DEFAULT_COMPANY_CODE,
         "note": row.note or "",
         "created_at": row.created_at.isoformat() if row.created_at else None,
     }
+
+
+def ensure_company_flag_schema() -> None:
+    """补 companies.is_default 列，并在「一家默认公司都没有」时把锚点设为默认。
+
+    幂等；列已存在且已有默认公司时什么都不做。
+    """
+    with engine.begin() as connection:
+        inspector = sa_inspect(connection)
+        if not inspector.has_table("companies"):
+            return
+        columns = {c["name"] for c in inspector.get_columns("companies")}
+        if "is_default" not in columns:
+            connection.execute(text("ALTER TABLE companies ADD COLUMN is_default BOOLEAN NOT NULL DEFAULT 0"))
+            logger.info("已给 companies 补 is_default 列")
+        existing = connection.execute(text("SELECT 1 FROM companies WHERE is_default = 1 LIMIT 1")).fetchone()
+        if existing is None:
+            connection.execute(
+                text("UPDATE companies SET is_default = 1 WHERE code = :code"),
+                {"code": DEFAULT_COMPANY_CODE},
+            )
 
 
 def _company_or_default(session, company_id: Optional[int]) -> int:
@@ -1737,6 +1766,18 @@ def ensure_company_files() -> None:
             logger.warning("迁移业务文件失败：%s", source, exc_info=True)
 
 
+def default_company_id(session=None) -> Optional[int]:
+    """新账号默认归属的公司：优先 is_default，其次升级锚点（code=default）。"""
+    if session is not None:
+        row = session.scalars(select(Company).where(Company.is_default.is_(True)).order_by(Company.id)).first()
+        if row:
+            return int(row.id)
+        anchor = session.scalars(select(Company).where(Company.code == DEFAULT_COMPANY_CODE)).first()
+        return int(anchor.id) if anchor else None
+    with db_session() as own:
+        return default_company_id(own)
+
+
 def ensure_default_company() -> int:
     """幂等地保证默认公司存在，并把未绑定公司的既有用户归到它。
 
@@ -1746,9 +1787,12 @@ def ensure_default_company() -> int:
     with db_session() as session:
         company = session.scalars(select(Company).where(Company.code == DEFAULT_COMPANY_CODE)).first()
         if company is None:
-            company = Company(code=DEFAULT_COMPANY_CODE, name=DEFAULT_COMPANY_NAME, note="升级时自动创建")
+            company = Company(code=DEFAULT_COMPANY_CODE, name=DEFAULT_COMPANY_NAME, note="升级时自动创建", is_default=True)
             session.add(company)
             session.flush()
+        elif not session.scalars(select(Company).where(Company.is_default.is_(True))).first():
+            # 老库升级：还没有任何默认公司时，把锚点设为默认
+            company.is_default = True
         session.query(User).filter(User.company_id.is_(None)).update(
             {User.company_id: company.id}, synchronize_session=False
         )
@@ -1794,6 +1838,7 @@ def update_company(
     code: Optional[str] = None,
     status: Optional[str] = None,
     note: Optional[str] = None,
+    is_default: Optional[bool] = None,
 ) -> Optional[dict]:
     with db_session() as session:
         row = session.get(Company, company_id)
@@ -1804,7 +1849,7 @@ def update_company(
             if not code:
                 raise ValueError("公司代号不能为空")
             if row.code == DEFAULT_COMPANY_CODE and code != DEFAULT_COMPANY_CODE:
-                raise ValueError("默认公司的代号不可修改")
+                raise ValueError("这家公司是升级兼容锚点（代号 default），代号不可修改")
             dup = session.scalars(
                 select(Company).where(Company.code == code, Company.id != company_id)
             ).first()
@@ -1816,11 +1861,19 @@ def update_company(
             if not name:
                 raise ValueError("公司名称不能为空")
             row.name = name
+        if is_default:
+            if row.status != "active":
+                raise ValueError("停用的公司不能设为默认公司")
+            for other in session.scalars(select(Company).where(Company.is_default.is_(True))).all():
+                other.is_default = False
+            row.is_default = True
         if status is not None:
             if status not in ("active", "disabled"):
                 raise ValueError("状态只能是 active 或 disabled")
             if row.code == DEFAULT_COMPANY_CODE and status != "active":
-                raise ValueError("默认公司不可停用")
+                raise ValueError("锚点公司承载升级前的历史数据，不可停用")
+            if row.is_default and status != "active":
+                raise ValueError("默认公司不可停用，请先把默认公司改成别家")
             row.status = status
         if note is not None:
             row.note = note
@@ -1836,7 +1889,9 @@ def delete_company(company_id: int) -> None:
         if row is None:
             raise ValueError("公司不存在")
         if row.code == DEFAULT_COMPANY_CODE:
-            raise ValueError("默认公司不可删除")
+            raise ValueError("锚点公司承载升级前的历史数据，不可删除")
+        if row.is_default:
+            raise ValueError("默认公司不可删除，请先把默认公司改成别家")
         count = session.scalar(select(func.count(User.id)).where(User.company_id == company_id)) or 0
         if count:
             raise ValueError(f"该公司下还有 {count} 个用户，请先把他们转移到其他公司")
@@ -1867,9 +1922,8 @@ def user_dict(row: Optional[User]) -> Optional[dict]:
 def create_user(username: str, password_hash: str, display_name: str = "", role: str = "user", status: str = "pending", store_access: bool = False, categories: Optional[list] = None, company_id: Optional[int] = None) -> dict:
     with db_session() as session:
         if company_id is None:
-            # 未指定公司时归到默认公司：新注册账号与升级前的老账号行为一致
-            default = session.scalars(select(Company).where(Company.code == DEFAULT_COMPANY_CODE)).first()
-            company_id = default.id if default else None
+            # 未指定公司时归到「默认公司」（is_default），没有则回退到升级锚点
+            company_id = default_company_id(session)
         row = User(username=username, password_hash=password_hash, display_name=display_name, role=role, status=status, store_access=store_access, company_id=company_id, categories=json.dumps(list(categories or []), ensure_ascii=False), approved_at=datetime.now(timezone.utc) if status == "approved" else None)
         session.add(row)
         session.flush()

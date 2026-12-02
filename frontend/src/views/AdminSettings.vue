@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { Delete, Plus, Refresh, Select } from '@element-plus/icons-vue'
 import { errorMessage, getAdminCategories, getAdminRegions, getAdminSettings, saveAdminSettings } from '../api'
 import { confirmAction, notifyError, notifySuccess } from '../feedback'
@@ -8,10 +8,13 @@ import type { ActivityIdType, AppSettings, CategorySummary, RegionSummary } from
 import AdminPageHeader from '../components/AdminPageHeader.vue'
 
 const route = useRoute()
+const router = useRouter()
 const loading = ref(false)
 const saving = ref(false)
 const loaded = ref(false)
 const loadError = ref('')
+/** 加载失败是因为缺配置时，给出该去哪一页补齐 */
+const emptyTarget = ref<'' | 'categories' | 'regions'>('')
 const regions = ref<RegionSummary[]>([])
 const categories = ref<CategorySummary[]>([])
 const regionCode = ref('')
@@ -51,6 +54,7 @@ const idRuleTypes: ActivityIdType[] = ['SPU', 'SKC', 'SKU']
 async function load() {
   loading.value = true
   loadError.value = ''
+  emptyTarget.value = ''
   loaded.value = false
   try {
     Object.assign(settings, await getAdminSettings(regionCode.value, categoryCode.value))
@@ -106,6 +110,8 @@ async function onScopeChange() {
 }
 
 async function bootstrap() {
+  loadError.value = ''
+  emptyTarget.value = ''
   try {
     const [regionItems, categoryPage] = await Promise.all([getAdminRegions(), getAdminCategories()])
     regions.value = regionItems
@@ -114,7 +120,19 @@ async function bootstrap() {
     regionCode.value = regions.value.some((item) => item.code === requestedRegion) ? requestedRegion : (regions.value.find((item) => item.is_default) || regions.value[0])?.code || ''
     const requestedCategory = String(route.query.category || '')
     categoryCode.value = categories.value.some((item) => item.code === requestedCategory) ? requestedCategory : (categories.value.find((item) => item.is_default) || categories.value[0])?.code || ''
-    if (regionCode.value && categoryCode.value) await load()
+    // 成本参数按「区域 × 品类」存：缺任何一个都没法加载。
+    // 之前这里是静默跳过，页面就永远停在骨架屏上（切到还没配置的新公司时必然撞上）。
+    if (!categories.value.length) {
+      loadError.value = '这家公司还没有品类。成本参数按品类维护，请先在「品类管理」新建一个品类。'
+      emptyTarget.value = 'categories'
+      return
+    }
+    if (!regions.value.length) {
+      loadError.value = '这家公司还没有区域。成本参数按区域 × 品类维护，请先在「区域设置」新建一个区域。'
+      emptyTarget.value = 'regions'
+      return
+    }
+    await load()
   } catch (error) {
     loadError.value = errorMessage(error)
   }
@@ -144,7 +162,22 @@ onMounted(bootstrap)
 
       <el-alert v-if="currentCategory && currentCategory.template_type !== 'set_based'" type="info" :closable="false" show-icon class="settings-template-alert" :title="`当前品类「${currentCategory.name}」为${currentCategory.template_label}，表单档位已按品类模版显示`" :description="currentCategory.template_type === 'no_set' ? '该品类仅单品档位：订单头程为统一单价，活动价只按单品底价计算。' : `自定义套装档位：${currentCategory.set_types.map((item) => `${item}件套`).join('、')}。`" />
       <el-skeleton v-if="!loaded && !loadError" :rows="8" animated />
-      <div v-else-if="loadError" class="settings-load-error"><p>{{ loadError }}</p><el-button :icon="Refresh" :loading="loading" @click="load">重新加载</el-button></div>
+      <div v-else-if="loadError" class="settings-load-error">
+        <p>{{ loadError }}</p>
+        <div class="settings-load-error__actions">
+          <el-button
+            v-if="emptyTarget === 'categories'"
+            type="primary"
+            @click="router.push('/admin/categories')"
+          >去品类管理</el-button>
+          <el-button
+            v-else-if="emptyTarget === 'regions'"
+            type="primary"
+            @click="router.push('/admin/regions')"
+          >去区域设置</el-button>
+          <el-button :icon="Refresh" :loading="loading" @click="bootstrap()">重新加载</el-button>
+        </div>
+      </div>
       <el-tabs v-else type="border-card" class="settings-tabs">
         <el-tab-pane label="订单计算">
           <div class="settings-category-grid">

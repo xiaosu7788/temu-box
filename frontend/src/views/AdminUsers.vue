@@ -8,6 +8,7 @@ import {
   getAdminUsers,
   getCategories,
   getCompanies,
+  getMe,
   getPermissionCatalog,
   updateAdminUser,
   updateUserStatus,
@@ -46,6 +47,8 @@ const companyDialogVisible = ref(false)
 const companyTarget = ref<User | null>(null)
 const companySaving = ref(false)
 const companyForm = reactive({ company_id: null as number | null })
+/** 当前登录账号 id：管理员改自己的公司后要刷新页面，否则视角会错位 */
+const currentUserId = ref<number | null>(null)
 const bulkForm = reactive({ setDisplayName: false, display_name: '', setNote: false, note: '', setCompany: false, company_id: null as number | null })
 const selectedIds = computed(() => selectedUsers.value.filter((user) => user.role !== 'admin').map((user) => user.id))
 const canBulkEdit = computed(() => bulkForm.setDisplayName || bulkForm.setNote || bulkForm.setCompany)
@@ -186,6 +189,14 @@ async function loadCompanyOptions() {
   }
 }
 
+async function loadCurrentUser() {
+  try {
+    currentUserId.value = (await getMe()).id
+  } catch {
+    currentUserId.value = null
+  }
+}
+
 /** 拉品类列表（/api/categories 已按当前用户过滤，管理员是全量） */
 async function loadCategoryOptions() {
   try {
@@ -273,6 +284,12 @@ async function saveCompany() {
     if (idx >= 0) users.value[idx] = { ...users.value[idx], ...updated }
     companyDialogVisible.value = false
     companyTarget.value = null
+    // 改的是自己：视角跟着变，整页重载一次最稳妥
+    if (updated.id === currentUserId.value) {
+      notifySuccess('已更换自己的所属公司，页面将刷新')
+      setTimeout(() => window.location.reload(), 700)
+      return
+    }
     notifySuccess(`已把 ${updated.username} 绑定到「${updated.company_name || ''}」`)
   } catch (error) {
     notifyError(error)
@@ -407,6 +424,7 @@ onMounted(() => {
   void loadCatalog()
   void loadCategoryOptions()
   void loadCompanyOptions()
+  void loadCurrentUser()
 })
 </script>
 
@@ -565,7 +583,15 @@ onMounted(() => {
                 </template>
               </el-dropdown>
             </template>
-            <span v-else class="admin-row-hint">不可编辑</span>
+            <!-- 管理员不可被改资料/删除，但允许改自己（或同行管理员）所属公司 -->
+            <el-dropdown v-else trigger="click" @command="(command: string) => handleRowCommand(command, scope.row)">
+              <el-button size="small" circle :icon="MoreFilled" aria-label="更多操作" />
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item command="company" :icon="OfficeBuilding">换绑公司</el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
           </div>
         </template>
       </el-table-column>

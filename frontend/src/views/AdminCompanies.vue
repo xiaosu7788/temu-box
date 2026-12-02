@@ -92,6 +92,24 @@ async function submitEdit() {
   }
 }
 
+async function setDefault(company: Company) {
+  const ok = await confirmAction(
+    `把「${company.name}」设为默认公司？之后新注册的账号会自动归到这家公司。`,
+    '设置默认公司',
+  )
+  if (!ok) return
+  saving.value = true
+  try {
+    await updateCompany(company.id, { is_default: true })
+    notifySuccess(`默认公司已改为「${company.name}」`)
+    await load()
+  } catch (error) {
+    notifyError(error)
+  } finally {
+    saving.value = false
+  }
+}
+
 async function toggleStatus(company: Company) {
   const next = company.status === 'active' ? 'disabled' : 'active'
   saving.value = true
@@ -153,7 +171,8 @@ onMounted(load)
         <el-table-column prop="name" label="公司名称" min-width="180">
           <template #default="scope">
             <span>{{ scope.row.name }}</span>
-            <el-tag v-if="scope.row.code === DEFAULT_CODE" size="small" type="info" style="margin-left: 8px">默认</el-tag>
+            <el-tag v-if="scope.row.is_default" size="small" type="primary" style="margin-left: 8px">默认</el-tag>
+            <el-tag v-if="scope.row.is_anchor" size="small" type="info" style="margin-left: 8px">锚点</el-tag>
           </template>
         </el-table-column>
         <el-table-column prop="code" label="代号" width="140">
@@ -174,20 +193,34 @@ onMounted(load)
             <span :class="{ 'table-muted': !scope.row.note }">{{ scope.row.note || '—' }}</span>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="190" align="right">
+        <el-table-column label="操作" width="240" align="right">
           <template #default="scope">
             <div class="admin-row-actions">
               <el-button link type="primary" :icon="Edit" @click="openEdit(scope.row)">编辑</el-button>
               <el-tooltip
-                :disabled="scope.row.code !== DEFAULT_CODE"
-                content="默认公司承载升级前的全部历史数据，停用会让老账号无法访问"
+                :disabled="!scope.row.is_default"
+                content="已经是默认公司"
                 placement="top"
               >
                 <span>
                   <el-button
                     link
                     type="primary"
-                    :disabled="scope.row.code === DEFAULT_CODE"
+                    :disabled="scope.row.is_default || scope.row.status !== 'active'"
+                    @click="setDefault(scope.row)"
+                  >设为默认</el-button>
+                </span>
+              </el-tooltip>
+              <el-tooltip
+                :disabled="!scope.row.is_default && !scope.row.is_anchor"
+                :content="scope.row.is_anchor ? '锚点公司承载升级前的全部历史数据，停用会让老账号无法访问' : '默认公司不可停用，请先把默认公司改成别家'"
+                placement="top"
+              >
+                <span>
+                  <el-button
+                    link
+                    type="primary"
+                    :disabled="scope.row.is_default || scope.row.is_anchor"
                     @click="toggleStatus(scope.row)"
                   >
                     {{ scope.row.status === 'active' ? '停用' : '启用' }}
@@ -198,7 +231,7 @@ onMounted(load)
                 link
                 type="danger"
                 :icon="Delete"
-                :disabled="scope.row.code === DEFAULT_CODE || scope.row.user_count > 0"
+                :disabled="scope.row.is_default || scope.row.is_anchor || scope.row.user_count > 0"
                 @click="remove(scope.row)"
               >
                 删除
@@ -209,10 +242,10 @@ onMounted(load)
       </el-table>
 
       <p class="company-hint">
-        <strong>公司名称、备注、状态都可以改</strong>；默认公司的<strong>代号</strong>是升级兼容的锚点
-        （系统靠 <code>default</code> 找回历史数据），因此锁定，停用与删除也一并禁止。<br />
-        删除公司前必须先把该公司下的用户改绑到其他公司；要改绑定请到
-        <router-link to="/admin/users">用户管理</router-link> 编辑用户，或在列表里批量设置所属公司。
+        <strong>默认</strong>：新注册的账号自动归到这家公司，随时可以点「设为默认」换到别家。<br />
+        <strong>锚点</strong>：承载升级前的全部历史数据，代号 <code>default</code> 锁定，不可停用/删除。<br />
+        业务配置不需要单独绑定——切到某家公司视角后新建的品类/区域/成本参数就属于那家公司。
+        换绑用户请到 <router-link to="/admin/users">用户管理</router-link>。
       </p>
     </section>
 

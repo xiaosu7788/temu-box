@@ -87,6 +87,42 @@ def test_default_company_protected():
         assert client.patch(f"/api/admin/companies/{default['id']}", json={"status": "disabled"}).status_code == 400
 
 
+def test_default_company_flag_can_move():
+    """默认公司（新账号归属）可以切换到别家；锚点代号仍然锁定。"""
+    ensure_default_company()
+    anchor = next(c for c in list_companies() if c["code"] == "default")
+    target = create_company("newdefault", "新默认公司")
+    create_user("co_admin6", hash_password("AdminPass12345"), role="admin", status="approved")
+
+    try:
+        with TestClient(app) as client:
+            _login(client, "co_admin6", "AdminPass12345")
+            moved = client.patch(f"/api/admin/companies/{target['id']}", json={"is_default": True})
+            assert moved.status_code == 200, moved.text
+            assert moved.json()["is_default"] is True
+
+            # 同一时间只有一家默认公司
+            items = client.get("/api/admin/companies").json()["items"]
+            defaults = [c for c in items if c["is_default"]]
+            assert len(defaults) == 1
+            assert defaults[0]["id"] == target["id"]
+
+            # 新注册账号落到新的默认公司
+            from app.database import create_user as make_user
+
+            fresh = make_user("flag_fresh_user", hash_password("UserPass12345"), status="approved")
+            assert fresh["company_id"] == target["id"]
+
+            # 锚点代号依然锁定
+            anchor_row = next(c for c in items if c["code"] == "default")
+            assert client.patch(f"/api/admin/companies/{anchor_row['id']}", json={"code": "anchor"}).status_code == 400
+    finally:
+        # 还原默认标记：这是全局状态，不还原会污染后续用例
+        from app.database import update_company as patch_company
+
+        patch_company(anchor["id"], is_default=True)
+
+
 def test_bind_user_to_company():
     company = create_company("bindco", "绑定测试公司")
     target = create_user("bind_target", hash_password("UserPass12345"), status="approved")

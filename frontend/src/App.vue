@@ -12,13 +12,14 @@ import {
   Collection,
   DataAnalysis,
   Menu as MenuIcon,
+  OfficeBuilding,
   Search,
   Setting,
   Shop,
 } from '@element-plus/icons-vue'
 import { getMe, getStatus, logout } from './api'
 import type { User } from './types'
-import { applyPermissions, allowedModules as permModules, allowedStoreModules as permStoreModules, canVisit, canVisitAdmin, firstAllowedAdminPath, firstAllowedPath, hasAnyAdminAccess } from './permissions'
+import { applyPermissions, allowedModules as permModules, allowedStoreModules as permStoreModules, canVisit, canVisitAdmin, firstAllowedAdminPath, firstAllowedPath, hasAnyAdminAccess, isAdminUser } from './permissions'
 import AuthView from './views/AuthView.vue'
 import RegionPicker from './components/RegionPicker.vue'
 import CategoryPicker from './components/CategoryPicker.vue'
@@ -27,7 +28,7 @@ import CommandPalette, { type CommandItem } from './components/CommandPalette.vu
 import CompanySwitcher from './components/CompanySwitcher.vue'
 import FloatingTaskCenter from './components/FloatingTaskCenter.vue'
 import { selectedCategoryCode, selectedRegionCode } from './regionState'
-import { clearActiveCompany, setHomeCompany } from './companyState'
+import { clearActiveCompany, homeCompanyName, setHomeCompany } from './companyState'
 import { applyStoreFeature, storeFeatureEnabled } from './storeState'
 
 const route = useRoute()
@@ -296,7 +297,16 @@ onBeforeUnmount(() => {
           <strong class="breadcrumb-current">{{ pageTitle }}</strong>
         </nav>
         <div class="admin-topbar-actions">
+          <!-- 管理员可切换视角；普通用户只读显示自己所属公司，不提供切换 -->
           <CompanySwitcher />
+          <span
+            v-if="!isAdminUser && homeCompanyName"
+            class="company-badge"
+            :title="`当前账号所属公司：${homeCompanyName}`"
+          >
+            <el-icon><OfficeBuilding /></el-icon>
+            {{ homeCompanyName }}
+          </span>
           <RegionPicker v-if="showRegionPicker" v-model="selectedRegionCode" compact />
           <CategoryPicker v-if="showRegionPicker" v-model="selectedCategoryCode" compact filter-by-region />
           <div id="store-topbar-target" class="store-topbar-target"></div>

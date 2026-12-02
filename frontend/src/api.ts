@@ -1175,6 +1175,10 @@ export interface Company {
   code: string
   name: string
   status: 'active' | 'disabled'
+  /** 新账号默认归属的公司（同一时间只有一家） */
+  is_default: boolean
+  /** 升级锚点（code=default，承载升级前的历史数据，代号锁定） */
+  is_anchor: boolean
   note: string
   /** 该公司下的用户数（后端统计，用于删除前提示） */
   user_count: number
@@ -1193,7 +1197,7 @@ export async function createCompany(payload: { code: string; name: string; note?
 
 export async function updateCompany(
   id: number,
-  payload: { code?: string; name?: string; status?: 'active' | 'disabled'; note?: string },
+  payload: { code?: string; name?: string; status?: 'active' | 'disabled'; note?: string; is_default?: boolean },
 ) {
   const { data } = await http.patch<Company>(`/admin/companies/${id}`, payload)
   return data
