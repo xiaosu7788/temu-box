@@ -12,6 +12,9 @@ INVENTORY_DIR = DATA_DIR / "inventories"
 TASKS_DIR = DATA_DIR / "tasks"
 LOGS_DIR = DATA_DIR / "logs"
 ACTIVITY_DIR = DATA_DIR / "activities"
+# 按公司分目录存放业务文件：companies/<company_id>/{inventories,caches,...}
+# 旧版本的文件留在 DATA_DIR 根下，启动时迁移到默认公司目录（幂等）
+COMPANIES_DIR = DATA_DIR / "companies"
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 if not DATABASE_URL:
     DATABASE_URL = f"sqlite:///{(DATA_DIR / 'temubox.db').as_posix()}"

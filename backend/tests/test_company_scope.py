@@ -137,3 +137,43 @@ def test_new_user_defaults_to_default_company():
     """新账号（含注册申请）默认归到默认公司，与升级前老账号一致。"""
     user = create_user("fresh_user", hash_password(PASSWORD), status="approved")
     assert user["company_id"] is not None
+
+
+def test_inventory_is_company_scoped():
+    """同名 SKU 在不同公司互不覆盖，各自只读到自己那份。"""
+    from app.database import create_inventory_item, delete_inventory_item, get_inventory_catalog
+
+    alpha, alpha_user = _make_company_user("invalpha", "InvAlpha", with_category=True)
+    beta, beta_user = _make_company_user("invbeta", "InvBeta", with_category=True)
+
+    create_inventory_item("SHARED-SKU", 1.0, "单品", "A", False, alpha["id"])
+    create_inventory_item("SHARED-SKU", 9.0, "单品", "A", False, beta["id"])
+
+    alpha_catalog = get_inventory_catalog("A", alpha["id"])
+    beta_catalog = get_inventory_catalog("A", beta["id"])
+    assert alpha_catalog["SHARED-SKU"]["price"] == 1.0
+    assert beta_catalog["SHARED-SKU"]["price"] == 9.0
+
+    # 删掉一家的不影响另一家
+    assert delete_inventory_item("SHARED-SKU", "A", alpha["id"]) is True
+    assert "SHARED-SKU" not in get_inventory_catalog("A", alpha["id"])
+    assert "SHARED-SKU" in get_inventory_catalog("A", beta["id"])
+
+    # 接口侧同样隔离：beta 通过明细接口看得到自己的 SKU
+    with TestClient(app) as client:
+        _login(client, beta_user["username"])
+        payload = client.get("/api/inventory/items", params={"inventory_category": "A", "page_size": 10})
+        assert payload.status_code == 200
+        assert [item["sku"] for item in payload.json()["items"]] == ["SHARED-SKU"]
+        assert payload.json()["items"][0]["price"] == 9.0
+
+
+def test_inventory_storage_path_is_per_company():
+    """库存文件按公司分目录，两家公司不会写同一个 xlsx。"""
+    from app.services.inventory import inventory_path_for
+
+    alpha_path = inventory_path_for("A", 101)
+    beta_path = inventory_path_for("A", 102)
+    assert alpha_path != beta_path
+    assert "companies" in str(alpha_path)
+    assert "101" in str(alpha_path)

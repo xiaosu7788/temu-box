@@ -11,7 +11,7 @@ from typing import Callable, Dict, List, Optional, Tuple, Union
 
 from openpyxl import load_workbook
 
-from app.config import DATA_DIR, INVENTORY_PATH, PRICE_CACHE_PATH
+from app.config import COMPANIES_DIR, DATA_DIR, INVENTORY_PATH, PRICE_CACHE_PATH
 from app.database import (
     current_inventory_metadata,
     get_inventory_catalog,
@@ -134,18 +134,39 @@ def inventory_categories() -> List[dict]:
     return items
 
 
-def inventory_path_for(category: Optional[str] = "A") -> Path:
-    key = resolve_profile(category)["key"]
-    if key == "A":
-        return INVENTORY_PATH
-    return INVENTORY_PATH.with_name(f"库存统计表_{key}.xlsx")
+def company_files_dir(company_id: Optional[int]) -> Optional[Path]:
+    """公司专属文件目录；None 表示用旧版全局目录（升级兼容 / 系统内部调用）。
+
+    目录在第一次访问时按需创建，避免启动时就为每家公司建空目录。
+    """
+    if company_id is None:
+        return None
+    target = COMPANIES_DIR / str(int(company_id))
+    target.mkdir(parents=True, exist_ok=True)
+    return target
 
 
-def price_cache_path_for(category: Optional[str] = "A") -> Path:
+def inventory_path_for(category: Optional[str] = "A", company_id: Optional[int] = None) -> Path:
     key = resolve_profile(category)["key"]
-    if key == "A":
-        return PRICE_CACHE_PATH
-    return PRICE_CACHE_PATH.with_name(f"price_cache_{key}.json")
+    base = company_files_dir(company_id)
+    if base is None:
+        # 兼容路径：公司目录尚未启用时仍读旧位置（升级后由 ensure_company_files 迁移）
+        if key == "A":
+            return INVENTORY_PATH
+        return INVENTORY_PATH.with_name(f"库存统计表_{key}.xlsx")
+    directory = base / "inventories"
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory / ("库存统计表.xlsx" if key == "A" else f"库存统计表_{key}.xlsx")
+
+
+def price_cache_path_for(category: Optional[str] = "A", company_id: Optional[int] = None) -> Path:
+    key = resolve_profile(category)["key"]
+    base = company_files_dir(company_id)
+    if base is None:
+        if key == "A":
+            return PRICE_CACHE_PATH
+        return PRICE_CACHE_PATH.with_name(f"price_cache_{key}.json")
+    return base / ("price_cache.json" if key == "A" else f"price_cache_{key}.json")
 
 
 PRICE_CACHE_VERSION = 4
@@ -426,21 +447,21 @@ def inventory_signature(path: Path = INVENTORY_PATH) -> dict:
     }
 
 
-def invalidate_cache(category: Optional[str] = "A") -> None:
+def invalidate_cache(category: Optional[str] = "A", company_id: Optional[int] = None) -> None:
     key = resolve_profile(category)["key"]
-    invalidate_inventory_catalog(key)
+    invalidate_inventory_catalog(key, company_id)
     try:
-        price_cache_path_for(key).unlink()
+        price_cache_path_for(key, company_id).unlink()
     except FileNotFoundError:
         pass
 
 
-def load_price_catalog(path: Optional[Path] = None, log: LogFn = None, category: Optional[str] = "A") -> Dict[str, dict]:
+def load_price_catalog(path: Optional[Path] = None, log: LogFn = None, category: Optional[str] = "A", company_id: Optional[int] = None) -> Dict[str, dict]:
     key = resolve_profile(category)["key"]
-    inventory_path = path or inventory_path_for(key)
-    cache_path = price_cache_path_for(key)
+    inventory_path = path or inventory_path_for(key, company_id)
+    cache_path = price_cache_path_for(key, company_id)
     if not inventory_path.exists():
-        catalog = get_inventory_catalog(key) if path is None else {}
+        catalog = get_inventory_catalog(key, company_id) if path is None else {}
         if catalog:
             _log(log, f"[{key}类目] 库存原始表暂不可用，使用数据库库存数据，共 {len(catalog)} 个 SKU。")
             return catalog
@@ -451,8 +472,8 @@ def load_price_catalog(path: Optional[Path] = None, log: LogFn = None, category:
         return {}
     signature = inventory_signature(inventory_path)
     with _CACHE_LOCK:
-        if path is None and inventory_signature_matches(signature, key):
-            catalog = get_inventory_catalog(key)
+        if path is None and inventory_signature_matches(signature, key, company_id):
+            catalog = get_inventory_catalog(key, company_id)
             _log(log, f"[{key}类目] 使用数据库库存数据，共 {len(catalog)} 个 SKU。")
             return catalog
         try:
@@ -461,7 +482,7 @@ def load_price_catalog(path: Optional[Path] = None, log: LogFn = None, category:
             if cached.get("signature") == signature:
                 catalog = cached.get("catalog", {})
                 if path is None and catalog:
-                    save_inventory_catalog(signature, catalog, key)
+                    save_inventory_catalog(signature, catalog, key, company_id)
                 _log(log, f"[{key}类目] 使用库存缓存，共 {len(catalog)} 个 SKU。")
                 return catalog
         except (FileNotFoundError, json.JSONDecodeError, OSError, TypeError):
@@ -471,7 +492,7 @@ def load_price_catalog(path: Optional[Path] = None, log: LogFn = None, category:
         _log(log, f"[{key}类目] 库存缓存无效，正在重新扫描库存统计表...")
         catalog = build_price_catalog(inventory_path, log, key)
         if path is None:
-            save_inventory_catalog(signature, catalog, key)
+            save_inventory_catalog(signature, catalog, key, company_id)
         payload = {
             "signature": signature,
             "catalog": catalog,
@@ -486,11 +507,11 @@ def load_price_catalog(path: Optional[Path] = None, log: LogFn = None, category:
         return catalog
 
 
-def inventory_status(category: Optional[str] = "A") -> dict:
+def inventory_status(category: Optional[str] = "A", company_id: Optional[int] = None) -> dict:
     key = resolve_profile(category)["key"]
-    inventory_path = inventory_path_for(key)
-    cache_path = price_cache_path_for(key)
-    metadata = current_inventory_metadata(key)
+    inventory_path = inventory_path_for(key, company_id)
+    cache_path = price_cache_path_for(key, company_id)
+    metadata = current_inventory_metadata(key, company_id)
     status = {
         "inventory_category": key,
         "path": str(inventory_path),
@@ -521,9 +542,12 @@ def inventory_status(category: Optional[str] = "A") -> dict:
         pass
     return status
 
-def _pending_paths(category: str) -> Tuple[Path, Path]:
+def _pending_paths(category: str, company_id: Optional[int] = None) -> Tuple[Path, Path]:
     """按类目返回 (暂存 Excel, 暂存解析结果 JSON) 路径。"""
     key = resolve_profile(category)["key"]
+    base = company_files_dir(company_id)
+    if base is not None:
+        return base / f"pending_inventory_{key}.xlsx", base / f"pending_inventory_{key}_catalog.json"
     if key == "A":
         upload = Path(os.environ.get("PENDING_UPLOAD_PATH", DATA_DIR / "pending_inventory.xlsx"))
         catalog = Path(os.environ.get("PENDING_CATALOG_PATH", DATA_DIR / "pending_inventory_catalog.json"))
@@ -533,12 +557,17 @@ def _pending_paths(category: str) -> Tuple[Path, Path]:
     return upload, catalog
 
 
+def _state_key(category: str, company_id: Optional[int]) -> str:
+    """待确认状态的内存键：公司 + 类目，避免两家公司互相覆盖暂存预览。"""
+    return f"{company_id}:{category}" if company_id is not None else category
+
+
 _PENDING_LOCK = threading.Lock()
 _pending_states: Dict[str, dict] = {}
 
 
-def _save_pending_catalog(catalog: Dict[str, dict], category: str) -> None:
-    _, catalog_path = _pending_paths(category)
+def _save_pending_catalog(catalog: Dict[str, dict], category: str, company_id: Optional[int] = None) -> None:
+    _, catalog_path = _pending_paths(category, company_id)
     catalog_path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = catalog_path.with_suffix(catalog_path.suffix + ".tmp")
     with temp_path.open("w", encoding="utf-8") as handle:
@@ -546,8 +575,8 @@ def _save_pending_catalog(catalog: Dict[str, dict], category: str) -> None:
     os.replace(temp_path, catalog_path)
 
 
-def _load_pending_catalog(category: str) -> Optional[Dict[str, dict]]:
-    _, catalog_path = _pending_paths(category)
+def _load_pending_catalog(category: str, company_id: Optional[int] = None) -> Optional[Dict[str, dict]]:
+    _, catalog_path = _pending_paths(category, company_id)
     try:
         with catalog_path.open("r", encoding="utf-8") as handle:
             return json.load(handle)
@@ -555,8 +584,8 @@ def _load_pending_catalog(category: str) -> Optional[Dict[str, dict]]:
         return None
 
 
-def _clear_pending_files(category: str) -> None:
-    upload_path, catalog_path = _pending_paths(category)
+def _clear_pending_files(category: str, company_id: Optional[int] = None) -> None:
+    upload_path, catalog_path = _pending_paths(category, company_id)
     upload_path.unlink(missing_ok=True)
     catalog_path.unlink(missing_ok=True)
 
@@ -623,61 +652,65 @@ def build_inventory_diff(old_catalog: dict, new_catalog: dict) -> dict:
     }
 
 
-def pending_upload(category: Optional[str] = "A") -> Optional[dict]:
+def pending_upload(category: Optional[str] = "A", company_id: Optional[int] = None) -> Optional[dict]:
     key = resolve_profile(category)["key"]
-    upload_path, _ = _pending_paths(key)
+    state_key = _state_key(key, company_id)
+    upload_path, _ = _pending_paths(key, company_id)
     with _PENDING_LOCK:
         if not upload_path.exists():
-            _pending_states.pop(key, None)
+            _pending_states.pop(state_key, None)
             return None
-        if key not in _pending_states:
-            catalog = _load_pending_catalog(key)
+        if state_key not in _pending_states:
+            catalog = _load_pending_catalog(key, company_id)
             if catalog is None:
                 catalog = build_price_catalog(upload_path, category=key)
-            old_catalog = get_inventory_catalog(key)
-            _pending_states[key] = _pending_payload(catalog, build_inventory_diff(old_catalog, catalog), key)
-        return dict(_pending_states[key])
+            old_catalog = get_inventory_catalog(key, company_id)
+            _pending_states[state_key] = _pending_payload(catalog, build_inventory_diff(old_catalog, catalog), key)
+        return dict(_pending_states[state_key])
 
 
-def all_pending_uploads() -> Dict[str, Optional[dict]]:
-    return {key: pending_upload(key) for key in EXTRACTION_PROFILES}
+def all_pending_uploads(company_id: Optional[int] = None) -> Dict[str, Optional[dict]]:
+    return {key: pending_upload(key, company_id) for key in EXTRACTION_PROFILES}
 
 
-def discard_pending_upload(category: Optional[str] = "A") -> bool:
+def discard_pending_upload(category: Optional[str] = "A", company_id: Optional[int] = None) -> bool:
     key = resolve_profile(category)["key"]
-    upload_path, catalog_path = _pending_paths(key)
+    state_key = _state_key(key, company_id)
+    upload_path, catalog_path = _pending_paths(key, company_id)
     with _PENDING_LOCK:
         existed = upload_path.exists() or catalog_path.exists()
-        _clear_pending_files(key)
-        had_state = key in _pending_states
-        _pending_states.pop(key, None)
+        _clear_pending_files(key, company_id)
+        had_state = state_key in _pending_states
+        _pending_states.pop(state_key, None)
         return existed or had_state
 
 
-def stage_pending_upload(source: Path, category: Optional[str] = "A") -> dict:
+def stage_pending_upload(source: Path, category: Optional[str] = "A", company_id: Optional[int] = None) -> dict:
     key = resolve_profile(category)["key"]
+    state_key = _state_key(key, company_id)
     new_catalog = build_price_catalog(source, category=key)
-    old_catalog = get_inventory_catalog(key)
+    old_catalog = get_inventory_catalog(key, company_id)
     diff = build_inventory_diff(old_catalog, new_catalog)
     with _PENDING_LOCK:
-        destination, _ = _pending_paths(key)
+        destination, _ = _pending_paths(key, company_id)
         destination.parent.mkdir(parents=True, exist_ok=True)
         os.replace(source, destination)
-        _save_pending_catalog(new_catalog, key)
-        _pending_states[key] = _pending_payload(new_catalog, diff, key)
-        return dict(_pending_states[key])
+        _save_pending_catalog(new_catalog, key, company_id)
+        _pending_states[state_key] = _pending_payload(new_catalog, diff, key)
+        return dict(_pending_states[state_key])
 
 
-def apply_pending_upload(keep_skus: List[str], skip_skus: List[str], category: Optional[str] = "A") -> dict:
+def apply_pending_upload(keep_skus: List[str], skip_skus: List[str], category: Optional[str] = "A", company_id: Optional[int] = None) -> dict:
     key = resolve_profile(category)["key"]
-    upload_path, _ = _pending_paths(key)
+    state_key = _state_key(key, company_id)
+    upload_path, _ = _pending_paths(key, company_id)
     with _PENDING_LOCK:
-        if key not in _pending_states or not upload_path.exists():
+        if state_key not in _pending_states or not upload_path.exists():
             raise FileNotFoundError("没有待确认的库存上传")
-        new_catalog = _load_pending_catalog(key)
+        new_catalog = _load_pending_catalog(key, company_id)
         if new_catalog is None:
             new_catalog = build_price_catalog(upload_path, category=key)
-        old_catalog = get_inventory_catalog(key)
+        old_catalog = get_inventory_catalog(key, company_id)
         merged: Dict[str, dict] = {}
         keep, skip = set(keep_skus), set(skip_skus)
         for sku, item in old_catalog.items():
@@ -693,12 +726,11 @@ def apply_pending_upload(keep_skus: List[str], skip_skus: List[str], category: O
         for sku, item in new_catalog.items():
             if sku not in merged and sku not in skip:
                 merged[sku] = item
-        inventory_path = inventory_path_for(key)
+        inventory_path = inventory_path_for(key, company_id)
         os.replace(upload_path, inventory_path)
-        state, _pending_states[key] = _pending_states[key], None
-        _pending_states.pop(key, None)
-        invalidate_cache(key)
-        save_inventory_catalog(inventory_signature(inventory_path), merged, key)
+        state = _pending_states.pop(state_key, None)
+        invalidate_cache(key, company_id)
+        save_inventory_catalog(inventory_signature(inventory_path), merged, key, company_id)
         return {"merged": merged, "state": state}
 
 

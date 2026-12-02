@@ -40,7 +40,8 @@ def _region_dict(region: Region) -> dict:
 
 
 def _category_brief(category: dict) -> dict:
-    return {key: category.get(key) for key in ("id", "code", "name", "template_type", "template_label", "set_types")}
+    # company_id 随快照一起走：任务执行时据此取本公司的库存与参数
+    return {key: category.get(key) for key in ("id", "company_id", "code", "name", "template_type", "template_label", "set_types")}
 
 
 def _profile(session, region: Region, category: dict) -> dict:
@@ -109,6 +110,7 @@ def get_region_profile(code: str | None = None, category_code: str | None = None
 def region_snapshot(code: str | None = None, category_code: str | None = None, include_disabled: bool = False, company_id: Optional[int] = None) -> dict:
     profile = get_region_profile(code, category_code, include_disabled=include_disabled, company_id=company_id)
     return {
+        "company_id": (profile.get("category") or {}).get("company_id"),
         "region": {key: profile[key] for key in ("id", "code", "name", "currency")},
         "category": profile["category"],
         "strategies": {"order": profile["order_strategy"], "activity": profile["activity_strategy"]},

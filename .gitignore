@@ -13,6 +13,8 @@ data/头程减半初始名单.xlsx
 data/inventories/*.upload
 data/pending_inventory_catalog*.json
 data/inventories/*.candidate.xlsx
+# 按公司分目录的业务文件（库存表/缓存/头程名单），全部是运行时数据
+data/companies/
 __pycache__/
 *.py[cod]
 .pytest_cache/

@@ -145,14 +145,16 @@ class TaskManager:
             task = self._tasks[task_id]
             snapshot0 = task.get("config_snapshot", {})
             category0 = snapshot0.get("category", {}) or {}
+            # 公司来自创建时的快照：执行期间管理员切公司也不会串到别家公司的库存
+            company_id = snapshot0.get("company_id") or (category0 or {}).get("company_id")
             # 按品类绑定的库存类目取价目表（未绑定 = A）
             bound = (category0 or {}).get("inventory_category") or "A"
             self._log(task_id, f"正在加载库存数据（{bound}类目）", 15)
-            catalog = load_price_catalog(category=bound, log=lambda message: self._log(task_id, message, 35))
+            catalog = load_price_catalog(category=bound, log=lambda message: self._log(task_id, message, 35), company_id=company_id)
             task = self._tasks[task_id]
             snapshot = task.get("config_snapshot", {})
             category = snapshot.get("category", {})
-            category_id = category.get("id") or default_category_id()
+            category_id = category.get("id") or default_category_id(company_id)
             half_path = self.file_path(task_id, "half_headcost")
             if task["files"].get("half_headcost") and half_path.exists():
                 result = merge_upload(half_path, category_id, bound)
@@ -165,7 +167,7 @@ class TaskManager:
             weight_entries = load_weight_entries(category_id, bound)
             if weight_entries:
                 self._log(task_id, f"克重计算头程名单已加载（{bound}类目）：{len(weight_entries)} 个编号", 50)
-            settings = snapshot.get("settings") or region_snapshot(task.get("region_code"), task.get("category_code"))["settings"]
+            settings = snapshot.get("settings") or region_snapshot(task.get("region_code"), task.get("category_code"), company_id=company_id)["settings"]
             self._log(task_id, "正在解析派送订单", 55)
             po_map = build_delivery_sku_map(
                 self.file_path(task_id, "delivery"),

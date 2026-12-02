@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 from copy import deepcopy
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -13,7 +14,7 @@ from typing import Iterator, Optional
 from sqlalchemy import or_, BigInteger, Boolean, DateTime, Float, Integer, String, Text, UniqueConstraint, create_engine, func, inspect as sa_inspect, select, text, true as sa_true, false as sa_false
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
-from app.config import DATA_DIR, DATABASE_URL, DB_CONNECT_TIMEOUT, DB_STATEMENT_TIMEOUT_MS, HALF_HEADCOST_PATH, PRICE_CACHE_PATH, TASKS_DIR
+from app.config import DATA_DIR, DATABASE_URL, DB_CONNECT_TIMEOUT, DB_STATEMENT_TIMEOUT_MS, HALF_HEADCOST_PATH, INVENTORY_PATH, PRICE_CACHE_PATH, TASKS_DIR
 
 logger = logging.getLogger("temubox.database")
 if DATABASE_URL.startswith("postgres://"):
@@ -42,6 +43,8 @@ class Base(DeclarativeBase):
 class InventoryVersion(Base):
     __tablename__ = "inventory_versions"
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    # 所属公司：每家公司一份库存表，版本的「当前」状态也按公司独立
+    company_id: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1", index=True)
     source_path: Mapped[str] = mapped_column(String(1024))
     file_size: Mapped[int] = mapped_column(Integer)
     mtime_ns: Mapped[int] = mapped_column(BigInteger)
@@ -55,6 +58,8 @@ class InventoryVersion(Base):
 
 class InventoryItem(Base):
     __tablename__ = "inventory_items"
+    # 主键含 company_id：不同公司的同名 SKU 互不覆盖
+    company_id: Mapped[int] = mapped_column(Integer, primary_key=True, server_default="1", index=True)
     sku: Mapped[str] = mapped_column(String(255), primary_key=True)
     price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     set_type: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
@@ -70,6 +75,7 @@ class InventoryItem(Base):
 
 class InventoryExclusion(Base):
     __tablename__ = "inventory_exclusions"
+    company_id: Mapped[int] = mapped_column(Integer, primary_key=True, server_default="1", index=True)
     sku: Mapped[str] = mapped_column(String(255), primary_key=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
@@ -509,7 +515,9 @@ def _ensure_category_schema() -> None:
             InventoryCategoryDef.__table__.create(connection)
         if connection.dialect.name == "sqlite" and inspector.has_table("inventory_items"):
             pk_columns = inspector.get_pk_constraint("inventory_items").get("constrained_columns") or []
-            if set(pk_columns) != {"sku", "category"}:
+            # 只要主键里已经有 sku + category 就不用在这里重建；
+            # company_id 的加入由 _ensure_inventory_company_schema 专门处理（避免重复建表撞索引）
+            if not {"sku", "category"}.issubset(set(pk_columns)):
                 connection.execute(text("ALTER TABLE inventory_items RENAME TO inventory_items_legacy_category"))
                 InventoryItem.__table__.create(connection)
                 connection.execute(text("INSERT INTO inventory_items (sku, price, set_type, source_sheet, source_row, source_column, inventory_version_id, category, updated_at) SELECT sku, price, set_type, source_sheet, source_row, source_column, inventory_version_id, COALESCE(category, 'A'), updated_at FROM inventory_items_legacy_category"))
@@ -607,6 +615,85 @@ def _ensure_inventory_item_schema() -> None:
         columns = {c["name"] for c in inspector.get_columns("inventory_items")}
         if "manual_combo" not in columns:
             connection.execute(text("ALTER TABLE inventory_items ADD COLUMN manual_combo TEXT NOT NULL DEFAULT ''"))
+
+
+def _rebuild_table_if_pk_differs(
+    table: str,
+    create_sql: str,
+    copy_columns: list[str],
+    expected_pk: list[str],
+    extra_columns: Optional[dict] = None,
+) -> None:
+    """主键变化时整表重建（SQLite 无法原地改主键）。
+
+    `extra_columns` 用于给旧表补出新增列（如 company_id）后再复制。
+    幂等：主键已符合预期时直接返回。生产由 Alembic 负责，这里是本地/测试库兜底。
+    """
+    with engine.begin() as connection:
+        inspector = sa_inspect(connection)
+        if not inspector.has_table(table):
+            return
+        actual_columns = [c["name"] for c in inspector.get_columns(table)]
+        actual_pk = list(inspector.get_pk_constraint(table).get("constrained_columns") or [])
+        if actual_pk == expected_pk:
+            return
+        backup = f"{table}_legacy"
+        connection.execute(text(f"DROP TABLE IF EXISTS {backup}"))
+        connection.execute(text(f"ALTER TABLE {table} RENAME TO {backup}"))
+        connection.execute(text(create_sql))
+        # 旧表可能缺新增列：先补齐再按公共列复制，缺失的一律用默认值
+        for name, ddl in (extra_columns or {}).items():
+            if name not in actual_columns:
+                connection.execute(text(f"ALTER TABLE {backup} ADD COLUMN {ddl}"))
+        common = [c for c in copy_columns if c in actual_columns]
+        columns = ", ".join(common)
+        connection.execute(text(f"INSERT INTO {table} ({columns}) SELECT {columns} FROM {backup}"))
+        connection.execute(text(f"DROP TABLE {backup}"))
+        logger.info("已重建 %s（主键改为 %s）", table, ", ".join(expected_pk))
+
+
+def _ensure_inventory_company_schema() -> None:
+    """把库存三张表升级为按公司隔离的结构（本地/测试库兜底）。"""
+    with engine.begin() as connection:
+        inspector = sa_inspect(connection)
+        if inspector.has_table("inventory_versions"):
+            columns = {c["name"] for c in inspector.get_columns("inventory_versions")}
+            if "company_id" not in columns:
+                connection.execute(text("ALTER TABLE inventory_versions ADD COLUMN company_id INTEGER NOT NULL DEFAULT 1"))
+                connection.execute(text("CREATE INDEX IF NOT EXISTS ix_inventory_versions_company_id ON inventory_versions (company_id)"))
+
+    _rebuild_table_if_pk_differs(
+        "inventory_items",
+        "CREATE TABLE inventory_items ("
+        "company_id INTEGER NOT NULL DEFAULT 1, "
+        "sku VARCHAR(255) NOT NULL, "
+        "category VARCHAR(16) NOT NULL DEFAULT 'A', "
+        "price FLOAT, "
+        "set_type VARCHAR(64), "
+        "source_sheet VARCHAR(255), "
+        "source_row INTEGER, "
+        "source_column INTEGER, "
+        "inventory_version_id INTEGER, "
+        "manual_combo BOOLEAN NOT NULL DEFAULT 0, "
+        "updated_at DATETIME, "
+        "PRIMARY KEY (company_id, sku, category))",
+        ["company_id", "sku", "category", "price", "set_type", "source_sheet",
+         "source_row", "source_column", "inventory_version_id", "manual_combo", "updated_at"],
+        ["company_id", "sku", "category"],
+        extra_columns={"company_id": "INTEGER NOT NULL DEFAULT 1"},
+    )
+
+    _rebuild_table_if_pk_differs(
+        "inventory_exclusions",
+        "CREATE TABLE inventory_exclusions ("
+        "company_id INTEGER NOT NULL DEFAULT 1, "
+        "sku VARCHAR(255) NOT NULL, "
+        "created_at DATETIME, "
+        "PRIMARY KEY (company_id, sku))",
+        ["company_id", "sku", "created_at"],
+        ["company_id", "sku"],
+        extra_columns={"company_id": "INTEGER NOT NULL DEFAULT 1"},
+    )
 
 
 def _ensure_template_schema() -> None:
@@ -733,6 +820,8 @@ def init_database() -> None:
         _ensure_inventory_item_schema()
         _ensure_template_schema()
         _ensure_temu_schema()
+        # 库存表按公司隔离（主键含 company_id），本地旧库需要重建
+        _ensure_inventory_company_schema()
         # 兜底：模型里新加、但上面几个函数没覆盖到的列
         _ensure_all_columns()
     # 公司分组：确保默认公司存在，并让未绑定的老用户落到它（单公司时等同于不隔离）
@@ -740,6 +829,8 @@ def init_database() -> None:
         ensure_default_company()
         # app_settings 的主键升级依赖默认公司 id，放在其后
         _ensure_app_settings_schema()
+        # 旧版全局业务文件（库存表/缓存/头程名单）迁到默认公司目录，幂等
+        ensure_company_files()
     except Exception:  # noqa: BLE001 - 生产由 Alembic 建表，这里失败不阻断启动
         logger.warning("初始化默认公司失败，请确认 companies 表已由迁移创建", exc_info=True)
     with SessionLocal.begin() as session:
@@ -821,17 +912,19 @@ def _category_key(category: Optional[str]) -> str:
     return (category or "A").strip().upper()
 
 
-def inventory_signature_matches(signature: dict, category: Optional[str] = "A") -> bool:
+def inventory_signature_matches(signature: dict, category: Optional[str] = "A", company_id: Optional[int] = None) -> bool:
     key = _category_key(category)
     with db_session() as session:
-        version = session.scalar(select(InventoryVersion).where(InventoryVersion.is_current.is_(True), InventoryVersion.category == key).order_by(InventoryVersion.id.desc()))
+        cid = _company_or_default(session, company_id)
+        version = session.scalar(select(InventoryVersion).where(InventoryVersion.company_id == cid, InventoryVersion.is_current.is_(True), InventoryVersion.category == key).order_by(InventoryVersion.id.desc()))
         return bool(version and version.source_path == signature["path"] and version.file_size == signature["size"] and version.mtime_ns == signature["mtime_ns"] and version.parser_version == signature["parser_version"])
 
 
-def current_inventory_metadata(category: Optional[str] = "A") -> Optional[dict]:
+def current_inventory_metadata(category: Optional[str] = "A", company_id: Optional[int] = None) -> Optional[dict]:
     key = _category_key(category)
     with db_session() as session:
-        version = session.scalar(select(InventoryVersion).where(InventoryVersion.is_current.is_(True), InventoryVersion.category == key).order_by(InventoryVersion.id.desc()))
+        cid = _company_or_default(session, company_id)
+        version = session.scalar(select(InventoryVersion).where(InventoryVersion.company_id == cid, InventoryVersion.is_current.is_(True), InventoryVersion.category == key).order_by(InventoryVersion.id.desc()))
         if not version:
             return None
         return {
@@ -844,20 +937,22 @@ def current_inventory_metadata(category: Optional[str] = "A") -> Optional[dict]:
         }
 
 
-def invalidate_inventory_catalog(category: Optional[str] = None) -> None:
+def invalidate_inventory_catalog(category: Optional[str] = None, company_id: Optional[int] = None) -> None:
     """category 为 None 时清全部类目版本；否则只清该类目。"""
     with db_session() as session:
-        statement = session.query(InventoryVersion)
+        cid = _company_or_default(session, company_id)
+        statement = session.query(InventoryVersion).filter(InventoryVersion.company_id == cid)
         if category is not None:
             statement = statement.filter(InventoryVersion.category == _category_key(category))
         statement.update({InventoryVersion.is_current: False})
 
 
-def get_inventory_catalog(category: Optional[str] = "A") -> dict:
+def get_inventory_catalog(category: Optional[str] = "A", company_id: Optional[int] = None) -> dict:
     key = _category_key(category)
     with db_session() as session:
-        excluded = set(session.scalars(select(InventoryExclusion.sku)).all())
-        rows = session.scalars(select(InventoryItem).where(InventoryItem.category == key)).all()
+        cid = _company_or_default(session, company_id)
+        excluded = set(session.scalars(select(InventoryExclusion.sku).where(InventoryExclusion.company_id == cid)).all())
+        rows = session.scalars(select(InventoryItem).where(InventoryItem.company_id == cid, InventoryItem.category == key)).all()
         return {row.sku: {key2: getattr(row, key2) for key2 in ("sku", "price", "set_type", "source_sheet", "source_row", "source_column", "manual_combo")} for row in rows if row.sku not in excluded}
 
 
@@ -865,45 +960,48 @@ def _inventory_item_values(row: InventoryItem) -> dict:
     return {key: getattr(row, key) for key in ("sku", "price", "set_type", "source_sheet", "source_row", "source_column", "manual_combo")}
 
 
-def _update_current_inventory_count(session, category: Optional[str] = None) -> None:
+def _update_current_inventory_count(session, category: Optional[str] = None, company_id: Optional[int] = None) -> None:
     session.flush()
-    statement = select(InventoryVersion).where(InventoryVersion.is_current.is_(True))
+    cid = _company_or_default(session, company_id)
+    statement = select(InventoryVersion).where(InventoryVersion.company_id == cid, InventoryVersion.is_current.is_(True))
     if category is not None:
         statement = statement.where(InventoryVersion.category == _category_key(category))
     version = session.scalar(statement.order_by(InventoryVersion.id.desc()))
     if version:
-        count_statement = session.query(InventoryItem)
+        count_statement = session.query(InventoryItem).filter(InventoryItem.company_id == cid)
         if category is not None:
             count_statement = count_statement.filter(InventoryItem.category == _category_key(category))
         version.sku_count = count_statement.count()
 
 
-def create_inventory_item(sku: str, price: Optional[float], set_type: str, category: Optional[str] = "A", manual_combo: bool = False) -> dict:
+def create_inventory_item(sku: str, price: Optional[float], set_type: str, category: Optional[str] = "A", manual_combo: bool = False, company_id: Optional[int] = None) -> dict:
     key = _category_key(category)
     with db_session() as session:
-        if session.get(InventoryItem, (sku, key)):
+        cid = _company_or_default(session, company_id)
+        if session.get(InventoryItem, (cid, sku, key)):
             raise ValueError("库存 SKU 已存在")
-        session.query(InventoryExclusion).filter(InventoryExclusion.sku == sku).delete()
-        row = InventoryItem(sku=sku, price=price, set_type=set_type, source_sheet="手动维护", category=key, manual_combo=bool(manual_combo))
+        session.query(InventoryExclusion).filter(InventoryExclusion.company_id == cid, InventoryExclusion.sku == sku).delete()
+        row = InventoryItem(company_id=cid, sku=sku, price=price, set_type=set_type, source_sheet="手动维护", category=key, manual_combo=bool(manual_combo))
         session.add(row)
-        _update_current_inventory_count(session, key)
+        _update_current_inventory_count(session, key, cid)
         session.flush()
         return _inventory_item_values(row)
 
 
-def update_inventory_item(old_sku: str, sku: str, price: Optional[float], set_type: str, category: Optional[str] = "A", manual_combo: Optional[bool] = None) -> Optional[dict]:
+def update_inventory_item(old_sku: str, sku: str, price: Optional[float], set_type: str, category: Optional[str] = "A", manual_combo: Optional[bool] = None, company_id: Optional[int] = None) -> Optional[dict]:
     key = _category_key(category)
     with db_session() as session:
-        row = session.get(InventoryItem, (old_sku, key))
+        cid = _company_or_default(session, company_id)
+        row = session.get(InventoryItem, (cid, old_sku, key))
         if not row:
             return None
-        if sku != old_sku and session.get(InventoryItem, (sku, key)):
+        if sku != old_sku and session.get(InventoryItem, (cid, sku, key)):
             raise ValueError("库存 SKU 已存在")
         previous_combo = bool(row.manual_combo)
         if sku != old_sku:
             session.delete(row)
             session.flush()
-            row = InventoryItem(sku=sku, category=key, manual_combo=previous_combo)
+            row = InventoryItem(company_id=cid, sku=sku, category=key, manual_combo=previous_combo)
             session.add(row)
         row.price = price
         row.set_type = set_type
@@ -914,46 +1012,48 @@ def update_inventory_item(old_sku: str, sku: str, price: Optional[float], set_ty
             row.manual_combo = bool(manual_combo)
         row.category = key
         row.inventory_version_id = None
-        session.query(InventoryExclusion).filter(InventoryExclusion.sku.in_([old_sku, sku])).delete(synchronize_session=False)
-        _update_current_inventory_count(session, key)
+        session.query(InventoryExclusion).filter(InventoryExclusion.company_id == cid, InventoryExclusion.sku.in_([old_sku, sku])).delete(synchronize_session=False)
+        _update_current_inventory_count(session, key, cid)
         session.flush()
         return _inventory_item_values(row)
 
 
-def delete_inventory_item(sku: str, category: Optional[str] = "A") -> bool:
+def delete_inventory_item(sku: str, category: Optional[str] = "A", company_id: Optional[int] = None) -> bool:
     key = _category_key(category)
     with db_session() as session:
-        row = session.get(InventoryItem, (sku, key))
+        cid = _company_or_default(session, company_id)
+        row = session.get(InventoryItem, (cid, sku, key))
         if not row:
             return False
         session.delete(row)
-        if not session.get(InventoryExclusion, sku):
-            session.add(InventoryExclusion(sku=sku))
-        _update_current_inventory_count(session, key)
+        if not session.get(InventoryExclusion, (cid, sku)):
+            session.add(InventoryExclusion(company_id=cid, sku=sku))
+        _update_current_inventory_count(session, key, cid)
         return True
 
 
-def save_inventory_catalog(signature: dict, catalog: dict, category: Optional[str] = "A") -> None:
+def save_inventory_catalog(signature: dict, catalog: dict, category: Optional[str] = "A", company_id: Optional[int] = None) -> None:
     key = _category_key(category)
     with db_session() as session:
-        session.query(InventoryVersion).filter(InventoryVersion.category == key).update({InventoryVersion.is_current: False})
+        cid = _company_or_default(session, company_id)
+        session.query(InventoryVersion).filter(InventoryVersion.company_id == cid, InventoryVersion.category == key).update({InventoryVersion.is_current: False})
         if key == "A":
             # A 类目沿用历史行为：新表覆盖时清空全部排除名单
-            session.query(InventoryExclusion).delete(synchronize_session=False)
+            session.query(InventoryExclusion).filter(InventoryExclusion.company_id == cid).delete(synchronize_session=False)
         else:
             # 其他类目：只保留 A 类目 SKU 的排除，避免 B 新表误清 A 的删除标记
-            a_skus = {row.sku for row in session.query(InventoryItem.sku).filter(InventoryItem.category == "A").all()}
-            session.query(InventoryExclusion).filter(~InventoryExclusion.sku.in_(a_skus or {""})).delete(synchronize_session=False)
-        version = InventoryVersion(source_path=signature["path"], file_size=signature["size"], mtime_ns=signature["mtime_ns"], parser_version=signature["parser_version"], sku_count=len(catalog), is_current=True, category=key)
+            a_skus = {row.sku for row in session.query(InventoryItem.sku).filter(InventoryItem.company_id == cid, InventoryItem.category == "A").all()}
+            session.query(InventoryExclusion).filter(InventoryExclusion.company_id == cid, ~InventoryExclusion.sku.in_(a_skus or {""})).delete(synchronize_session=False)
+        version = InventoryVersion(company_id=cid, source_path=signature["path"], file_size=signature["size"], mtime_ns=signature["mtime_ns"], parser_version=signature["parser_version"], sku_count=len(catalog), is_current=True, category=key)
         session.add(version)
         session.flush()
         # 删除该类目旧明细（排除名单中的 SKU 保留在别的类目不受影响——排除表是全局按 SKU）
         # 手动组合是管理员手工维护的标记，重新上传 Excel 时按 SKU 保留
-        kept_flags = {row.sku: row.manual_combo for row in session.query(InventoryItem.sku, InventoryItem.manual_combo).filter(InventoryItem.category == key).all()}
-        session.query(InventoryItem).filter(InventoryItem.category == key).delete(synchronize_session=False)
+        kept_flags = {row.sku: row.manual_combo for row in session.query(InventoryItem.sku, InventoryItem.manual_combo).filter(InventoryItem.company_id == cid, InventoryItem.category == key).all()}
+        session.query(InventoryItem).filter(InventoryItem.company_id == cid, InventoryItem.category == key).delete(synchronize_session=False)
         for sku, item in catalog.items():
             flag = item.get("manual_combo")
-            session.add(InventoryItem(inventory_version_id=version.id, sku=sku, category=key, manual_combo=bool(kept_flags.get(sku)) if flag is None else bool(flag), **{k: item.get(k) for k in ("price", "set_type", "source_sheet", "source_row", "source_column")}))
+            session.add(InventoryItem(company_id=cid, inventory_version_id=version.id, sku=sku, category=key, manual_combo=bool(kept_flags.get(sku)) if flag is None else bool(flag), **{k: item.get(k) for k in ("price", "set_type", "source_sheet", "source_row", "source_column")}))
 
 
 def get_inventory_category_defs() -> dict:
@@ -1572,6 +1672,48 @@ def _ensure_app_settings_schema() -> None:
             )
         connection.execute(text("DROP TABLE app_settings_legacy"))
         logger.info("已把 app_settings 升级为 (company_id, key) 复合主键")
+
+
+def ensure_company_files() -> None:
+    """把旧版放在 data/ 根下的业务文件迁移到默认公司目录（幂等，只复制不删除）。
+
+    升级后库存表、价格缓存、头程名单都按公司分目录存放；旧路径保留，
+    回滚或排查时仍能拿到原文件。
+    """
+    from app.config import COMPANIES_DIR, HALF_HEADCOST_PATH, INVENTORY_PATH, PRICE_CACHE_PATH
+
+    with db_session() as session:
+        default = session.scalars(select(Company).where(Company.code == DEFAULT_COMPANY_CODE)).first()
+        if default is None:
+            return
+        company_id = int(default.id)
+    target = COMPANIES_DIR / str(company_id)
+    inventory_dir = target / "inventories"
+    try:
+        inventory_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        logger.warning("创建公司数据目录失败：%s", inventory_dir, exc_info=True)
+        return
+    pairs: list[tuple[Path, Path]] = [
+        (INVENTORY_PATH, inventory_dir / INVENTORY_PATH.name),
+        (PRICE_CACHE_PATH, target / PRICE_CACHE_PATH.name),
+        (HALF_HEADCOST_PATH, target / HALF_HEADCOST_PATH.name),
+    ]
+    # 其他库存类目与缓存文件（库存统计表_B.xlsx / price_cache_B.json）
+    try:
+        for extra in INVENTORY_PATH.parent.glob("库存统计表_*.xlsx"):
+            pairs.append((extra, inventory_dir / extra.name))
+        for extra in PRICE_CACHE_PATH.parent.glob("price_cache_*.json"):
+            pairs.append((extra, target / extra.name))
+    except OSError:
+        pass
+    for source, dest in pairs:
+        try:
+            if source.exists() and not dest.exists():
+                shutil.copy2(source, dest)
+                logger.info("已把业务文件迁入公司目录：%s", dest)
+        except OSError:
+            logger.warning("迁移业务文件失败：%s", source, exc_info=True)
 
 
 def ensure_default_company() -> int:

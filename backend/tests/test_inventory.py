@@ -2,7 +2,7 @@ from openpyxl import Workbook
 from fastapi.testclient import TestClient
 
 from app.main import app
-from app.services.auth import admin_access
+from app.services.auth import admin_access, current_user
 from app.database import create_inventory_item, update_inventory_item, get_inventory_catalog, save_inventory_catalog
 from app.services.inventory import build_price_catalog, extract_set_type, resolve_profile
 
@@ -94,7 +94,7 @@ def test_inventory_upload_preview_and_selective_apply(tmp_path, monkeypatch):
     # 让 _pending_paths 重新读取环境变量（默认在 import 时绑定，这里直接 patch 函数返回值）
     monkeypatch.setattr(
         inventory_service, "_pending_paths",
-        lambda category="A": (
+        lambda category="A", company_id=None: (
             tmp_path / ("pending.xlsx" if (category or "A").upper() == "A" else f"pending_{category}.xlsx"),
             tmp_path / ("pending_catalog.json" if (category or "A").upper() == "A" else f"pending_{category}_catalog.json"),
         ),
@@ -168,7 +168,7 @@ def test_inventory_categories_endpoint_and_isolation(tmp_path, monkeypatch):
     monkeypatch.setattr(inventory_service, "_pending_states", {})
     monkeypatch.setattr(
         inventory_service, "_pending_paths",
-        lambda category="A": (
+        lambda category="A", company_id=None: (
             tmp_path / (f"pending.xlsx" if (category or "A").upper() == "A" else f"pending_{category}.xlsx"),
             tmp_path / (f"pending_catalog.json" if (category or "A").upper() == "A" else f"pending_{category}_catalog.json"),
         ),
@@ -199,10 +199,10 @@ def test_inventory_categories_endpoint_and_isolation(tmp_path, monkeypatch):
 
 def test_inventory_items_endpoint_filters_and_paginates(monkeypatch):
     from app.services.auth import current_user
-    app.dependency_overrides[current_user] = lambda: {"id": 1, "role": "user", "status": "approved", "categories": ["A"]}
+    app.dependency_overrides[current_user] = lambda: {"id": 1, "role": "user", "status": "approved", "categories": ["A"], "company_id": 1}
     monkeypatch.setattr(
         "app.main.load_price_catalog",
-        lambda category="A": {
+        lambda category="A", company_id=None: {
             "MB131-A": {"sku": "MB131-A", "price": 17.1, "set_type": "单品"},
             "MB131-B": {"sku": "MB131-B", "price": 22.0, "set_type": "2件套"},
         },
@@ -266,10 +266,10 @@ def test_admin_can_create_and_update_inventory_item_but_user_cannot():
 
 def test_inventory_items_support_multi_condition_filters(monkeypatch):
     from app.services.auth import current_user
-    app.dependency_overrides[current_user] = lambda: {"id": 1, "role": "user", "status": "approved", "categories": ["A"]}
+    app.dependency_overrides[current_user] = lambda: {"id": 1, "role": "user", "status": "approved", "categories": ["A"], "company_id": 1}
     monkeypatch.setattr(
         "app.main.load_price_catalog",
-        lambda category="A": {
+        lambda category="A", company_id=None: {
             "MB131-A": {"sku": "MB131-A", "price": 5.0, "set_type": "单品", "source_sheet": "美东", "source_row": 3},
             "MB131-B": {"sku": "MB131-B", "price": 42.0, "set_type": "6件套", "source_sheet": "库存0", "source_row": 120},
             "MB131-C": {"sku": "MB131-C", "price": 88.0, "set_type": "6件套", "source_sheet": "库存0", "source_row": 900},
@@ -294,7 +294,7 @@ def test_inventory_items_support_multi_condition_filters(monkeypatch):
         # 价格缺失的记录在价格区间筛选下被排除
         monkeypatch.setattr(
             "app.main.load_price_catalog",
-            lambda category="A": {"MB131-N": {"sku": "MB131-N", "price": None, "set_type": "单品"}},
+            lambda category="A", company_id=None: {"MB131-N": {"sku": "MB131-N", "price": None, "set_type": "单品"}},
         )
         assert query({"price_min": 0})["total"] == 0
     finally:
@@ -304,10 +304,10 @@ def test_inventory_items_support_multi_condition_filters(monkeypatch):
 def test_single_query_matches_sku_or_set_type(monkeypatch):
     """单一搜索框：query 同时匹配 SKU 与类型，命中其一即返回。"""
     from app.services.auth import current_user
-    app.dependency_overrides[current_user] = lambda: {"id": 1, "role": "user", "status": "approved", "categories": ["A"]}
+    app.dependency_overrides[current_user] = lambda: {"id": 1, "role": "user", "status": "approved", "categories": ["A"], "company_id": 1}
     monkeypatch.setattr(
         "app.main.load_price_catalog",
-        lambda category="A": {
+        lambda category="A", company_id=None: {
             "MB131-A": {"sku": "MB131-A", "price": 5.0, "set_type": "单品"},
             "MB131-B": {"sku": "MB131-B", "price": 42.0, "set_type": "6件套"},
             "MB131-C": {"sku": "MB131-C", "price": 88.0, "set_type": "4件套"},
@@ -369,7 +369,9 @@ def test_unknown_inventory_category_raises_instead_of_falling_back_to_a():
 
 def test_unknown_category_endpoints_return_400(monkeypatch):
     """B1：通过接口传未知类目应得到 400，而不是落到 A 类目上。"""
-    app.dependency_overrides[admin_access] = lambda: {"id": 1, "role": "admin", "status": "approved"}
+    app.dependency_overrides[admin_access] = lambda: {"id": 1, "role": "admin", "status": "approved", "company_id": 1}
+    # company_scope 依赖 current_user，这里一并覆盖（否则会走真实 cookie 解析得到 401）
+    app.dependency_overrides[current_user] = lambda: {"id": 1, "role": "admin", "status": "approved", "company_id": 1}
     try:
         with TestClient(app) as client:
             response = client.post(

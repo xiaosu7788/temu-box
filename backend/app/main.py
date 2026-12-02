@@ -1475,8 +1475,8 @@ def admin_delete_inventory_category(key: str, request: Request, _admin: dict = D
 
 
 @app.get("/api/inventory")
-def get_inventory_status(inventory_category: Optional[str] = Query(None, max_length=16), _user: dict = Depends(current_user)):
-    return inventory_status(inventory_category or "A")
+def get_inventory_status(inventory_category: Optional[str] = Query(None, max_length=16), _user: dict = Depends(current_user), company: Optional[int] = Depends(company_scope)):
+    return inventory_status(inventory_category or "A", company)
 
 
 @app.get("/api/inventory/items")
@@ -1492,9 +1492,10 @@ def list_inventory_items(
     page_size: int = Query(30, ge=10, le=200),
     inventory_category: Optional[str] = Query(None, max_length=16),
     user: dict = Depends(current_user),
+    company: Optional[int] = Depends(company_scope),
 ):
     inventory_category = guard_inventory_category(user, inventory_category)
-    catalog = load_price_catalog(category=inventory_category)
+    catalog = load_price_catalog(category=inventory_category, company_id=company)
     items = filter_catalog_items(
         catalog,
         query=query,
@@ -1510,13 +1511,16 @@ def list_inventory_items(
 
 
 @app.post("/api/inventory/preview")
-async def stage_inventory_preview(request: Request, file: UploadFile = File(...), inventory_category: Optional[str] = Form(None), _admin: dict = Depends(admin_access)):
-    from app.services.inventory import resolve_profile
+async def stage_inventory_preview(request: Request, file: UploadFile = File(...), inventory_category: Optional[str] = Form(None), _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
+    from app.services.inventory import company_files_dir, resolve_profile
     category = resolve_inventory_category(guard_inventory_category(_admin, inventory_category))
-    candidate = INVENTORY_DIR / f"pending_inventory_{category}.candidate.xlsx"
+    # 候选文件放在本公司目录下：两家公司同时上传也不会互相覆盖
+    base = company_files_dir(company) or INVENTORY_DIR
+    base.mkdir(parents=True, exist_ok=True)
+    candidate = base / f"pending_inventory_{category}.candidate.xlsx"
     await save_upload(file, candidate)
     try:
-        state = await run_in_threadpool(stage_pending_upload, candidate, category)
+        state = await run_in_threadpool(lambda: stage_pending_upload(candidate, category, company))
     except Exception as exc:
         candidate.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail=f"库存表无法读取：{exc}") from exc
@@ -1525,8 +1529,8 @@ async def stage_inventory_preview(request: Request, file: UploadFile = File(...)
 
 
 @app.get("/api/inventory/pending")
-def get_pending_inventory(_admin: dict = Depends(admin_access)):
-    all_states = all_pending_uploads()
+def get_pending_inventory(_admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
+    all_states = all_pending_uploads(company)
     # 只暴露自己被授权库存类目的待确认任务，别把别的类目状态漏出来
     # （None = 不限；[] = 一个品类都没配，过滤后自然为空）
     allowed = allowed_inventory_categories(_admin)
@@ -1537,13 +1541,13 @@ def get_pending_inventory(_admin: dict = Depends(admin_access)):
 
 
 @app.post("/api/inventory/pending/apply")
-def apply_pending_inventory(payload: InventoryApplyRequest, request: Request, _admin: dict = Depends(admin_access)):
+def apply_pending_inventory(payload: InventoryApplyRequest, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     from app.services.inventory import resolve_profile
     category = resolve_inventory_category(guard_inventory_category(_admin, payload.inventory_category))
     keep_skus = sorted({sku.strip().upper() for sku in payload.keep_skus if sku.strip()})
     skip_skus = sorted({sku.strip().upper() for sku in payload.skip_skus if sku.strip()})
     try:
-        result = apply_pending_upload(keep_skus, skip_skus, category)
+        result = apply_pending_upload(keep_skus, skip_skus, category, company)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="没有待确认的库存上传") from exc
     merged = result["merged"]
@@ -1557,27 +1561,27 @@ def apply_pending_inventory(payload: InventoryApplyRequest, request: Request, _a
         "sku_count": len(merged),
         "kept": len(keep_skus),
         "skipped": len(skip_skus),
-        **inventory_status(category),
+        **inventory_status(category, company),
     }
 
 
 @app.post("/api/inventory/pending/discard")
-def discard_pending_inventory(request: Request, payload: Optional[InventoryApplyRequest] = None, _admin: dict = Depends(admin_access)):
+def discard_pending_inventory(request: Request, payload: Optional[InventoryApplyRequest] = None, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     category = None
     if payload is not None and payload.inventory_category:
         from app.services.inventory import resolve_profile
         category = resolve_inventory_category(guard_inventory_category(_admin, payload.inventory_category))
-    discarded = discard_pending_upload(category)
+    discarded = discard_pending_upload(category, company)
     if discarded:
         audit.record(_admin, "inventory.discard", "inventory", "库存统计表", f"取消[{category or 'A'}类目]待确认的库存上传", request)
     return {"message": "已取消上传" if discarded else "当前没有待确认的上传", "discarded": discarded}
 
 
 @app.post("/api/inventory")
-async def upload_inventory(request: Request, file: UploadFile = File(...), inventory_category: Optional[str] = Form(None), _admin: dict = Depends(admin_access)):
+async def upload_inventory(request: Request, file: UploadFile = File(...), inventory_category: Optional[str] = Form(None), _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     from app.services.inventory import inventory_path_for, resolve_profile
     category = resolve_inventory_category(guard_inventory_category(_admin, inventory_category))
-    destination = inventory_path_for(category)
+    destination = inventory_path_for(category, company)
     candidate = destination.with_name(f"库存统计表_{category}.candidate.xlsx")
     await save_upload(file, candidate)
     try:
@@ -1589,9 +1593,9 @@ async def upload_inventory(request: Request, file: UploadFile = File(...), inven
         candidate.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail=f"库存表无法读取：{exc}") from exc
     os.replace(candidate, destination)
-    invalidate_cache(category)
+    invalidate_cache(category, company)
     audit.record(_admin, "inventory.upload", "inventory", "库存统计表", f"上传[{category}类目]库存表：{file.filename}", request)
-    return {"message": "库存表已更新，缓存将在下次查询时自动重建", **inventory_status(category)}
+    return {"message": "库存表已更新，缓存将在下次查询时自动重建", **inventory_status(category, company)}
 
 
 def parse_activity_rules(value: Optional[str], allowed_pieces=None) -> Optional[dict]:
@@ -1791,17 +1795,17 @@ def download_activity(job_id: str, user: dict = Depends(current_user)):
 
 
 @app.post("/api/inventory/rebuild")
-async def rebuild_inventory(request: Request, inventory_category: Optional[str] = Form(None), _admin: dict = Depends(admin_access)):
+async def rebuild_inventory(request: Request, inventory_category: Optional[str] = Form(None), _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     category = resolve_inventory_category(guard_inventory_category(_admin, inventory_category))
-    invalidate_cache(category)
-    catalog = await run_in_threadpool(load_price_catalog, category=category)
+    invalidate_cache(category, company)
+    catalog = await run_in_threadpool(lambda: load_price_catalog(category=category, company_id=company))
     audit.record(_admin, "inventory.rebuild", "inventory", "price_cache", f"重建[{category}类目]库存缓存，共 {len(catalog)} 个 SKU", request)
-    return {"message": "库存缓存已重建", "sku_count": len(catalog), **inventory_status(category)}
+    return {"message": "库存缓存已重建", "sku_count": len(catalog), **inventory_status(category, company)}
 
 
 @app.get("/api/admin/inventory")
-def admin_inventory_status(inventory_category: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_access)):
-    return inventory_status(guard_inventory_category(_admin, inventory_category))
+def admin_inventory_status(inventory_category: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
+    return inventory_status(guard_inventory_category(_admin, inventory_category), company)
 
 
 @app.get("/api/admin/inventory/items")
@@ -1817,6 +1821,7 @@ def admin_inventory_items(
     page_size: int = Query(30, ge=10, le=200),
     inventory_category: Optional[str] = Query(None, max_length=16),
     _admin: dict = Depends(admin_access),
+    company: Optional[int] = Depends(company_scope),
 ):
     # 后台模块权限之外再按品类约束库存类目：只被授予「库存管理」的用户
     # 只能看自己被授权品类对应的库存类目（Category.inventory_category 映射）。
@@ -1824,7 +1829,7 @@ def admin_inventory_items(
     # 还没上传库存表时给 404 + 说明，别把 FileNotFoundError 抛成 500：
     # 被授予「库存管理」后台权限的用户第一次进来就会撞上这个空状态。
     try:
-        catalog = load_price_catalog(category=inventory_category)
+        catalog = load_price_catalog(category=inventory_category, company_id=company)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=f"{exc}，请先上传库存统计表") from exc
     items = filter_catalog_items(
@@ -1842,52 +1847,54 @@ def admin_inventory_items(
 
 
 @app.post("/api/admin/inventory/items", status_code=201)
-def admin_create_inventory_item(payload: InventoryItemCreateRequest, request: Request, _admin: dict = Depends(admin_access)):
+def admin_create_inventory_item(payload: InventoryItemCreateRequest, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     normalized = payload.sku.strip().upper()
     if not normalized:
         raise HTTPException(status_code=400, detail="SKU 不能为空")
     category = guard_inventory_category(_admin, payload.inventory_category)
     try:
-        item = create_inventory_item(normalized, payload.price, payload.set_type.strip() or "单品", category, payload.manual_combo)
+        item = create_inventory_item(normalized, payload.price, payload.set_type.strip() or "单品", category, payload.manual_combo, company)
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     audit.record(_admin, "inventory.item_create", "inventory_item", normalized, f"新增库存明细：{normalized}{'（手动组合）' if payload.manual_combo else ''}", request)
-    return {"message": "库存明细已添加", "item": item, **inventory_status(category)}
+    return {"message": "库存明细已添加", "item": item, **inventory_status(category, company)}
 
 
 @app.put("/api/admin/inventory/items/{sku}")
-def admin_update_inventory_item(sku: str, payload: InventoryItemUpdateRequest, request: Request, _admin: dict = Depends(admin_access)):
+def admin_update_inventory_item(sku: str, payload: InventoryItemUpdateRequest, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     old_sku = sku.strip().upper()
     normalized = payload.sku.strip().upper()
     if not old_sku or not normalized:
         raise HTTPException(status_code=400, detail="SKU 不能为空")
     category = guard_inventory_category(_admin, payload.inventory_category)
     try:
-        item = update_inventory_item(old_sku, normalized, payload.price, payload.set_type.strip() or "单品", category, payload.manual_combo)
+        item = update_inventory_item(old_sku, normalized, payload.price, payload.set_type.strip() or "单品", category, payload.manual_combo, company)
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     if not item:
         raise HTTPException(status_code=404, detail="库存 SKU 不存在")
     audit.record(_admin, "inventory.item_update", "inventory_item", normalized, f"更新库存明细：{old_sku} → {normalized}{'（手动组合）' if payload.manual_combo else ''}", request)
-    return {"message": "库存明细已更新", "item": item, **inventory_status(category)}
+    return {"message": "库存明细已更新", "item": item, **inventory_status(category, company)}
 
 
 @app.delete("/api/admin/inventory/items/{sku}")
-def admin_delete_inventory_item(sku: str, request: Request, inventory_category: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_access)):
+def admin_delete_inventory_item(sku: str, request: Request, inventory_category: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     normalized = sku.strip().upper()
     category = guard_inventory_category(_admin, inventory_category)
-    if not normalized or not delete_inventory_item(normalized, category):
+    if not normalized or not delete_inventory_item(normalized, category, company):
         raise HTTPException(status_code=404, detail="库存 SKU 不存在")
     audit.record(_admin, "inventory.item_delete", "inventory_item", normalized, f"删除库存明细：{normalized}", request)
-    return {"message": "库存明细已删除", "sku": normalized, **inventory_status(category)}
+    return {"message": "库存明细已删除", "sku": normalized, **inventory_status(category, company)}
 
 
 @app.post("/api/skus/query")
-async def query_skus(request: SkuQueryRequest, _user: dict = Depends(current_user)):
+async def query_skus(request: SkuQueryRequest, _user: dict = Depends(current_user), company: Optional[int] = Depends(company_scope)):
     normalized = list(dict.fromkeys(sku.strip().upper() for sku in request.skus if sku.strip()))
     if not normalized:
         raise HTTPException(status_code=400, detail="请输入至少一个 SKU")
-    catalog = await run_in_threadpool(load_price_catalog, category=request.inventory_category or "A")
+    catalog = await run_in_threadpool(
+        lambda: load_price_catalog(category=request.inventory_category or "A", company_id=company)
+    )
     results = []
     for sku in normalized:
         item = catalog.get(sku)
@@ -2162,7 +2169,7 @@ async def create_task(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     bound_inventory = (snapshot.get("category", {}) or {}).get("inventory_category") or "A"
-    if not inventory_path_for(bound_inventory).exists():
+    if not inventory_path_for(bound_inventory, company).exists():
         raise HTTPException(status_code=409, detail=f"服务器尚未配置{bound_inventory}类目库存统计表")
     task = task_manager.create(
         sales.filename or "销售订单.xlsx",
