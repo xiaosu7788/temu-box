@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import zhCn from 'element-plus/es/locale/lang/zh-cn'
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import type { Component } from 'vue'
 import {
+  ArrowDown,
   ArrowRight,
   Box,
   Calendar,
@@ -11,9 +12,9 @@ import {
   Collection,
   DataAnalysis,
   Menu as MenuIcon,
+  Search,
   Setting,
   Shop,
-  UserFilled,
 } from '@element-plus/icons-vue'
 import { getMe, getStatus, logout } from './api'
 import type { User } from './types'
@@ -22,6 +23,7 @@ import AuthView from './views/AuthView.vue'
 import RegionPicker from './components/RegionPicker.vue'
 import CategoryPicker from './components/CategoryPicker.vue'
 import AdminLayout from './components/AdminLayout.vue'
+import CommandPalette, { type CommandItem } from './components/CommandPalette.vue'
 import FloatingTaskCenter from './components/FloatingTaskCenter.vue'
 import { selectedCategoryCode, selectedRegionCode } from './regionState'
 import { applyStoreFeature, storeFeatureEnabled } from './storeState'
@@ -33,6 +35,9 @@ const mobileMenu = ref(false)
 const authLoading = ref(true)
 const user = ref<User | null>(null)
 const pageTitle = computed(() => String(route.meta.title || '工作台'))
+const paletteOpen = ref(false)
+const displayName = computed(() => user.value?.display_name || user.value?.username || '')
+const avatarText = computed(() => [...displayName.value][0]?.toUpperCase() || '用')
 const fixedDataPage = computed(() => route.path === '/inventory')
 const showRegionPicker = computed(() => route.path === '/orders' || route.path === '/activities')
 const inventoryPage = computed(() => route.path === '/inventory')
@@ -91,8 +96,16 @@ const menuItems = computed<NavItem[]>(() => {
   return entries
 })
 
-const expandedGroups = ref<string[]>([])
+// 顶栏搜索面板（Ctrl K）：与后台同一套交互，条目跟随当前可见菜单
+const commandItems = computed<CommandItem[]>(() =>
+  menuItems.value.flatMap((item) =>
+    item.children
+      ? item.children.map((child) => ({ path: child.path, label: child.label, group: item.label }))
+      : [{ path: item.path, label: item.label, group: '工作台' }],
+  ),
+)
 
+const expandedGroups = ref<string[]>([])
 function isGroupOpen(path: string): boolean {
   return expandedGroups.value.includes(path)
 }
@@ -180,7 +193,25 @@ function navigate(path: string) {
   mobileMenu.value = false
 }
 
-onMounted(bootstrap)
+function handleUserCommand(command: string) {
+  if (command === 'logout') void signOut()
+}
+
+function onGlobalKeydown(event: KeyboardEvent) {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+    event.preventDefault()
+    paletteOpen.value = true
+  }
+}
+
+onMounted(() => {
+  void bootstrap()
+  window.addEventListener('keydown', onGlobalKeydown)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onGlobalKeydown)
+})
 </script>
 
 <template>
@@ -246,21 +277,39 @@ onMounted(bootstrap)
           <span class="status-dot" :class="{ online }" />
           <span>{{ online ? 'API 正常' : 'API 离线' }}</span>
         </div>
-        <div class="sidebar-user"><el-icon><UserFilled /></el-icon><span>{{ user.display_name || user.username }}</span><el-button text type="info" @click="signOut">退出</el-button></div>
       </div>
     </aside>
 
     <div class="workspace">
       <header class="topbar">
         <el-button class="menu-button" :icon="MenuIcon" circle @click="mobileMenu = !mobileMenu" />
-        <div class="topbar-title">
-          <h1>{{ pageTitle }}</h1>
-          <p>Temu-Box</p>
+        <nav class="admin-breadcrumb" aria-label="当前位置">
+          <span class="breadcrumb-root">Temu-Box</span>
+          <el-icon class="breadcrumb-sep"><ArrowRight /></el-icon>
+          <strong class="breadcrumb-current">{{ pageTitle }}</strong>
+        </nav>
+        <div class="admin-topbar-actions">
+          <RegionPicker v-if="showRegionPicker" v-model="selectedRegionCode" compact />
+          <CategoryPicker v-if="showRegionPicker" v-model="selectedCategoryCode" compact filter-by-region />
+          <div id="store-topbar-target" class="store-topbar-target"></div>
+          <button class="admin-search-trigger" type="button" @click="paletteOpen = true">
+            <el-icon><Search /></el-icon>
+            <span>搜索页面</span>
+            <kbd>Ctrl K</kbd>
+          </button>
+          <el-dropdown trigger="click" @command="handleUserCommand">
+            <button class="admin-user-button" type="button" :aria-label="`${displayName} 的账号菜单`">
+              <span class="admin-avatar">{{ avatarText }}</span>
+              <span class="admin-user-name">{{ displayName }}</span>
+              <el-icon class="admin-user-caret"><ArrowDown /></el-icon>
+            </button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item command="logout">退出登录</el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
         </div>
-        <RegionPicker v-if="showRegionPicker" v-model="selectedRegionCode" compact />
-        <CategoryPicker v-if="showRegionPicker" v-model="selectedCategoryCode" compact filter-by-region />
-        <div id="store-topbar-target" class="store-topbar-target"></div>
-        <el-tag v-if="user.role === 'admin'" class="role-tag" type="warning">管理员</el-tag>
       </header>
       <main class="page-content" :class="{ 'page-content--fixed': fixedDataPage, 'page-content--inventory': inventoryPage }">
         <!-- 页面本身按权限渲染，不再整页替换（无权限的地址由路由守卫处理） -->
@@ -270,6 +319,7 @@ onMounted(bootstrap)
     <button v-if="mobileMenu" class="sidebar-backdrop" type="button" @click="mobileMenu = false" />
   </div>
   <FloatingTaskCenter v-if="user" />
+  <CommandPalette v-model="paletteOpen" :items="commandItems" @navigate="navigate" />
   </el-config-provider>
 </template>
 
@@ -279,7 +329,6 @@ onMounted(bootstrap)
   display: flex;
   align-items: center;
   min-width: 0;
-  margin-left: auto;
 }
 
 /* 「我的店铺」可展开分组：父项占满宽度并带右向箭头，子项缩进显示 */

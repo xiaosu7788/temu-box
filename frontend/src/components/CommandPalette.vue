@@ -70,7 +70,7 @@ function onKeydown(event: KeyboardEvent) {
   <Teleport to="body">
     <Transition name="cmd-fade">
       <div v-if="modelValue" class="cmd-overlay" @click.self="close">
-        <div class="cmd-panel" role="dialog" aria-modal="true" aria-label="搜索后台页面">
+        <div class="cmd-panel" role="dialog" aria-modal="true" aria-label="搜索页面">
           <div class="cmd-input-row">
             <el-icon class="cmd-search-icon"><Search /></el-icon>
             <input
@@ -78,8 +78,8 @@ function onKeydown(event: KeyboardEvent) {
               v-model="query"
               class="cmd-input"
               type="text"
-              placeholder="搜索后台页面，例如：品类、权限、审计…"
-              aria-label="搜索后台页面"
+              placeholder="搜索页面，例如：订单、库存、任务…"
+              aria-label="搜索页面"
               @keydown="onKeydown"
             />
             <kbd class="cmd-kbd">ESC</kbd>
