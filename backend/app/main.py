@@ -257,7 +257,13 @@ def login(request: LoginRequest, http_request: Request, response: Response):
     try:
         user = login_user(request.username, request.password)
     except HTTPException as exc:
-        audit.record(None, "auth.login_failed", "user", request.username, exc.detail, http_request)
+        # 失败登录没有 actor：把事件归到「被尝试账号所在公司」，
+        # 否则公司管理员在审计里看不到自己公司的撞库尝试
+        target = get_user_by_username(request.username)
+        audit.record(
+            None, "auth.login_failed", "user", request.username, exc.detail, http_request,
+            company_id=(target or {}).get("company_id"),
+        )
         raise
     response.set_cookie(SESSION_COOKIE_NAME, make_session(user["id"]), max_age=SESSION_MAX_AGE, httponly=True, samesite="lax", secure=COOKIE_SECURE)
     audit.record(user, "auth.login", "user", user["username"], "登录成功", http_request)
@@ -2177,6 +2183,7 @@ async def create_task(
         half_headcost.filename if half_headcost else None,
         user["id"],
         snapshot,
+        company,
     )
     try:
         await save_upload(sales, task_manager.file_path(task["id"], "sales"))
@@ -2227,10 +2234,11 @@ def download_task(task_id: str, user: dict = Depends(current_user)):
 
 
 @app.get("/api/admin/tasks")
-def admin_tasks(limit: int = Query(100, ge=1, le=500), _admin: dict = Depends(admin_access)):
+def admin_tasks(limit: int = Query(100, ge=1, le=500), _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     users = {user["id"]: user for user in list_users()}
     items = []
-    for task in task_manager.list(limit):
+    # 按公司过滤：切到某家公司时只看得到那家公司的任务
+    for task in task_manager.list(limit, company_id=company):
         owner = users.get(task.get("owner_id"))
         items.append({
             **task,
@@ -2241,10 +2249,10 @@ def admin_tasks(limit: int = Query(100, ge=1, le=500), _admin: dict = Depends(ad
 
 
 @app.get("/api/admin/activity-tasks")
-def admin_activity_tasks(limit: int = Query(100, ge=1, le=500), _admin: dict = Depends(admin_access)):
+def admin_activity_tasks(limit: int = Query(100, ge=1, le=500), _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     users = {user["id"]: user for user in list_users()}
     items = []
-    for task in activity_task_manager.list_admin(limit):
+    for task in activity_task_manager.list_admin(limit, company):
         owner = users.get(task.get("owner_id"))
         items.append({
             **task,
@@ -2822,6 +2830,7 @@ def admin_audit_logs(
     start: Optional[str] = Query(None, max_length=32),
     end: Optional[str] = Query(None, max_length=32),
     _admin: dict = Depends(admin_access),
+    company: Optional[int] = Depends(company_scope),
 ):
     def _parse(v):
         if not v:
@@ -2839,6 +2848,7 @@ def admin_audit_logs(
         keyword=keyword.strip(),
         start=_parse(start),
         end=_parse(end),
+        company_id=company,
     ) | {"actions": audit.actions()}
 
 

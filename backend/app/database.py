@@ -123,6 +123,8 @@ class TaskRecord(Base):
     __tablename__ = "tasks"
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     owner_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    # 创建任务的公司：后台任务列表按公司过滤，切公司后看不到别家的任务
+    company_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
     status: Mapped[str] = mapped_column(String(32))
     created_at: Mapped[str] = mapped_column(String(32))
     payload: Mapped[str] = mapped_column(Text)
@@ -191,6 +193,7 @@ class ActivityJob(Base):
     __tablename__ = "activity_jobs"
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     owner_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    company_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
     status: Mapped[str] = mapped_column(String(32), default="completed")
     filename: Mapped[str] = mapped_column(String(255))
     output_path: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
@@ -425,6 +428,8 @@ class AuditLog(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     actor_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
     actor_username: Mapped[str] = mapped_column(String(80), default="")
+    # 操作者所属公司：审计列表按公司过滤（记录的是「哪家公司的人做的」）
+    company_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
     action: Mapped[str] = mapped_column(String(64), index=True)
     target_type: Mapped[str] = mapped_column(String(32), default="")
     target_id: Mapped[str] = mapped_column(String(128), default="")
@@ -1207,7 +1212,7 @@ def delete_weight_entry(category_id: int, sku: str, inventory_category: Optional
 def save_task_record(task: dict) -> None:
     with db_session() as session:
         row = session.get(TaskRecord, task["id"])
-        values = {"owner_id": task.get("owner_id"), "status": task.get("status", ""), "created_at": task.get("created_at", ""), "payload": json.dumps(task, ensure_ascii=False)}
+        values = {"owner_id": task.get("owner_id"), "company_id": task.get("company_id"), "status": task.get("status", ""), "created_at": task.get("created_at", ""), "payload": json.dumps(task, ensure_ascii=False)}
         if row:
             for key, value in values.items(): setattr(row, key, value)
             row.updated_at = datetime.now(timezone.utc)
@@ -1224,21 +1229,26 @@ def delete_task_record(task_id: str, owner_id: Optional[int] = None) -> bool:
         return True
 
 
-def load_task_records() -> list[dict]:
+def load_task_records(company_id: Optional[int] = None) -> list[dict]:
     with db_session() as session:
+        statement = select(TaskRecord).order_by(TaskRecord.created_at.desc())
+        if company_id is not None:
+            statement = statement.where(TaskRecord.company_id == int(company_id))
         result = []
-        for row in session.scalars(select(TaskRecord).order_by(TaskRecord.created_at.desc())).all():
+        for row in session.scalars(statement).all():
             try: result.append(json.loads(row.payload))
             except json.JSONDecodeError: pass
         return result
 
 
-def save_activity_job(job_id: str, filename: str, output_path: Optional[str], stats: dict, status: str = "completed", owner_id: Optional[int] = None) -> None:
+def save_activity_job(job_id: str, filename: str, output_path: Optional[str], stats: dict, status: str = "completed", owner_id: Optional[int] = None, company_id: Optional[int] = None) -> None:
     with db_session() as session:
         row = session.get(ActivityJob, job_id)
         values = {"filename": filename, "output_path": output_path, "stats": json.dumps(stats, ensure_ascii=False), "status": status}
         if owner_id is not None:
             values["owner_id"] = owner_id
+        if company_id is not None:
+            values["company_id"] = company_id
         if row:
             for key, value in values.items(): setattr(row, key, value)
         else:
@@ -1266,7 +1276,7 @@ def activity_dict(row: Optional[ActivityJob]) -> Optional[dict]:
         config_snapshot = json.loads(row.config_snapshot or "{}")
     except json.JSONDecodeError:
         config_snapshot = {}
-    return {"id": row.id, "owner_id": row.owner_id, "status": row.status, "filename": row.filename, "output_path": row.output_path, "progress": row.progress, "message": row.message, "logs": logs, "stats": stats, "region_code": row.region_code, "region_name": row.region_name, "category_code": row.category_code, "category_name": row.category_name, "config_version": row.config_version, "config_snapshot": config_snapshot, "created_at": row.created_at.isoformat() if row.created_at else None}
+    return {"id": row.id, "owner_id": row.owner_id, "company_id": row.company_id, "status": row.status, "filename": row.filename, "output_path": row.output_path, "progress": row.progress, "message": row.message, "logs": logs, "stats": stats, "region_code": row.region_code, "region_name": row.region_name, "category_code": row.category_code, "category_name": row.category_name, "config_version": row.config_version, "config_snapshot": config_snapshot, "created_at": row.created_at.isoformat() if row.created_at else None}
 
 
 def create_activity_job(job_id: str, filename: str, owner_id: int, snapshot: Optional[dict] = None) -> dict:
@@ -1278,6 +1288,7 @@ def create_activity_job(job_id: str, filename: str, owner_id: int, snapshot: Opt
         row = ActivityJob(
             id=job_id,
             owner_id=owner_id,
+            company_id=snapshot.get("company_id") or (category or {}).get("company_id"),
             filename=filename,
             status="queued",
             progress=5,
@@ -1304,18 +1315,23 @@ def get_activity_job(job_id: str, owner_id: Optional[int] = None) -> Optional[di
         return activity_dict(row)
 
 
-def list_activity_jobs(owner_id: Optional[int], limit: int = 50) -> list[dict]:
+def list_activity_jobs(owner_id: Optional[int], limit: int = 50, company_id: Optional[int] = None) -> list[dict]:
     with db_session() as session:
         statement = select(ActivityJob)
         if owner_id is not None:
             statement = statement.where(ActivityJob.owner_id == owner_id)
+        if company_id is not None:
+            statement = statement.where(ActivityJob.company_id == int(company_id))
         rows = session.scalars(statement.order_by(ActivityJob.created_at.desc()).limit(limit)).all()
         return [activity_dict(row) for row in rows]
 
 
-def list_all_activity_jobs(limit: int = 100) -> list[dict]:
+def list_all_activity_jobs(limit: int = 100, company_id: Optional[int] = None) -> list[dict]:
     with db_session() as session:
-        rows = session.scalars(select(ActivityJob).order_by(ActivityJob.created_at.desc()).limit(limit)).all()
+        statement = select(ActivityJob).order_by(ActivityJob.created_at.desc()).limit(limit)
+        if company_id is not None:
+            statement = select(ActivityJob).where(ActivityJob.company_id == int(company_id)).order_by(ActivityJob.created_at.desc()).limit(limit)
+        rows = session.scalars(statement).all()
         return [activity_dict(row) for row in rows]
 
 
@@ -1456,11 +1472,12 @@ def save_system_settings(settings: dict) -> None:
             session.add(AppSetting(company_id=SYSTEM_COMPANY_ID, key="system", value=encoded))
 
 
-def insert_audit_log(actor_id: Optional[int], actor_username: str, action: str, target_type: str, target_id: str, detail: str, ip: str) -> None:
+def insert_audit_log(actor_id: Optional[int], actor_username: str, action: str, target_type: str, target_id: str, detail: str, ip: str, company_id: Optional[int] = None) -> None:
     with db_session() as session:
         session.add(AuditLog(
             actor_id=actor_id,
             actor_username=(actor_username or "")[:80],
+            company_id=company_id,
             action=action[:64],
             target_type=(target_type or "")[:32],
             target_id=str(target_id or "")[:128],
@@ -1477,9 +1494,12 @@ def list_audit_logs(
     keyword: str = "",
     start: Optional[datetime] = None,
     end: Optional[datetime] = None,
+    company_id: Optional[int] = None,
 ) -> dict:
     with db_session() as session:
         statement = select(AuditLog)
+        if company_id is not None:
+            statement = statement.where(AuditLog.company_id == int(company_id))
         if action:
             statement = statement.where(AuditLog.action == action)
         if actor_id is not None:
@@ -1497,6 +1517,7 @@ def list_audit_logs(
             "id": row.id,
             "actor_id": row.actor_id,
             "actor_username": row.actor_username,
+            "company_id": row.company_id,
             "action": row.action,
             "target_type": row.target_type,
             "target_id": row.target_id,

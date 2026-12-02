@@ -139,8 +139,8 @@ class ActivityTaskManager:
                 self._jobs[job["id"]] = job
         return [self.public(job) for job in jobs]
 
-    def list_admin(self, limit: int = 100) -> list[dict]:
-        return [self.public(job) | {"owner_id": job.get("owner_id")} for job in list_all_activity_jobs(limit)]
+    def list_admin(self, limit: int = 100, company_id: Optional[int] = None) -> list[dict]:
+        return [self.public(job) | {"owner_id": job.get("owner_id")} for job in list_all_activity_jobs(limit, company_id)]
 
     @staticmethod
     def public(job: dict | None) -> dict | None:

@@ -18,8 +18,13 @@ def record(
     target_id: object = "",
     detail: str = "",
     request: Optional[Request] = None,
+    company_id: Optional[int] = None,
 ) -> None:
-    """记录一条审计日志。审计写入失败不应影响主流程。"""
+    """记录一条审计日志。审计写入失败不应影响主流程。
+
+    `company_id` 不传时取操作者所属公司；失败登录这类没有 actor 的事件，
+    由调用方显式传入「被尝试账号所在公司」。
+    """
     try:
         ip = ""
         if request is not None and request.client is not None:
@@ -32,6 +37,12 @@ def record(
             target_id=str(target_id or ""),
             detail=detail,
             ip=ip,
+            # 记录「哪家公司的人做的」：审计列表按公司过滤
+            company_id=(
+                company_id
+                if company_id is not None
+                else (actor.get("company_id") if actor else None)
+            ),
         )
     except Exception:
         logger.exception("Failed to write audit log: %s", action)
@@ -45,6 +56,7 @@ def query(
     keyword: str = "",
     start=None,
     end=None,
+    company_id: Optional[int] = None,
 ) -> dict:
     return list_audit_logs(
         page=page,
@@ -54,6 +66,7 @@ def query(
         keyword=keyword,
         start=start,
         end=end,
+        company_id=company_id,
     )
 
 

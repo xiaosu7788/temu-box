@@ -78,12 +78,14 @@ class TaskManager:
         os.replace(temp, target)
         save_task_record(task)
 
-    def create(self, sales_name: str, delivery_name: str, half_name: Optional[str], owner_id: Optional[int], snapshot: Optional[dict] = None) -> dict:
+    def create(self, sales_name: str, delivery_name: str, half_name: Optional[str], owner_id: Optional[int], snapshot: Optional[dict] = None, company_id: Optional[int] = None) -> dict:
         task_id = uuid.uuid4().hex
-        snapshot = snapshot or region_snapshot()
+        snapshot = snapshot or region_snapshot(company_id=company_id)
         task = {
             "id": task_id,
             "owner_id": owner_id,
+            # 公司随任务一起落库：后台任务列表按公司过滤，执行时也用它取参数
+            "company_id": company_id or snapshot.get("company_id"),
             "status": "preparing",
             "progress": 0,
             "message": "正在接收文件",
@@ -211,10 +213,12 @@ class TaskManager:
                 return None
             return self.public(task)
 
-    def list(self, limit: int = 30, owner_id: Optional[int] = None):
+    def list(self, limit: int = 30, owner_id: Optional[int] = None, company_id: Optional[int] = None):
         with self._lock:
             tasks = sorted(
-                (task for task in self._tasks.values() if owner_id is None or task.get("owner_id") == owner_id),
+                (task for task in self._tasks.values()
+                 if (owner_id is None or task.get("owner_id") == owner_id)
+                 and (company_id is None or task.get("company_id") == company_id)),
                 key=lambda item: item["created_at"], reverse=True
             )[: min(limit, TASK_HISTORY_LIMIT)]
             return [self.public(task) for task in tasks]
