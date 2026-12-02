@@ -31,6 +31,7 @@ import {
 } from '@element-plus/icons-vue'
 import type { Component } from 'vue'
 import type { User } from '../types'
+import CompanySwitcher from './CompanySwitcher.vue'
 import { getVersion } from '../api'
 import VersionDialog from './VersionDialog.vue'
 import CommandPalette, { type CommandItem } from './CommandPalette.vue'
@@ -268,6 +269,7 @@ onBeforeUnmount(() => {
           </nav>
 
           <div class="admin-topbar-actions">
+            <CompanySwitcher />
             <button class="admin-search-trigger" type="button" @click="paletteOpen = true">
               <el-icon><Search /></el-icon>
               <span>搜索页面</span>

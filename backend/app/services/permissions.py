@@ -345,6 +345,7 @@ ADMIN_PATH_MODULES = (
     ("/api/weight-headcost", "inventory"),
     ("/api/admin/categories", "categories"),
     ("/api/admin/regions", "regions"),
+    ("/api/admin/region-configs", "settings"),
     ("/api/admin/settings", "settings"),
     ("/api/admin/activity-settings", "activity"),
     ("/api/admin/activity-tasks", "tasks"),

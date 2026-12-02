@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy import select
 
-from app.database import Category, Region, RegionConfig, SessionLocal
+from app.database import Category, Region, RegionConfig, SessionLocal, _company_or_default
 from app.services.categories import category_allowed_pieces, category_defaults, category_skc_rules, get_category
 from app.services.settings import validate_settings
 
@@ -29,6 +29,7 @@ def _config_value(row: RegionConfig | None, fallback: dict) -> dict:
 def _region_dict(region: Region) -> dict:
     return {
         "id": region.id,
+        "company_id": int(region.company_id or 0),
         "code": region.code,
         "name": region.name,
         "currency": region.currency,
@@ -43,7 +44,7 @@ def _category_brief(category: dict) -> dict:
 
 
 def _profile(session, region: Region, category: dict) -> dict:
-    rows = {row.module: row for row in session.scalars(select(RegionConfig).where(RegionConfig.region_id == region.id, RegionConfig.category_id == category["id"])).all()}
+    rows = {row.module: row for row in session.scalars(select(RegionConfig).where(RegionConfig.company_id == int(region.company_id or 0), RegionConfig.region_id == region.id, RegionConfig.category_id == category["id"])).all()}
     defaults = category_defaults(category["template_type"], category.get("set_types"))
     order_config = _config_value(rows.get("order"), defaults["order"])
     activity_config = _config_value(rows.get("activity"), defaults["activity"])
@@ -72,20 +73,22 @@ def _profile(session, region: Region, category: dict) -> dict:
     }
 
 
-def list_regions(include_disabled: bool = False) -> list[dict]:
+def list_regions(include_disabled: bool = False, company_id: Optional[int] = None) -> list[dict]:
     with SessionLocal() as session:
-        statement = select(Region)
+        cid = _company_or_default(session, company_id)
+        statement = select(Region).where(Region.company_id == cid)
         if not include_disabled:
             statement = statement.where(Region.enabled.is_(True))
         rows = session.scalars(statement.order_by(Region.sort_order, Region.id)).all()
         return [_region_dict(row) for row in rows]
 
 
-def get_region_profile(code: str | None = None, category_code: str | None = None, include_disabled: bool = False) -> dict:
+def get_region_profile(code: str | None = None, category_code: str | None = None, include_disabled: bool = False, company_id: Optional[int] = None) -> dict:
     normalized = (code or "").strip().upper()
-    category = get_category(category_code, include_disabled=include_disabled)
+    category = get_category(category_code, include_disabled=include_disabled, company_id=company_id)
     with SessionLocal() as session:
-        statement = select(Region)
+        cid = _company_or_default(session, company_id)
+        statement = select(Region).where(Region.company_id == cid)
         if normalized:
             statement = statement.where(Region.code == normalized)
         else:
@@ -94,7 +97,7 @@ def get_region_profile(code: str | None = None, category_code: str | None = None
             statement = statement.where(Region.enabled.is_(True))
         region = session.scalar(statement.order_by(Region.sort_order, Region.id))
         if not region and not normalized:
-            fallback = select(Region)
+            fallback = select(Region).where(Region.company_id == cid)
             if not include_disabled:
                 fallback = fallback.where(Region.enabled.is_(True))
             region = session.scalar(fallback.order_by(Region.sort_order, Region.id))
@@ -103,8 +106,8 @@ def get_region_profile(code: str | None = None, category_code: str | None = None
         return _profile(session, region, category)
 
 
-def region_snapshot(code: str | None = None, category_code: str | None = None, include_disabled: bool = False) -> dict:
-    profile = get_region_profile(code, category_code, include_disabled=include_disabled)
+def region_snapshot(code: str | None = None, category_code: str | None = None, include_disabled: bool = False, company_id: Optional[int] = None) -> dict:
+    profile = get_region_profile(code, category_code, include_disabled=include_disabled, company_id=company_id)
     return {
         "region": {key: profile[key] for key in ("id", "code", "name", "currency")},
         "category": profile["category"],
@@ -114,7 +117,7 @@ def region_snapshot(code: str | None = None, category_code: str | None = None, i
     }
 
 
-def create_region(payload: dict, updated_by: int | None = None) -> dict:
+def create_region(payload: dict, updated_by: int | None = None, company_id: Optional[int] = None) -> dict:
     code = str(payload.get("code", "")).strip().upper()
     name = str(payload.get("name", "")).strip()
     currency = str(payload.get("currency", "CNY")).strip().upper()
@@ -126,19 +129,20 @@ def create_region(payload: dict, updated_by: int | None = None) -> dict:
     if not re.fullmatch(r"[A-Z]{3}", currency):
         raise ValueError("币种代码必须是3位大写字母")
     with SessionLocal.begin() as session:
-        if session.scalar(select(Region).where(Region.code == code)):
+        cid = _company_or_default(session, company_id)
+        if session.scalar(select(Region).where(Region.company_id == cid, Region.code == code)):
             raise ValueError("区域代码已存在")
         source_id = None
         if copy_from:
-            source = session.scalar(select(Region).where(Region.code == copy_from))
+            source = session.scalar(select(Region).where(Region.company_id == cid, Region.code == copy_from))
             if not source:
                 raise ValueError("复制的源区域不存在")
             source_id = source.id
-        region = Region(code=code, name=name, currency=currency, enabled=True, is_default=False, sort_order=int(payload.get("sort_order", 100)))
+        region = Region(company_id=cid, code=code, name=name, currency=currency, enabled=True, is_default=False, sort_order=int(payload.get("sort_order", 100)))
         session.add(region)
         session.flush()
         # 为每个品类生成配置：优先复制源区域同品类配置，否则使用品类默认参数
-        for category_row in session.scalars(select(Category).order_by(Category.sort_order, Category.id)).all():
+        for category_row in session.scalars(select(Category).where(Category.company_id == cid).order_by(Category.sort_order, Category.id)).all():
             category = {
                 "id": category_row.id,
                 "code": category_row.code,
@@ -151,7 +155,7 @@ def create_region(payload: dict, updated_by: int | None = None) -> dict:
                 config = default_config
                 if source_id is not None:
                     source_row = session.scalar(
-                        select(RegionConfig).where(RegionConfig.region_id == source_id, RegionConfig.category_id == category_row.id, RegionConfig.module == module)
+                        select(RegionConfig).where(RegionConfig.company_id == cid, RegionConfig.region_id == source_id, RegionConfig.category_id == category_row.id, RegionConfig.module == module)
                     )
                     if source_row:
                         try:
@@ -161,6 +165,7 @@ def create_region(payload: dict, updated_by: int | None = None) -> dict:
                         except json.JSONDecodeError:
                             pass
                 session.add(RegionConfig(
+                    company_id=cid,
                     region_id=region.id,
                     category_id=category_row.id,
                     module=module,
@@ -169,12 +174,12 @@ def create_region(payload: dict, updated_by: int | None = None) -> dict:
                     version=1,
                     updated_by=updated_by,
                 ))
-    return get_region_profile(code, include_disabled=True)
+    return get_region_profile(code, include_disabled=True, company_id=company_id)
 
 
-def update_region(code: str, payload: dict, updated_by: int | None = None, category_code: str | None = None) -> dict:
+def update_region(code: str, payload: dict, updated_by: int | None = None, category_code: str | None = None, company_id: Optional[int] = None) -> dict:
     normalized = code.strip().upper()
-    category = get_category(category_code, include_disabled=True)
+    category = get_category(category_code, include_disabled=True, company_id=company_id)
     settings = validate_settings(payload.get("settings", {}), template_type=category["template_type"], set_types=category.get("set_types"))
     order_strategy = str(payload.get("order_strategy", "standard_order_v1"))
     activity_strategy = str(payload.get("activity_strategy", "standard_activity_v1"))
@@ -191,13 +196,14 @@ def update_region(code: str, payload: dict, updated_by: int | None = None, categ
     if make_default and not enabled:
         raise ValueError("默认区域不能停用")
     with SessionLocal.begin() as session:
-        region = session.scalar(select(Region).where(Region.code == normalized))
+        cid = _company_or_default(session, company_id)
+        region = session.scalar(select(Region).where(Region.company_id == cid, Region.code == normalized))
         if not region:
             raise ValueError("区域不存在")
         if region.is_default and not enabled:
             raise ValueError("默认区域不能停用")
         if make_default:
-            for row in session.scalars(select(Region).where(Region.is_default.is_(True))).all():
+            for row in session.scalars(select(Region).where(Region.company_id == cid, Region.is_default.is_(True))).all():
                 row.is_default = False
         region.name = name
         region.currency = currency
@@ -205,7 +211,7 @@ def update_region(code: str, payload: dict, updated_by: int | None = None, categ
         region.is_default = make_default or region.is_default
         region.sort_order = int(payload.get("sort_order", region.sort_order))
         region.updated_at = datetime.now(timezone.utc)
-        rows = {row.module: row for row in session.scalars(select(RegionConfig).where(RegionConfig.region_id == region.id, RegionConfig.category_id == category["id"])).all()}
+        rows = {row.module: row for row in session.scalars(select(RegionConfig).where(RegionConfig.company_id == cid, RegionConfig.region_id == region.id, RegionConfig.category_id == category["id"])).all()}
         for module, strategy in (("order", order_strategy), ("activity", activity_strategy)):
             row = rows.get(module)
             encoded = json.dumps(settings[module], ensure_ascii=False)
@@ -218,14 +224,15 @@ def update_region(code: str, payload: dict, updated_by: int | None = None, categ
                 row.updated_by = updated_by
                 row.updated_at = datetime.now(timezone.utc)
             else:
-                session.add(RegionConfig(region_id=region.id, category_id=category["id"], module=module, strategy=strategy, config_json=encoded, version=1, updated_by=updated_by))
-    return get_region_profile(normalized, category_code=category["code"], include_disabled=True)
+                session.add(RegionConfig(company_id=cid, region_id=region.id, category_id=category["id"], module=module, strategy=strategy, config_json=encoded, version=1, updated_by=updated_by))
+    return get_region_profile(normalized, category_code=category["code"], include_disabled=True, company_id=company_id)
 
 
-def delete_region(code: str) -> None:
+def delete_region(code: str, company_id: Optional[int] = None) -> None:
     normalized = code.strip().upper()
     with SessionLocal.begin() as session:
-        region = session.scalar(select(Region).where(Region.code == normalized))
+        cid = _company_or_default(session, company_id)
+        region = session.scalar(select(Region).where(Region.company_id == cid, Region.code == normalized))
         if not region:
             raise ValueError("区域不存在")
         if region.is_default:

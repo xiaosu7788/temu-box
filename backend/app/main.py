@@ -64,10 +64,10 @@ from app.database import (
     save_activity_skc_rules,
 )
 from app.schemas import ActivitySkuRulesPayload, AdminUserBulkDeleteRequest, AdminUserBulkUpdateRequest, AdminUserUpdateRequest, CategoryCreateRequest, CategoryUpdateRequest, CompanyCreateRequest, CompanyUpdateRequest, HalfHeadcostCreateRequest, HalfHeadcostUpdateRequest, InventoryApplyRequest, InventoryCategoryCreateRequest, InventoryCategoryUpdateRequest, InventoryItemCreateRequest, InventoryItemUpdateRequest, LoginRequest, RegionCreateRequest, RegionUpdateRequest, RegisterRequest, SettingsPayload, SkuQueryRequest, StoreKefuActionRequest, StoreKefuBatchRequest, StoreKefuQueryBatchRequest, StoreKefuQueryRequest, StoreLoginRequest, SystemSettingsPayload, WeightHeadcostCreateRequest, WeightHeadcostUpdateRequest
-from app.services.auth import admin_access, current_user, hash_password, login_user, make_session, public_user, store_user, validate_username
+from app.services.auth import admin_access, company_scope, current_user, hash_password, login_user, make_session, public_user, store_user, validate_username
 from app.services import audit, permissions, credential_cipher, product_create, product_templates, store_accounts, store_goods, store_kefu, store_kefu_actions, store_kefu_batch, store_kefu_retry, store_session, system, updater
 from app.services.store_session import StoreError
-from app.services.categories import category_allowed_pieces, category_skc_rules, create_category, delete_category, get_category, list_categories, TEMPLATE_TYPES, update_category
+from app.services.categories import backfill_region_configs, category_allowed_pieces, category_skc_rules, create_category, delete_category, get_category, list_categories, TEMPLATE_TYPES, update_category
 from app.services.cleanup import cleanup_scheduler, purge_all, run_once as run_cleanup_once
 from app.services.half_headcost import delete_entry, entry_exists, load_entries, merge_upload, save_entry
 from app.services.weight_headcost import delete_entry as delete_weight_entry, entry_exists as weight_entry_exists, headcost_for_weight, load_entries as load_weight_entries, merge_upload as merge_weight_upload, save_entry as save_weight_entry
@@ -366,8 +366,12 @@ def guard_inventory_category(user: dict, inventory_category: Optional[str]) -> s
 
 
 @app.get("/api/categories")
-def public_categories(region_code: Optional[str] = Query(None, max_length=16), _user: dict = Depends(current_user)):
-    items = list_categories(region_code=region_code)
+def public_categories(
+    region_code: Optional[str] = Query(None, max_length=16),
+    _user: dict = Depends(current_user),
+    company: Optional[int] = Depends(company_scope),
+):
+    items = list_categories(region_code=region_code, company_id=company)
     allowed = allowed_category_codes(_user)
     if not unrestricted_categories(_user):
         items = [c for c in items if str(c.get("code")) in (allowed or [])]
@@ -1379,15 +1383,20 @@ def admin_store_logs_delete(payload: dict, _admin: dict = Depends(admin_access))
 
 
 @app.get("/api/regions")
-def public_regions(_user: dict = Depends(current_user)):
-    return {"items": list_regions()}
+def public_regions(_user: dict = Depends(current_user), company: Optional[int] = Depends(company_scope)):
+    return {"items": list_regions(company_id=company)}
 
 
 @app.get("/api/regions/{code}/settings")
-def public_region_settings(code: str, category_code: Optional[str] = Query(None, max_length=16), _user: dict = Depends(current_user)):
+def public_region_settings(
+    code: str,
+    category_code: Optional[str] = Query(None, max_length=16),
+    _user: dict = Depends(current_user),
+    company: Optional[int] = Depends(company_scope),
+):
     try:
         category_code = guard_category(_user, category_code)
-        return get_region_profile(code, category_code)
+        return get_region_profile(code, category_code, company_id=company)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -1397,10 +1406,11 @@ def get_public_settings(
     region_code: Optional[str] = Query(None, max_length=16),
     category_code: Optional[str] = Query(None, max_length=16),
     _user: dict = Depends(current_user),
+    company: Optional[int] = Depends(company_scope),
 ):
     try:
         category_code = guard_category(_user, category_code)
-        return get_region_profile(region_code, category_code)["settings"]
+        return get_region_profile(region_code, category_code, company_id=company)["settings"]
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -1643,6 +1653,7 @@ async def preview_bulk_activity(
     page_size: int = Form(MAX_PREVIEW_ROWS, ge=1, le=MAX_PREVIEW_PAGE_SIZE),
     result_filter: Optional[str] = Form(None),
     _user: dict = Depends(current_user),
+    company: Optional[int] = Depends(company_scope),
 ):
     category_code = guard_category(_user, category_code)
     validate_excel(file)
@@ -1653,13 +1664,13 @@ async def preview_bulk_activity(
     if result_filter is not None and result_filter not in PREVIEW_RESULT_FILTERS:
         raise HTTPException(status_code=400, detail="result_filter 只能是 单品 / 套装 / 无法识别")
     try:
-        category = await run_in_threadpool(get_category, category_code)
+        category = await run_in_threadpool(lambda: get_category(category_code, company_id=company))
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     parse_config = parse_activity_rules(skc_rules, category_allowed_pieces(category))
     parsed_id_profit_rules = parse_activity_id_profit_rules(id_profit_rules)
     try:
-        snapshot = await run_in_threadpool(region_snapshot, region_code, category_code)
+        snapshot = await run_in_threadpool(lambda: region_snapshot(region_code, category_code, company_id=company))
         return await run_in_threadpool(
             preview_activity_workbook,
             content,
@@ -1687,6 +1698,7 @@ async def process_bulk_activity(
     # 未显式传值时默认删除全部无法识别的 SKC 所在行；显式传 false 才会保留
     drop_all_unrecognized: Optional[bool] = Form(None),
     user: dict = Depends(current_user),
+    company: Optional[int] = Depends(company_scope),
 ):
     category_code = guard_category(user, category_code)
     validate_excel(file)
@@ -1697,7 +1709,7 @@ async def process_bulk_activity(
 
     upload_name = file.filename or "报名活动.xlsx"
     try:
-        category = await run_in_threadpool(get_category, category_code)
+        category = await run_in_threadpool(lambda: get_category(category_code, company_id=company))
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     parse_config = parse_activity_rules(skc_rules, category_allowed_pieces(category))
@@ -1709,7 +1721,7 @@ async def process_bulk_activity(
         # 两个参数都不传 → 默认删除全部；显式传了 SKC 列表（即使是空数组）→ 按列表执行
         drop_everything = drop_unrecognized_skcs is None
     try:
-        snapshot = await run_in_threadpool(region_snapshot, region_code, category_code)
+        snapshot = await run_in_threadpool(lambda: region_snapshot(region_code, category_code, company_id=company))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if activity_task_manager.queue_full():
@@ -2136,6 +2148,7 @@ async def create_task(
     region_code: Optional[str] = Form(None),
     category_code: Optional[str] = Form(None),
     user: dict = Depends(current_user),
+    company: Optional[int] = Depends(company_scope),
 ):
     if task_manager.queue_full():
         raise HTTPException(status_code=429, detail="后台任务队列已满，请稍后再试")
@@ -2144,7 +2157,8 @@ async def create_task(
     if half_headcost:
         validate_excel(half_headcost)
     try:
-        snapshot = await run_in_threadpool(region_snapshot, region_code, category_code)
+        # 快照按当前公司取：任务执行时用这份快照，不会因为管理员切了公司而算错成本
+        snapshot = await run_in_threadpool(lambda: region_snapshot(region_code, category_code, company_id=company))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     bound_inventory = (snapshot.get("category", {}) or {}).get("inventory_category") or "A"
@@ -2611,10 +2625,11 @@ def admin_get_settings(
     region_code: Optional[str] = Query(None, max_length=16),
     category_code: Optional[str] = Query(None, max_length=16),
     _admin: dict = Depends(admin_access),
+    company: Optional[int] = Depends(company_scope),
 ):
     try:
         category_code = guard_category(_admin, category_code)
-        return get_region_profile(region_code, category_code, include_disabled=True)["settings"]
+        return get_region_profile(region_code, category_code, include_disabled=True, company_id=company)["settings"]
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -2626,11 +2641,12 @@ def admin_update_settings(
     region_code: Optional[str] = Query(None, max_length=16),
     category_code: Optional[str] = Query(None, max_length=16),
     admin: dict = Depends(admin_access),
+    company: Optional[int] = Depends(company_scope),
 ):
     try:
         category_code = guard_category(admin, category_code)
-        profile = get_region_profile(region_code, category_code, include_disabled=True)
-        updated = update_region(profile["code"], {**profile, "settings": payload.model_dump()}, admin["id"], category_code=profile["category"]["code"])
+        profile = get_region_profile(region_code, category_code, include_disabled=True, company_id=company)
+        updated = update_region(profile["code"], {**profile, "settings": payload.model_dump()}, admin["id"], category_code=profile["category"]["code"], company_id=company)
         audit.record(admin, "settings.update", "region", f"{profile['code']}/{profile['category']['code']}", "更新成本参数", request)
         return updated["settings"]
     except (TypeError, ValueError) as exc:
@@ -2638,14 +2654,14 @@ def admin_update_settings(
 
 
 @app.get("/api/admin/categories")
-def admin_categories(_admin: dict = Depends(admin_access)):
-    return {"items": list_categories(include_disabled=True), "template_types": TEMPLATE_TYPES}
+def admin_categories(_admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
+    return {"items": list_categories(include_disabled=True, company_id=company), "template_types": TEMPLATE_TYPES}
 
 
 @app.post("/api/admin/categories", status_code=201)
-def admin_create_category(payload: CategoryCreateRequest, request: Request, _admin: dict = Depends(admin_access)):
+def admin_create_category(payload: CategoryCreateRequest, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     try:
-        category = create_category(payload.model_dump(), _admin["id"])
+        category = create_category(payload.model_dump(), _admin["id"], company_id=company)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     audit.record(_admin, "category.create", "category", category["code"], f"新增品类 {category['name']}（模版 {category['template_label']}）", request)
@@ -2653,9 +2669,9 @@ def admin_create_category(payload: CategoryCreateRequest, request: Request, _adm
 
 
 @app.put("/api/admin/categories/{code}")
-def admin_update_category(code: str, payload: CategoryUpdateRequest, request: Request, _admin: dict = Depends(admin_access)):
+def admin_update_category(code: str, payload: CategoryUpdateRequest, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     try:
-        category = update_category(code, payload.model_dump(), _admin["id"])
+        category = update_category(code, payload.model_dump(), _admin["id"], company_id=company)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     audit.record(_admin, "category.update", "category", category["code"], f"更新品类 {category['name']}", request)
@@ -2663,19 +2679,27 @@ def admin_update_category(code: str, payload: CategoryUpdateRequest, request: Re
 
 
 @app.delete("/api/admin/categories/{code}")
-def admin_delete_category(code: str, request: Request, _admin: dict = Depends(admin_access)):
+def admin_delete_category(code: str, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     try:
-        delete_category(code)
+        delete_category(code, company_id=company)
         audit.record(_admin, "category.delete", "category", code.strip().upper(), "删除品类及其配置", request)
         return {"message": "品类已删除", "code": code.strip().upper()}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@app.post("/api/admin/region-configs/backfill")
+def admin_backfill_region_configs(request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
+    """给「区域 × 品类」补齐缺失的成本/活动配置行（先建品类、后加区域时会缺）。"""
+    result = backfill_region_configs(company)
+    audit.record(_admin, "region_config.backfill", "settings", f"company/{company or 'default'}", f"补齐区域配置 {result['created']} 条", request)
+    return result
+
+
 @app.get("/api/admin/activity-settings/skc-rules")
-def admin_get_activity_skc_rules(category_code: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_access)):
+def admin_get_activity_skc_rules(category_code: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     try:
-        category = get_category(category_code, include_disabled=True)
+        category = get_category(category_code, include_disabled=True, company_id=company)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return category_skc_rules(category)
@@ -2687,39 +2711,40 @@ def admin_update_activity_skc_rules(
     request: Request,
     category_code: Optional[str] = Query(None, max_length=16),
     _admin: dict = Depends(admin_access),
+    company: Optional[int] = Depends(company_scope),
 ):
     try:
-        category = get_category(category_code, include_disabled=True)
+        category = get_category(category_code, include_disabled=True, company_id=company)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     try:
         rules = normalize_parse_config(payload.model_dump(), allowed_pieces=category_allowed_pieces(category))
         if rules is None:
             raise ValueError("默认SKC识别规则不能为空")
-        saved = save_activity_skc_rules(rules, category["code"])
+        saved = save_activity_skc_rules(rules, category["code"], company)
         audit.record(_admin, "activity_rules.update", "settings", f"skc_rules/{category['code']}", "更新默认SKC识别规则", request)
         return saved
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 @app.get("/api/admin/regions")
-def admin_regions(_admin: dict = Depends(admin_access)):
-    return {"items": list_regions(include_disabled=True)}
+def admin_regions(_admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
+    return {"items": list_regions(include_disabled=True, company_id=company)}
 
 
 @app.get("/api/admin/regions/{code}")
-def admin_region(code: str, category_code: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_access)):
+def admin_region(code: str, category_code: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     try:
         category_code = guard_category(_admin, category_code)
-        return get_region_profile(code, category_code, include_disabled=True)
+        return get_region_profile(code, category_code, include_disabled=True, company_id=company)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @app.post("/api/admin/regions", status_code=201)
-def admin_create_region(payload: RegionCreateRequest, request: Request, admin: dict = Depends(admin_access)):
+def admin_create_region(payload: RegionCreateRequest, request: Request, admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     try:
-        region = create_region(payload.model_dump(), admin["id"])
+        region = create_region(payload.model_dump(), admin["id"], company_id=company)
         audit.record(admin, "region.create", "region", region["code"], f"新增区域 {region['name']}", request)
         return region
     except (TypeError, ValueError) as exc:
@@ -2727,9 +2752,9 @@ def admin_create_region(payload: RegionCreateRequest, request: Request, admin: d
 
 
 @app.put("/api/admin/regions/{code}")
-def admin_update_region(code: str, payload: RegionUpdateRequest, request: Request, category_code: Optional[str] = Query(None, max_length=16), admin: dict = Depends(admin_access)):
+def admin_update_region(code: str, payload: RegionUpdateRequest, request: Request, category_code: Optional[str] = Query(None, max_length=16), admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     try:
-        region = update_region(code, payload.model_dump(), admin["id"], category_code=category_code)
+        region = update_region(code, payload.model_dump(), admin["id"], category_code=category_code, company_id=company)
         audit.record(admin, "region.update", "region", region["code"], "更新区域配置", request)
         return region
     except (TypeError, ValueError) as exc:
@@ -2737,9 +2762,9 @@ def admin_update_region(code: str, payload: RegionUpdateRequest, request: Reques
 
 
 @app.delete("/api/admin/regions/{code}")
-def admin_delete_region(code: str, request: Request, _admin: dict = Depends(admin_access)):
+def admin_delete_region(code: str, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     try:
-        delete_region(code)
+        delete_region(code, company_id=company)
         audit.record(_admin, "region.delete", "region", code.strip().upper(), "删除区域", request)
         return {"message": "区域已删除", "code": code.strip().upper()}
     except ValueError as exc:

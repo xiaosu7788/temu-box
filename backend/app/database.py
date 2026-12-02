@@ -125,8 +125,11 @@ class TaskRecord(Base):
 
 class Region(Base):
     __tablename__ = "regions"
+    # 区域按公司定义：每家公司可以自己维护一套（code 只在公司内唯一）
+    __table_args__ = (UniqueConstraint("company_id", "code", name="uq_regions_company_code"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    code: Mapped[str] = mapped_column(String(16), unique=True, index=True)
+    company_id: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1", index=True)
+    code: Mapped[str] = mapped_column(String(16), index=True)
     name: Mapped[str] = mapped_column(String(80))
     currency: Mapped[str] = mapped_column(String(8), default="CNY")
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -138,8 +141,11 @@ class Region(Base):
 
 class Category(Base):
     __tablename__ = "categories"
+    # code 只在公司内唯一：不同公司可以各有自己的「A 品类」，互不影响
+    __table_args__ = (UniqueConstraint("company_id", "code", name="uq_categories_company_code"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    code: Mapped[str] = mapped_column(String(16), unique=True, index=True)
+    company_id: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1", index=True)
+    code: Mapped[str] = mapped_column(String(16), index=True)
     name: Mapped[str] = mapped_column(String(80))
     # set_based（套装型）| no_set（无套装型）| custom_set（自定义套装型）
     template_type: Mapped[str] = mapped_column(String(20), default="set_based")
@@ -158,8 +164,13 @@ class Category(Base):
 
 class RegionConfig(Base):
     __tablename__ = "region_configs"
-    __table_args__ = (UniqueConstraint("region_id", "category_id", "module", name="uq_region_config_category_module"),)
+    # 显式存 company_id：region/category 已各自带公司，但这里冗余一份便于统一过滤，
+    # 写入时还会校验 region 与 category 属于同一家公司（防止错配）
+    __table_args__ = (
+        UniqueConstraint("company_id", "region_id", "category_id", "module", name="uq_region_config_company_scope"),
+    )
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    company_id: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1", index=True)
     region_id: Mapped[int] = mapped_column(Integer, index=True)
     category_id: Mapped[int] = mapped_column(Integer, index=True)
     module: Mapped[str] = mapped_column(String(20))
@@ -213,6 +224,9 @@ class Company(Base):
 # 默认公司：升级时把既有数据全部归到这里，保证行为与升级前一致
 DEFAULT_COMPANY_CODE = "default"
 DEFAULT_COMPANY_NAME = "默认公司"
+# 系统级设置（运维开关、一次性标记）统一挂在这个虚拟公司下：
+# 它们不属于任何一家公司，也不随公司切换而变。
+SYSTEM_COMPANY_ID = 0
 
 
 class User(Base):
@@ -387,7 +401,13 @@ class TemuKefuAction(Base):
 
 
 class AppSetting(Base):
+    """应用设置：成本参数 / 活动设置 / 系统设置 / 品类级 SKC 规则。
+
+    主键是 (company_id, key)：每家公司各有一份自己的设置，互不覆盖。
+    """
+
     __tablename__ = "app_settings"
+    company_id: Mapped[int] = mapped_column(Integer, primary_key=True, server_default="1")
     key: Mapped[str] = mapped_column(String(120), primary_key=True)
     value: Mapped[str] = mapped_column(Text)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
@@ -718,9 +738,13 @@ def init_database() -> None:
     # 公司分组：确保默认公司存在，并让未绑定的老用户落到它（单公司时等同于不隔离）
     try:
         ensure_default_company()
+        # app_settings 的主键升级依赖默认公司 id，放在其后
+        _ensure_app_settings_schema()
     except Exception:  # noqa: BLE001 - 生产由 Alembic 建表，这里失败不阻断启动
         logger.warning("初始化默认公司失败，请确认 companies 表已由迁移创建", exc_info=True)
     with SessionLocal.begin() as session:
+        # 首次建库的播种数据统一落在默认公司下
+        cid = _company_or_default(session, None)
         if session.scalar(select(InventoryItem.sku).limit(1)) is None:
             cache = _json(PRICE_CACHE_PATH, {})
             catalog = cache.get("catalog", {}) if isinstance(cache, dict) else {}
@@ -752,30 +776,30 @@ def init_database() -> None:
                 payload = _json(metadata_path, None)
                 if isinstance(payload, dict) and payload.get("id"):
                     session.add(TaskRecord(id=payload["id"], status=payload.get("status", "unknown"), created_at=payload.get("created_at", ""), payload=json.dumps(payload, ensure_ascii=False)))
-        if session.scalar(select(AppSetting.key).limit(1)) is None:
+        if session.scalar(select(AppSetting.key).where(AppSetting.company_id == cid).limit(1)) is None:
             for key, value in DEFAULT_SETTINGS.items():
-                session.add(AppSetting(key=key, value=json.dumps(value, ensure_ascii=False)))
-        if session.get(AppSetting, "activity_skc_rules") is None:
-            activity_row = session.get(AppSetting, "activity")
+                session.add(AppSetting(company_id=cid, key=key, value=json.dumps(value, ensure_ascii=False)))
+        if _setting_row(session, cid, "activity_skc_rules") is None:
+            activity_row = _setting_row(session, cid, "activity")
             activity_settings = _json_value(activity_row.value, {}) if activity_row else {}
             rules = activity_settings.get("default_skc_rules", DEFAULT_SETTINGS["activity"]["default_skc_rules"])
-            session.add(AppSetting(key="activity_skc_rules", value=json.dumps(rules, ensure_ascii=False)))
-        if session.scalar(select(Region.id).limit(1)) is None:
+            session.add(AppSetting(company_id=cid, key="activity_skc_rules", value=json.dumps(rules, ensure_ascii=False)))
+        if session.scalar(select(Region.id).where(Region.company_id == cid).limit(1)) is None:
             persisted = deepcopy(DEFAULT_SETTINGS)
-            for row in session.scalars(select(AppSetting)).all():
+            for row in session.scalars(select(AppSetting).where(AppSetting.company_id == cid)).all():
                 try:
                     value = json.loads(row.value)
                     if isinstance(value, dict) and row.key in persisted:
                         persisted[row.key] = _merge_dict(persisted[row.key], value)
                 except json.JSONDecodeError:
                     pass
-            region = Region(code="US", name="美国区", currency="CNY", enabled=True, is_default=True, sort_order=10)
+            region = Region(company_id=cid, code="US", name="美国区", currency="CNY", enabled=True, is_default=True, sort_order=10)
             session.add(region)
             session.flush()
             default_category_id = session.scalar(select(Category.id).where(Category.is_default.is_(True)).order_by(Category.sort_order, Category.id))
             session.add_all([
-                RegionConfig(region_id=region.id, category_id=default_category_id, module="order", strategy="standard_order_v1", config_json=json.dumps(persisted["order"], ensure_ascii=False), version=1),
-                RegionConfig(region_id=region.id, category_id=default_category_id, module="activity", strategy="standard_activity_v1", config_json=json.dumps(persisted["activity"], ensure_ascii=False), version=1),
+                RegionConfig(company_id=cid, region_id=region.id, category_id=default_category_id, module="order", strategy="standard_order_v1", config_json=json.dumps(persisted["order"], ensure_ascii=False), version=1),
+                RegionConfig(company_id=cid, region_id=region.id, category_id=default_category_id, module="activity", strategy="standard_activity_v1", config_json=json.dumps(persisted["activity"], ensure_ascii=False), version=1),
             ])
     seed_category_skc_rules()
 
@@ -1239,29 +1263,31 @@ def update_activity_job(job_id: str, **values) -> Optional[dict]:
         return activity_dict(row)
 
 
-def get_activity_skc_rules(category_code: Optional[str] = None) -> dict:
+def get_activity_skc_rules(category_code: Optional[str] = None, company_id: Optional[int] = None) -> dict:
     """读取品类的默认 SKC 识别规则；无品类时回落到旧全局键（兼容历史数据）。"""
     with db_session() as session:
+        cid = _company_or_default(session, company_id)
         row = None
         if category_code:
-            row = session.get(AppSetting, f"activity_skc_rules:{category_code}")
+            row = _setting_row(session, cid, f"activity_skc_rules:{category_code}")
         if row is None:
-            row = session.get(AppSetting, "activity_skc_rules")
+            row = _setting_row(session, cid, "activity_skc_rules")
         value = _json_value(row.value, {}) if row else {}
         return deepcopy(value if isinstance(value, dict) else DEFAULT_SETTINGS["activity"]["default_skc_rules"])
 
 
-def save_activity_skc_rules(rules: dict, category_code: Optional[str] = None) -> dict:
+def save_activity_skc_rules(rules: dict, category_code: Optional[str] = None, company_id: Optional[int] = None) -> dict:
     with db_session() as session:
+        cid = _company_or_default(session, company_id)
         key = f"activity_skc_rules:{category_code}" if category_code else "activity_skc_rules"
         encoded = json.dumps(rules, ensure_ascii=False)
-        row = session.get(AppSetting, key)
+        row = _setting_row(session, cid, key)
         if row:
             row.value = encoded
             row.updated_at = datetime.now(timezone.utc)
         else:
-            session.add(AppSetting(key=key, value=encoded))
-    return get_activity_skc_rules(category_code)
+            session.add(AppSetting(company_id=cid, key=key, value=encoded))
+    return get_activity_skc_rules(category_code, company_id)
 
 
 def seed_category_skc_rules() -> None:
@@ -1270,19 +1296,21 @@ def seed_category_skc_rules() -> None:
         default_category = session.scalar(select(Category).where(Category.is_default.is_(True)).order_by(Category.sort_order, Category.id))
         if not default_category:
             return
+        cid = int(default_category.company_id or 0)
         key = f"activity_skc_rules:{default_category.code}"
-        if session.get(AppSetting, key) is None:
-            legacy = session.get(AppSetting, "activity_skc_rules")
+        if _setting_row(session, cid, key) is None:
+            legacy = _setting_row(session, cid, "activity_skc_rules")
             value = legacy.value if legacy else json.dumps(DEFAULT_SETTINGS["activity"]["default_skc_rules"], ensure_ascii=False)
-            session.add(AppSetting(key=key, value=value))
+            session.add(AppSetting(company_id=cid, key=key, value=value))
 
 
-def get_settings() -> dict:
+def get_settings(company_id: Optional[int] = None) -> dict:
     with db_session() as session:
+        cid = _company_or_default(session, company_id)
         # Merge persisted values into every default branch so older or partial
         # records cannot make newly added fields appear empty in the UI.
         settings = deepcopy(DEFAULT_SETTINGS)
-        for row in session.scalars(select(AppSetting)).all():
+        for row in session.scalars(select(AppSetting).where(AppSetting.company_id == cid)).all():
             try:
                 value = json.loads(row.value)
                 if isinstance(value, dict) and isinstance(settings.get(row.key), dict):
@@ -1295,22 +1323,24 @@ def get_settings() -> dict:
 
 
 
-def save_settings(settings: dict) -> dict:
+def save_settings(settings: dict, company_id: Optional[int] = None) -> dict:
     with db_session() as session:
+        cid = _company_or_default(session, company_id)
         for key, value in settings.items():
-            row = session.get(AppSetting, key)
+            row = _setting_row(session, cid, key)
             encoded = json.dumps(value, ensure_ascii=False)
             if row:
                 row.value = encoded
                 row.updated_at = datetime.now(timezone.utc)
             else:
-                session.add(AppSetting(key=key, value=encoded))
-    return get_settings()
+                session.add(AppSetting(company_id=cid, key=key, value=encoded))
+    return get_settings(company_id)
 
 
 def get_system_settings(defaults: dict) -> dict:
+    """系统设置是全局运维配置（并发队列、熔断开关），不随公司切换。"""
     with db_session() as session:
-        row = session.get(AppSetting, "system")
+        row = _setting_row(session, SYSTEM_COMPANY_ID, "system")
         value = _json_value(row.value, {}) if row else {}
         return _merge_dict(defaults, value if isinstance(value, dict) else {})
 
@@ -1318,12 +1348,12 @@ def get_system_settings(defaults: dict) -> dict:
 def save_system_settings(settings: dict) -> None:
     with db_session() as session:
         encoded = json.dumps(settings, ensure_ascii=False)
-        row = session.get(AppSetting, "system")
+        row = _setting_row(session, SYSTEM_COMPANY_ID, "system")
         if row:
             row.value = encoded
             row.updated_at = datetime.now(timezone.utc)
         else:
-            session.add(AppSetting(key="system", value=encoded))
+            session.add(AppSetting(company_id=SYSTEM_COMPANY_ID, key="system", value=encoded))
 
 
 def insert_audit_log(actor_id: Optional[int], actor_username: str, action: str, target_type: str, target_id: str, detail: str, ip: str) -> None:
@@ -1476,6 +1506,72 @@ def company_dict(row: Optional[Company]) -> Optional[dict]:
         "note": row.note or "",
         "created_at": row.created_at.isoformat() if row.created_at else None,
     }
+
+
+def _company_or_default(session, company_id: Optional[int]) -> int:
+    """把 None 解析成默认公司 id。
+
+    系统内部调用（初始化、播种、迁移、后台线程）不传公司时落到默认公司，
+    与「只有一家公司」时期的既有数据保持一致。
+    """
+    if company_id is not None:
+        return int(company_id)
+    row = session.scalars(select(Company).where(Company.code == DEFAULT_COMPANY_CODE)).first()
+    return int(row.id) if row else 1
+
+
+def _setting_row(session, company_id: int, key: str):
+    return session.get(AppSetting, (company_id, key))
+
+
+def _ensure_app_settings_schema() -> None:
+    """把 app_settings 从「单主键 key」升级为「复合主键 (company_id, key)」。
+
+    create_all 不会改已有表的主键，SQLite 也不支持原地修改主键，只能重建表。
+    幂等：已经是复合主键时直接返回。生产环境由 Alembic 迁移负责，这里是本地
+    与测试库的兜底（生产设置 TEMUBOX_AUTO_CREATE_TABLES=0 时不会走到）。
+    """
+    with engine.begin() as connection:
+        inspector = sa_inspect(connection)
+        if "app_settings" not in inspector.get_table_names():
+            return
+        columns = [c["name"] for c in inspector.get_columns("app_settings")]
+        primary_key = list(inspector.get_pk_constraint("app_settings").get("constrained_columns") or [])
+        if "company_id" in columns and primary_key == ["company_id", "key"]:
+            return
+        company_id = 1
+        if "companies" in inspector.get_table_names():
+            row = connection.execute(
+                text("SELECT id FROM companies WHERE code = :code"), {"code": DEFAULT_COMPANY_CODE}
+            ).fetchone()
+            if row:
+                company_id = int(row[0])
+        connection.execute(text("ALTER TABLE app_settings RENAME TO app_settings_legacy"))
+        connection.execute(text(
+            "CREATE TABLE app_settings ("
+            "company_id INTEGER NOT NULL DEFAULT 1, "
+            "key VARCHAR(120) NOT NULL, "
+            "value TEXT NOT NULL, "
+            "updated_at DATETIME, "
+            "PRIMARY KEY (company_id, key))"
+        ))
+        if "company_id" in columns:
+            connection.execute(text(
+                "INSERT INTO app_settings (company_id, key, value, updated_at) "
+                "SELECT company_id, key, value, updated_at FROM app_settings_legacy"
+            ))
+        else:
+            # system 是全局运维配置，挂 company_id=0；其余归默认公司
+            connection.execute(
+                text(
+                    "INSERT INTO app_settings (company_id, key, value, updated_at) "
+                    "SELECT CASE WHEN key = 'system' THEN :sys ELSE :cid END, key, value, updated_at "
+                    "FROM app_settings_legacy"
+                ),
+                {"sys": SYSTEM_COMPANY_ID, "cid": company_id},
+            )
+        connection.execute(text("DROP TABLE app_settings_legacy"))
+        logger.info("已把 app_settings 升级为 (company_id, key) 复合主键")
 
 
 def ensure_default_company() -> int:
@@ -2414,9 +2510,9 @@ if os.environ.get("TEMUBOX_SKIP_DB_INIT") != "1":
 
 
 def get_flag(key: str) -> bool:
-    """读取布尔标记（存于 app_settings，值为 JSON true/false）。"""
+    """读取布尔标记（存于 app_settings，值为 JSON true/false）。系统级，不分公司。"""
     with db_session() as session:
-        row = session.get(AppSetting, key)
+        row = _setting_row(session, SYSTEM_COMPANY_ID, key)
         if not row:
             return False
         try:
@@ -2428,13 +2524,13 @@ def get_flag(key: str) -> bool:
 def set_flag(key: str, value: bool = True) -> None:
     """写入布尔标记。用于记录「一次性初始化是否已完成」这类状态。"""
     with db_session() as session:
-        row = session.get(AppSetting, key)
+        row = _setting_row(session, SYSTEM_COMPANY_ID, key)
         encoded = json.dumps(bool(value))
         if row:
             row.value = encoded
             row.updated_at = datetime.now(timezone.utc)
         else:
-            session.add(AppSetting(key=key, value=encoded))
+            session.add(AppSetting(company_id=SYSTEM_COMPANY_ID, key=key, value=encoded))
 
 def list_product_create_logs(
     user_id: int,

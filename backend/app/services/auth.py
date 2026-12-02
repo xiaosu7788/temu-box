@@ -8,10 +8,10 @@ import secrets
 import time
 from typing import Optional
 
-from fastapi import HTTPException, Request
+from fastapi import Depends, HTTPException, Request
 
 from app.config import AUTH_SECRET, SESSION_COOKIE_NAME, SESSION_MAX_AGE
-from app.database import get_user, get_user_by_username
+from app.database import get_company, get_user, get_user_by_username
 from app.services import permissions
 
 PASSWORD_ITERATIONS = 600_000
@@ -84,6 +84,39 @@ def current_user(request: Request) -> dict:
     if not user or user["status"] != "approved":
         raise HTTPException(status_code=401, detail="请先登录")
     return user
+
+
+# 管理员切换公司视角用的请求头；普通用户带这个头会被忽略（以自己绑定的公司为准）
+COMPANY_HEADER = "X-Company-Id"
+
+
+def company_scope(request: Request, user: dict = Depends(current_user)) -> Optional[int]:
+    """本次请求的数据域公司 id。
+
+    - 普通用户：强制等于自己绑定的公司，忽略任何客户端参数（防越权）
+    - 管理员：可用 `X-Company-Id` 切到别的公司；不传则用自己绑定的公司
+    - 普通用户未绑定公司：403，让「没有数据域」这件事显式暴露，而不是返回空列表
+
+    返回 None 仅出现在「管理员且自己也没绑定公司」的极端情况，表示不限制。
+    """
+    own = user.get("company_id")
+    if user.get("role") != "admin":
+        if not own:
+            raise HTTPException(status_code=403, detail="账号未分配公司，请联系管理员")
+        return int(own)
+    raw = (request.headers.get(COMPANY_HEADER) or "").strip()
+    if raw:
+        try:
+            target = int(raw)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="公司参数无效") from exc
+        company = get_company(target)
+        if not company:
+            raise HTTPException(status_code=404, detail="公司不存在")
+        if company["status"] != "active":
+            raise HTTPException(status_code=403, detail="该公司已停用")
+        return target
+    return int(own) if own else None
 
 
 def admin_user(request: Request) -> dict:

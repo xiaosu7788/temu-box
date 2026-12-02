@@ -24,8 +24,10 @@ import RegionPicker from './components/RegionPicker.vue'
 import CategoryPicker from './components/CategoryPicker.vue'
 import AdminLayout from './components/AdminLayout.vue'
 import CommandPalette, { type CommandItem } from './components/CommandPalette.vue'
+import CompanySwitcher from './components/CompanySwitcher.vue'
 import FloatingTaskCenter from './components/FloatingTaskCenter.vue'
 import { selectedCategoryCode, selectedRegionCode } from './regionState'
+import { clearActiveCompany } from './companyState'
 import { applyStoreFeature, storeFeatureEnabled } from './storeState'
 
 const route = useRoute()
@@ -185,6 +187,8 @@ async function signOut() {
   user.value = null
   applyPermissions(null)
   applyStoreFeature(null)
+  // 清掉公司视角，避免下一个登录的账号继承上一个人的数据域
+  clearActiveCompany()
   router.replace('/orders')
 }
 
@@ -289,6 +293,7 @@ onBeforeUnmount(() => {
           <strong class="breadcrumb-current">{{ pageTitle }}</strong>
         </nav>
         <div class="admin-topbar-actions">
+          <CompanySwitcher />
           <RegionPicker v-if="showRegionPicker" v-model="selectedRegionCode" compact />
           <CategoryPicker v-if="showRegionPicker" v-model="selectedCategoryCode" compact filter-by-region />
           <div id="store-topbar-target" class="store-topbar-target"></div>

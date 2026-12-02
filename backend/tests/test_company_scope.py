@@ -1,0 +1,139 @@
+"""公司数据域隔离：品类 / 区域 / 成本参数按公司互不可见。"""
+
+from __future__ import annotations
+
+from typing import Optional
+
+from fastapi.testclient import TestClient
+
+from app.database import create_company, create_user, get_settings, save_settings
+from app.main import app
+from app.services.auth import hash_password
+from app.services.categories import create_category, list_categories
+from app.services.regions import create_region, list_regions
+
+PASSWORD = "UserPass12345"
+
+
+def _login(client: TestClient, username: str, password: str = PASSWORD) -> None:
+    response = client.post("/api/auth/login", json={"username": username, "password": password})
+    assert response.status_code == 200, response.text
+
+
+def _make_company_user(code: str, name: str, *, with_category: bool = False) -> tuple[dict, dict]:
+    """建一家公司 + 一个绑定该公司的已审核普通用户（品类权限给全，只看公司隔离）。"""
+    company = create_company(code, name)
+    if with_category:
+        create_category({"code": "A", "name": f"{name} 品类A"}, company_id=company["id"])
+    user = create_user(
+        f"user_{code}",
+        hash_password(PASSWORD),
+        display_name=name,
+        status="approved",
+        company_id=company["id"],
+        categories=["*"],
+    )
+    return company, user
+
+
+def test_categories_are_company_scoped():
+    alpha, alpha_user = _make_company_user("alpha", "Alpha 公司")
+    beta, beta_user = _make_company_user("beta", "Beta 公司")
+
+    create_category({"code": "A", "name": "Alpha 品类A"}, company_id=alpha["id"])
+    create_category({"code": "A", "name": "Beta 品类A"}, company_id=beta["id"])
+
+    alpha_items = list_categories(include_disabled=True, company_id=alpha["id"])
+    beta_items = list_categories(include_disabled=True, company_id=beta["id"])
+    assert [c["name"] for c in alpha_items] == ["Alpha 品类A"]
+    assert [c["name"] for c in beta_items] == ["Beta 品类A"]
+    # 同名 code 分属不同公司，id 不同
+    assert alpha_items[0]["id"] != beta_items[0]["id"]
+
+    # 用户端接口：各看各的，且带别人的公司头也不生效
+    with TestClient(app) as client:
+        _login(client, alpha_user["username"])
+        payload = client.get("/api/categories", headers={"X-Company-Id": str(beta["id"])})
+        assert payload.status_code == 200
+        assert [c["name"] for c in payload.json()["items"]] == ["Alpha 品类A"]
+
+
+def test_regions_are_company_scoped():
+    alpha, alpha_user = _make_company_user("ralpha", "RAlpha", with_category=True)
+    beta, _ = _make_company_user("rbeta", "RBeta", with_category=True)
+
+    create_region({"code": "US", "name": "Alpha 美国区", "currency": "USD"}, company_id=alpha["id"])
+    create_region({"code": "US", "name": "Beta 美国区", "currency": "USD"}, company_id=beta["id"])
+
+    assert [r["name"] for r in list_regions(company_id=alpha["id"])] == ["Alpha 美国区"]
+    assert [r["name"] for r in list_regions(company_id=beta["id"])] == ["Beta 美国区"]
+
+    with TestClient(app) as client:
+        _login(client, alpha_user["username"])
+        items = client.get("/api/regions").json()["items"]
+        assert [r["name"] for r in items] == ["Alpha 美国区"]
+
+
+def test_admin_can_switch_company_view():
+    alpha, _ = _make_company_user("salpha", "SAlpha", with_category=True)
+    beta, _ = _make_company_user("sbeta", "SBeta", with_category=True)
+    # 管理员绑定 alpha，默认视角就是 alpha，可切到 beta
+    create_user(
+        "scope_admin",
+        hash_password("AdminPass12345"),
+        role="admin",
+        status="approved",
+        company_id=alpha["id"],
+    )
+
+    with TestClient(app) as client:
+        _login(client, "scope_admin", "AdminPass12345")
+        own = client.get("/api/admin/categories").json()["items"]
+        assert [c["name"] for c in own] == ["SAlpha 品类A"]  # 管理员默认看自己公司
+
+        switched = client.get("/api/admin/categories", headers={"X-Company-Id": str(beta["id"])})
+        assert switched.status_code == 200
+        assert [c["name"] for c in switched.json()["items"]] == ["SBeta 品类A"]
+
+
+def test_settings_are_company_scoped():
+    alpha, alpha_user = _make_company_user("setalpha", "SetAlpha", with_category=True)
+    beta, beta_user = _make_company_user("setbeta", "SetBeta", with_category=True)
+    create_region({"code": "US", "name": "SetAlpha 美国区", "currency": "USD"}, company_id=alpha["id"])
+    create_region({"code": "US", "name": "SetBeta 美国区", "currency": "USD"}, company_id=beta["id"])
+
+    # app_settings（成本参数模板 / SKC 规则）按公司隔离
+    save_settings({"order": {"operation_fee": 11.5}}, company_id=alpha["id"])
+    save_settings({"order": {"operation_fee": 22.5}}, company_id=beta["id"])
+    assert get_settings(alpha["id"])["order"]["operation_fee"] == 11.5
+    assert get_settings(beta["id"])["order"]["operation_fee"] == 22.5
+
+    # region_configs（区域 × 品类的实际成本参数）按公司隔离
+    from app.services.regions import get_region_profile, update_region
+
+    alpha_profile = get_region_profile("US", company_id=alpha["id"])
+    alpha_settings = {
+        **alpha_profile["settings"],
+        "order": {**alpha_profile["settings"]["order"], "operation_fee": 13.5},
+    }
+    update_region("US", {**alpha_profile, "settings": alpha_settings}, company_id=alpha["id"])
+    assert get_region_profile("US", company_id=alpha["id"])["settings"]["order"]["operation_fee"] == 13.5
+    assert get_region_profile("US", company_id=beta["id"])["settings"]["order"]["operation_fee"] != 13.5
+
+    # 用户端接口取到的是本公司参数
+    with TestClient(app) as client:
+        _login(client, alpha_user["username"])
+        alpha_view = client.get("/api/settings")
+        assert alpha_view.status_code == 200
+        assert alpha_view.json()["order"]["operation_fee"] == 13.5
+
+        _login(client, beta_user["username"])
+        beta_view = client.get("/api/settings")
+        assert beta_view.status_code == 200
+        assert beta_view.json()["order"]["operation_fee"] != 13.5
+
+
+def test_new_user_defaults_to_default_company():
+    """新账号（含注册申请）默认归到默认公司，与升级前老账号一致。"""
+    user = create_user("fresh_user", hash_password(PASSWORD), status="approved")
+    assert user["company_id"] is not None

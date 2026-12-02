@@ -18,6 +18,7 @@ declare module 'vue' {
     CategoryPicker: typeof import('./src/components/CategoryPicker.vue')['default']
     ColorPicker: typeof import('./src/components/ColorPicker.vue')['default']
     CommandPalette: typeof import('./src/components/CommandPalette.vue')['default']
+    CompanySwitcher: typeof import('./src/components/CompanySwitcher.vue')['default']
     CopyableText: typeof import('./src/components/CopyableText.vue')['default']
     CostRules: typeof import('./src/components/CostRules.vue')['default']
     ElAlert: typeof import('element-plus/es')['ElAlert']

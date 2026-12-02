@@ -15,7 +15,7 @@ from typing import Optional
 
 from sqlalchemy import select
 
-from app.database import Category, Region, RegionConfig, SessionLocal, get_activity_skc_rules
+from app.database import Category, Region, RegionConfig, SessionLocal, _company_or_default, get_activity_skc_rules
 from app.services.activity import normalize_parse_config
 
 CATEGORY_CODE_RE = re.compile(r"^[A-Z][A-Z0-9_-]{0,15}$")
@@ -148,6 +148,7 @@ def _category_dict(row: Category) -> dict:
     template = TEMPLATE_TYPES.get(row.template_type, TEMPLATE_TYPES["set_based"])
     return {
         "id": row.id,
+        "company_id": int(row.company_id or 0),
         "code": row.code,
         "name": row.name,
         "template_type": row.template_type,
@@ -193,11 +194,16 @@ def category_defaults(template_type: str, set_types=None) -> dict:
     }
 
 
-def list_categories(include_disabled: bool = False, region_code: Optional[str] = None) -> list[dict]:
-    """品类列表；region_code 提供时只返回对该区域开放的品类（NULL = 全部开放）。"""
+def list_categories(include_disabled: bool = False, region_code: Optional[str] = None, company_id: Optional[int] = None) -> list[dict]:
+    """品类列表；region_code 提供时只返回对该区域开放的品类（NULL = 全部开放）。
+
+    company_id 为 None 时按默认公司处理：系统内部调用（播种、任务执行）与
+    「只有一家公司」时期的行为保持一致。
+    """
     normalized_region = (region_code or "").strip().upper()
     with SessionLocal() as session:
-        statement = select(Category)
+        cid = _company_or_default(session, company_id)
+        statement = select(Category).where(Category.company_id == cid)
         if not include_disabled:
             statement = statement.where(Category.enabled.is_(True))
         rows = session.scalars(statement.order_by(Category.sort_order, Category.id)).all()
@@ -207,20 +213,28 @@ def list_categories(include_disabled: bool = False, region_code: Optional[str] =
     return items
 
 
-def default_category_id() -> int:
+def default_category_id(company_id: Optional[int] = None) -> int:
     with SessionLocal() as session:
-        row = session.scalar(select(Category).where(Category.is_default.is_(True)).order_by(Category.sort_order, Category.id))
+        cid = _company_or_default(session, company_id)
+        row = session.scalar(
+            select(Category)
+            .where(Category.company_id == cid, Category.is_default.is_(True))
+            .order_by(Category.sort_order, Category.id)
+        )
         if not row:
-            row = session.scalar(select(Category).order_by(Category.sort_order, Category.id))
+            row = session.scalar(
+                select(Category).where(Category.company_id == cid).order_by(Category.sort_order, Category.id)
+            )
         if not row:
             raise ValueError("系统中没有可用品类")
         return row.id
 
 
-def get_category(code: Optional[str] = None, include_disabled: bool = False) -> dict:
+def get_category(code: Optional[str] = None, include_disabled: bool = False, company_id: Optional[int] = None) -> dict:
     normalized = (code or "").strip().upper()
     with SessionLocal() as session:
-        statement = select(Category)
+        cid = _company_or_default(session, company_id)
+        statement = select(Category).where(Category.company_id == cid)
         if normalized:
             statement = statement.where(Category.code == normalized)
         else:
@@ -229,7 +243,7 @@ def get_category(code: Optional[str] = None, include_disabled: bool = False) -> 
             statement = statement.where(Category.enabled.is_(True))
         row = session.scalar(statement.order_by(Category.sort_order, Category.id))
         if not row and not normalized:
-            fallback = select(Category)
+            fallback = select(Category).where(Category.company_id == cid)
             if not include_disabled:
                 fallback = fallback.where(Category.enabled.is_(True))
             row = session.scalar(fallback.order_by(Category.sort_order, Category.id))
@@ -238,12 +252,14 @@ def get_category(code: Optional[str] = None, include_disabled: bool = False) -> 
         return _category_dict(row)
 
 
-def get_category_by_id(category_id: Optional[int]) -> dict:
+def get_category_by_id(category_id: Optional[int], company_id: Optional[int] = None) -> dict:
     if category_id is None:
-        return get_category()
+        return get_category(company_id=company_id)
     with SessionLocal() as session:
+        cid = _company_or_default(session, company_id)
         row = session.get(Category, category_id)
-        if not row:
+        # 取到后再比对归属：不一致一律当作不存在，避免泄露「别家公司有这个 id」
+        if not row or int(row.company_id or 0) != int(cid):
             raise ValueError("品类不存在")
         return _category_dict(row)
 
@@ -258,7 +274,10 @@ def category_skc_rules(category: dict) -> dict:
     """读取品类的默认 SKC 识别规则（容错：异常数据回落到品类默认规则）。"""
     allowed = category_allowed_pieces(category)
     try:
-        rules = normalize_parse_config(get_activity_skc_rules(category["code"]), allowed_pieces=allowed)
+        rules = normalize_parse_config(
+            get_activity_skc_rules(category["code"], category.get("company_id")),
+            allowed_pieces=allowed,
+        )
     except (ValueError, TypeError):
         rules = None
     if rules is None:
@@ -266,16 +285,53 @@ def category_skc_rules(category: dict) -> dict:
     return rules
 
 
-def _seed_region_configs(session, category: dict, config: dict) -> None:
-    """为所有区域生成该品类的 order/activity 配置。"""
-    for region in session.scalars(select(Region)).all():
+def _seed_region_configs(session, category: dict, config: dict, company_id: int) -> None:
+    """为该公司下的所有区域生成该品类的 order/activity 配置。
+
+    只播种本公司区域：区域是按公司自定义的，别家公司的区域与这个品类无关。
+    先建品类、后加区域时不会自动补，需要走 `backfill_region_configs()`。
+    """
+    for region in session.scalars(select(Region).where(Region.company_id == company_id)).all():
         session.add_all([
-            RegionConfig(region_id=region.id, category_id=category["id"], module="order", strategy="standard_order_v1", config_json=json.dumps(config["order"], ensure_ascii=False), version=1),
-            RegionConfig(region_id=region.id, category_id=category["id"], module="activity", strategy="standard_activity_v1", config_json=json.dumps(config["activity"], ensure_ascii=False), version=1),
+            RegionConfig(company_id=company_id, region_id=region.id, category_id=category["id"], module="order", strategy="standard_order_v1", config_json=json.dumps(config["order"], ensure_ascii=False), version=1),
+            RegionConfig(company_id=company_id, region_id=region.id, category_id=category["id"], module="activity", strategy="standard_activity_v1", config_json=json.dumps(config["activity"], ensure_ascii=False), version=1),
         ])
 
 
-def create_category(payload: dict, updated_by: Optional[int] = None) -> dict:
+def backfill_region_configs(company_id: Optional[int] = None) -> dict:
+    """给该公司所有「区域 × 品类」组合补齐缺失的 order/activity 配置。
+
+    用于「先建品类、后加区域」或历史数据不完整的情况；幂等，只补缺的行。
+    """
+    with SessionLocal.begin() as session:
+        cid = _company_or_default(session, company_id)
+        regions = session.scalars(select(Region).where(Region.company_id == cid)).all()
+        categories = session.scalars(select(Category).where(Category.company_id == cid)).all()
+        existing = {
+            (row.region_id, row.category_id, row.module)
+            for row in session.scalars(select(RegionConfig).where(RegionConfig.company_id == cid)).all()
+        }
+        created = 0
+        for category in categories:
+            config = category_defaults(category.template_type, _decode_set_types(category))
+            for region in regions:
+                for module, strategy in (("order", "standard_order_v1"), ("activity", "standard_activity_v1")):
+                    if (region.id, category.id, module) in existing:
+                        continue
+                    session.add(RegionConfig(
+                        company_id=cid,
+                        region_id=region.id,
+                        category_id=category.id,
+                        module=module,
+                        strategy=strategy,
+                        config_json=json.dumps(config[module], ensure_ascii=False),
+                        version=1,
+                    ))
+                    created += 1
+        return {"created": created, "regions": len(regions), "categories": len(categories)}
+
+
+def create_category(payload: dict, updated_by: Optional[int] = None, company_id: Optional[int] = None) -> dict:
     code = str(payload.get("code", "")).strip().upper()
     name = str(payload.get("name", "")).strip()
     template_type = str(payload.get("template_type", "set_based")).strip()
@@ -288,17 +344,18 @@ def create_category(payload: dict, updated_by: Optional[int] = None) -> dict:
     set_types = normalize_set_types(payload.get("set_types")) if template_type == "custom_set" else []
     allowed_regions = _normalize_allowed_regions(payload.get("allowed_regions"))
     with SessionLocal.begin() as session:
-        if session.scalar(select(Category).where(Category.code == code)):
+        cid = _company_or_default(session, company_id)
+        if session.scalar(select(Category).where(Category.company_id == cid, Category.code == code)):
             raise ValueError("品类代码已存在")
-        category = Category(code=code, name=name, template_type=template_type, set_types=json.dumps(set_types) if set_types else None, allowed_regions=json.dumps(allowed_regions) if allowed_regions else None, inventory_category=_normalize_inventory_category(payload.get("inventory_category")), enabled=True, is_default=False, sort_order=int(payload.get("sort_order", 100)))
+        category = Category(company_id=cid, code=code, name=name, template_type=template_type, set_types=json.dumps(set_types) if set_types else None, allowed_regions=json.dumps(allowed_regions) if allowed_regions else None, inventory_category=_normalize_inventory_category(payload.get("inventory_category")), enabled=True, is_default=False, sort_order=int(payload.get("sort_order", 100)))
         session.add(category)
         session.flush()
         result = _category_dict(category)
-        _seed_region_configs(session, result, category_defaults(template_type, set_types))
+        _seed_region_configs(session, result, category_defaults(template_type, set_types), cid)
     return result
 
 
-def update_category(code: str, payload: dict, updated_by: Optional[int] = None) -> dict:
+def update_category(code: str, payload: dict, updated_by: Optional[int] = None, company_id: Optional[int] = None) -> dict:
     normalized = code.strip().upper()
     name = str(payload.get("name", "")).strip()
     template_type = str(payload.get("template_type", "set_based")).strip()
@@ -313,7 +370,8 @@ def update_category(code: str, payload: dict, updated_by: Optional[int] = None) 
     if make_default and not enabled:
         raise ValueError("默认品类不能停用")
     with SessionLocal.begin() as session:
-        category = session.scalar(select(Category).where(Category.code == normalized))
+        cid = _company_or_default(session, company_id)
+        category = session.scalar(select(Category).where(Category.company_id == cid, Category.code == normalized))
         if not category:
             raise ValueError("品类不存在")
         if category.template_type != template_type:
@@ -321,7 +379,7 @@ def update_category(code: str, payload: dict, updated_by: Optional[int] = None) 
         if category.is_default and not enabled:
             raise ValueError("默认品类不能停用")
         if make_default:
-            for row in session.scalars(select(Category).where(Category.is_default.is_(True))).all():
+            for row in session.scalars(select(Category).where(Category.company_id == cid, Category.is_default.is_(True))).all():
                 row.is_default = False
         category.name = name
         category.template_type = template_type
@@ -334,15 +392,16 @@ def update_category(code: str, payload: dict, updated_by: Optional[int] = None) 
         category.updated_at = datetime.now(timezone.utc)
         result = _category_dict(category)
         # 品类首次创建时已种子配置；兼容历史数据缺失配置行的情况
-        if not session.scalars(select(RegionConfig.id).where(RegionConfig.category_id == category.id).limit(1)).first():
-            _seed_region_configs(session, result, category_defaults(template_type, set_types))
+        if not session.scalars(select(RegionConfig.id).where(RegionConfig.company_id == cid, RegionConfig.category_id == category.id).limit(1)).first():
+            _seed_region_configs(session, result, category_defaults(template_type, set_types), cid)
     return result
 
 
-def delete_category(code: str) -> None:
+def delete_category(code: str, company_id: Optional[int] = None) -> None:
     normalized = code.strip().upper()
     with SessionLocal.begin() as session:
-        category = session.scalar(select(Category).where(Category.code == normalized))
+        cid = _company_or_default(session, company_id)
+        category = session.scalar(select(Category).where(Category.company_id == cid, Category.code == normalized))
         if not category:
             raise ValueError("品类不存在")
         if category.is_default:
