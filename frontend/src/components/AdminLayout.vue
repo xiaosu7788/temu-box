@@ -8,7 +8,8 @@
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { canAdminModule, firstAllowedPath } from '../permissions'
+import { canAdminModule, firstAllowedPath, isAdminUser } from '../permissions'
+import { activeCompanyLabel, companies, isSwitched } from '../companyState'
 import {
   ArrowDown,
   ArrowLeft,
@@ -266,6 +267,10 @@ onBeforeUnmount(() => {
               <el-icon class="breadcrumb-sep"><ArrowRight /></el-icon>
             </template>
             <strong class="breadcrumb-current">{{ currentLeaf?.label || pageTitle }}</strong>
+            <!-- 数据域提示：本页所有业务配置与数据都属于这家公司 -->
+            <span v-if="isAdminUser && companies.length > 1" class="breadcrumb-company" :class="{ 'is-switched': isSwitched }">
+              {{ activeCompanyLabel }}
+            </span>
           </nav>
 
           <div class="admin-topbar-actions">

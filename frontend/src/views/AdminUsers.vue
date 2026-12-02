@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { ArrowDown, Check, CloseBold, Delete, EditPen, MoreFilled, Refresh, Search, Select, Shop, User as UserIcon, WarningFilled } from '@element-plus/icons-vue'
+import { ArrowDown, Check, CloseBold, Delete, EditPen, MoreFilled, OfficeBuilding, Refresh, Search, Select, Shop, User as UserIcon, WarningFilled } from '@element-plus/icons-vue'
 import {
   bulkDeleteAdminUsers,
   bulkUpdateAdminUsers,
@@ -41,6 +41,11 @@ const categoryOptions = ref<Array<{ code: string; name: string }>>([])
 const companyOptions = ref<Company[]>([])
 
 const editForm = reactive({ username: '', display_name: '', note: '', password: '', company_id: null as number | null })
+// 换绑公司：独立的轻量弹窗，避免和「编辑资料」混在一起（数据域属于权限范畴）
+const companyDialogVisible = ref(false)
+const companyTarget = ref<User | null>(null)
+const companySaving = ref(false)
+const companyForm = reactive({ company_id: null as number | null })
 const bulkForm = reactive({ setDisplayName: false, display_name: '', setNote: false, note: '', setCompany: false, company_id: null as number | null })
 const selectedIds = computed(() => selectedUsers.value.filter((user) => user.role !== 'admin').map((user) => user.id))
 const canBulkEdit = computed(() => bulkForm.setDisplayName || bulkForm.setNote || bulkForm.setCompany)
@@ -248,6 +253,34 @@ function openEdit(user: User) {
   editDialogVisible.value = true
 }
 
+/** 换绑公司：数据域变更，单独一个弹窗 */
+function openCompany(user: User) {
+  companyTarget.value = user
+  companyForm.company_id = user.company_id ?? null
+  companyDialogVisible.value = true
+}
+
+async function saveCompany() {
+  if (!companyTarget.value) return
+  if (!companyForm.company_id) {
+    notifyError(new Error('请选择要绑定到哪家公司'))
+    return
+  }
+  companySaving.value = true
+  try {
+    const updated = await updateAdminUser(companyTarget.value.id, { company_id: companyForm.company_id })
+    const idx = users.value.findIndex((u) => u.id === updated.id)
+    if (idx >= 0) users.value[idx] = { ...users.value[idx], ...updated }
+    companyDialogVisible.value = false
+    companyTarget.value = null
+    notifySuccess(`已把 ${updated.username} 绑定到「${updated.company_name || ''}」`)
+  } catch (error) {
+    notifyError(error)
+  } finally {
+    companySaving.value = false
+  }
+}
+
 async function saveUser() {
   if (!editing.value) return
   saving.value = true
@@ -293,6 +326,7 @@ async function removeUser(user: User) {
 
 function handleRowCommand(command: string, user: User) {
   if (command === 'edit') openEdit(user)
+  if (command === 'company') openCompany(user)
   if (command === 'delete') void removeUser(user)
 }
 
@@ -525,6 +559,7 @@ onMounted(() => {
                 <template #dropdown>
                   <el-dropdown-menu>
                     <el-dropdown-item command="edit" :icon="EditPen">编辑资料</el-dropdown-item>
+                    <el-dropdown-item command="company" :icon="OfficeBuilding">换绑公司</el-dropdown-item>
                     <el-dropdown-item command="delete" :icon="Delete" divided>删除用户</el-dropdown-item>
                   </el-dropdown-menu>
                 </template>
@@ -568,6 +603,32 @@ onMounted(() => {
       <template #footer>
         <el-button @click="editDialogVisible = false">取消</el-button>
         <el-button type="primary" :loading="saving" :disabled="editForm.username.trim().length < 3 || (!!editForm.password && editForm.password.length < 8)" @click="saveUser">保存</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="companyDialogVisible" title="换绑公司" width="min(460px, calc(100vw - 32px))" :close-on-click-modal="false" destroy-on-close>
+      <p class="bulk-summary">
+        把 <strong>{{ companyTarget?.username }}</strong> 绑定到哪家公司？
+        换绑后该账号只能看到新公司的品类、区域、成本参数与库存。
+      </p>
+      <el-form label-position="top">
+        <el-form-item label="所属公司">
+          <el-select v-model="companyForm.company_id" placeholder="选择公司" style="width: 100%">
+            <el-option
+              v-for="item in companyOptions"
+              :key="item.id"
+              :label="item.status === 'active' ? item.name : `${item.name}（已停用）`"
+              :value="item.id"
+              :disabled="item.status !== 'active'"
+            />
+          </el-select>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="companyDialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="companySaving" :disabled="!companyForm.company_id" @click="saveCompany">
+          保存绑定
+        </el-button>
       </template>
     </el-dialog>
 

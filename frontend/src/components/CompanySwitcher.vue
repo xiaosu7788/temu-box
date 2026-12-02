@@ -5,31 +5,20 @@
  * 管理员可以切到任意公司查看/操作那家公司的数据；普通用户看不到这个入口——
  * 他们的数据域恒等于自己绑定的公司，后端也会忽略他们带的 `X-Company-Id`。
  */
-import { computed, onMounted, ref } from 'vue'
+import { onMounted } from 'vue'
 import { OfficeBuilding } from '@element-plus/icons-vue'
-import { getCompanies } from '../api'
-import type { Company } from '../api'
-import { activeCompanyId, setActiveCompany } from '../companyState'
+import {
+  activeCompanyId,
+  activeCompanyLabel,
+  companies,
+  isSwitched,
+  loadCompanies,
+  setActiveCompany,
+} from '../companyState'
 import { isAdminUser } from '../permissions'
 
-const companies = ref<Company[]>([])
-const loading = ref(false)
-
-const currentName = computed(() => {
-  if (!activeCompanyId.value) return '我的公司'
-  return companies.value.find((item) => item.id === activeCompanyId.value)?.name || '我的公司'
-})
-
-onMounted(async () => {
-  if (!isAdminUser.value) return
-  loading.value = true
-  try {
-    companies.value = await getCompanies()
-  } catch {
-    companies.value = []
-  } finally {
-    loading.value = false
-  }
+onMounted(() => {
+  if (isAdminUser.value) void loadCompanies()
 })
 
 function change(value: number | 0) {
@@ -41,13 +30,14 @@ function change(value: number | 0) {
 
 <template>
   <el-dropdown v-if="isAdminUser && companies.length > 1" trigger="click" @command="change">
-    <button class="company-switch" type="button" :title="`当前视角：${currentName}`">
+    <button class="company-switch" :class="{ 'is-switched': isSwitched }" type="button" title="切换公司视角：切换后看到的是该公司的品类、区域、成本参数与库存">
       <el-icon><OfficeBuilding /></el-icon>
-      <span class="company-switch__name">{{ currentName }}</span>
-      <span v-if="activeCompanyId" class="company-switch__flag">切换中</span>
+      <span class="company-switch__name">{{ activeCompanyLabel }}</span>
+      <span v-if="isSwitched" class="company-switch__flag">切换中</span>
     </button>
     <template #dropdown>
       <el-dropdown-menu>
+        <el-dropdown-item disabled class="company-switch__title">切换公司视角</el-dropdown-item>
         <el-dropdown-item :command="0">
           我的公司
         </el-dropdown-item>
@@ -73,7 +63,7 @@ function change(value: number | 0) {
   border-radius: 8px;
   cursor: pointer;
   font-size: 13px;
-  transition: border-color .15s ease, color .15s ease;
+  transition: border-color .15s ease, color .15s ease, background .15s ease;
 }
 
 .company-switch:hover {
@@ -81,8 +71,15 @@ function change(value: number | 0) {
   border-color: #c7d7f5;
 }
 
+/* 切到别家公司时给个明显的底色，避免「以为在改自己的数据」 */
+.company-switch.is-switched {
+  color: #8a4b00;
+  background: #fff7e6;
+  border-color: #f5c77e;
+}
+
 .company-switch__name {
-  max-width: 120px;
+  max-width: 140px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -90,13 +87,18 @@ function change(value: number | 0) {
 
 .company-switch__flag {
   padding: 0 5px;
-  color: var(--primary);
-  background: #eef3ff;
+  color: #8a4b00;
+  background: #ffe9bf;
   border-radius: 4px;
   font-size: 11px;
 }
 
 .company-switch__off {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.company-switch__title {
   color: var(--text-muted);
   font-size: 12px;
 }

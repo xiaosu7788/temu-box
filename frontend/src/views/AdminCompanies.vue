@@ -132,7 +132,7 @@ onMounted(load)
     <section class="section-band">
       <AdminPageHeader
         title="公司管理"
-        description="公司是数据域：用户绑定公司后只能访问该公司的业务数据。每个账号只能属于一家公司，需切换时在这里改绑定。"
+        description="公司是数据域：账号绑定公司后只能访问这家公司的业务配置与数据。一个账号只属于一家公司，换绑请到用户管理。"
       >
         <template #actions>
           <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
@@ -144,8 +144,8 @@ onMounted(load)
         type="info"
         :closable="false"
         show-icon
-        title="当前阶段只建立了「公司 + 用户归属」"
-        description="品类、区域、成本参数、库存等业务数据仍为全局共享，按公司隔离会在后续版本启用。现在建好公司并绑定用户不会影响任何现有业务。"
+        title="业务配置不需要单独「绑定」：它属于创建时所在的公司"
+        description="切到某家公司的视角后，在「品类管理 / 区域设置 / 成本参数 / 活动设置 / 库存管理」里新建的东西就属于这家公司；列表也只显示这家公司的。切换视角用顶栏左上角（面包屑旁）的公司按钮。"
         style="margin-bottom: 16px"
       />
 
@@ -178,14 +178,22 @@ onMounted(load)
           <template #default="scope">
             <div class="admin-row-actions">
               <el-button link type="primary" :icon="Edit" @click="openEdit(scope.row)">编辑</el-button>
-              <el-button
-                link
-                type="primary"
-                :disabled="scope.row.code === DEFAULT_CODE"
-                @click="toggleStatus(scope.row)"
+              <el-tooltip
+                :disabled="scope.row.code !== DEFAULT_CODE"
+                content="默认公司承载升级前的全部历史数据，停用会让老账号无法访问"
+                placement="top"
               >
-                {{ scope.row.status === 'active' ? '停用' : '启用' }}
-              </el-button>
+                <span>
+                  <el-button
+                    link
+                    type="primary"
+                    :disabled="scope.row.code === DEFAULT_CODE"
+                    @click="toggleStatus(scope.row)"
+                  >
+                    {{ scope.row.status === 'active' ? '停用' : '启用' }}
+                  </el-button>
+                </span>
+              </el-tooltip>
               <el-button
                 link
                 type="danger"
@@ -201,7 +209,10 @@ onMounted(load)
       </el-table>
 
       <p class="company-hint">
-        提示：删除前必须先把该公司下的用户改绑到其他公司；默认公司不可停用、不可删除。
+        <strong>公司名称、备注、状态都可以改</strong>；默认公司的<strong>代号</strong>是升级兼容的锚点
+        （系统靠 <code>default</code> 找回历史数据），因此锁定，停用与删除也一并禁止。<br />
+        删除公司前必须先把该公司下的用户改绑到其他公司；要改绑定请到
+        <router-link to="/admin/users">用户管理</router-link> 编辑用户，或在列表里批量设置所属公司。
       </p>
     </section>
 
@@ -231,7 +242,10 @@ onMounted(load)
         </el-form-item>
         <el-form-item label="公司代号">
           <el-input v-model="editForm.code" maxlength="32" :disabled="editing?.code === DEFAULT_CODE" />
-          <div v-if="editing?.code === DEFAULT_CODE" class="company-code-hint">默认公司的代号不可修改</div>
+          <div v-if="editing?.code === DEFAULT_CODE" class="company-code-hint">
+            默认公司的代号是升级兼容锚点（系统按 default 找回历史数据），不可修改；名称与备注可以随便改
+          </div>
+          <div v-else class="company-code-hint">小写字母/数字/短横线，公司内唯一</div>
         </el-form-item>
         <el-form-item label="状态">
           <el-select v-model="editForm.status" style="width: 100%">

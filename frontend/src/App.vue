@@ -27,7 +27,7 @@ import CommandPalette, { type CommandItem } from './components/CommandPalette.vu
 import CompanySwitcher from './components/CompanySwitcher.vue'
 import FloatingTaskCenter from './components/FloatingTaskCenter.vue'
 import { selectedCategoryCode, selectedRegionCode } from './regionState'
-import { clearActiveCompany } from './companyState'
+import { clearActiveCompany, setHomeCompany } from './companyState'
 import { applyStoreFeature, storeFeatureEnabled } from './storeState'
 
 const route = useRoute()
@@ -170,6 +170,8 @@ async function bootstrap() {
   try { user.value = await getMe() } catch { user.value = null } finally { authLoading.value = false }
   applyStoreFeature(user.value)
   applyPermissions(user.value)
+  // 记录自己绑定的公司名：切换器与面包屑用它显示「我的公司」的真实名字
+  setHomeCompany(user.value?.company_name || '')
   ensureLanding()
   if (user.value) checkHealth()
 }
@@ -178,6 +180,7 @@ function authenticated(nextUser: User) {
   user.value = nextUser
   applyStoreFeature(nextUser)
   applyPermissions(nextUser)
+  setHomeCompany(nextUser.company_name || '')
   ensureLanding()
   checkHealth()
 }

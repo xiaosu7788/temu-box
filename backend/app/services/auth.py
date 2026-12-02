@@ -69,7 +69,7 @@ def session_user_id(token: Optional[str]) -> Optional[int]:
 def public_user(user: dict) -> dict:
     data = {
         key: user[key]
-        for key in ("id", "username", "display_name", "role", "status", "store_access", "created_at", "approved_at")
+        for key in ("id", "username", "display_name", "role", "status", "store_access", "created_at", "approved_at", "company_id", "company_name")
         if key in user
     }
     # 管理员始终拥有店铺管理入口（与 services.auth.store_user 的放行规则保持一致）
