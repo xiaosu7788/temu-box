@@ -171,6 +171,13 @@ ADMIN_MODULES = [
         "desc": "登录/失效事件、客服写操作、操作审计",
     },
     {
+        "key": "companies",
+        "label": "公司管理",
+        "path": "/admin/companies",
+        "group": "系统",
+        "desc": "公司分组（数据域）与用户归属",
+    },
+    {
         "key": "users",
         "label": "用户管理",
         "path": "/admin/users",
@@ -189,8 +196,9 @@ ADMIN_MODULES = [
 ADMIN_MODULE_KEYS = [m["key"] for m in ADMIN_MODULES]
 
 # 不可下放的模块：`users` 能改别人的权限（等于能给自己提权），
-# `system` 能清空历史数据并触发升级/回滚。这两个只留给 role=admin。
-ADMIN_ONLY_KEYS = ("users", "system")
+# `companies` 能改用户归属的数据域（等于能切换别人能看到哪家公司的数据），
+# `system` 能清空历史数据并触发升级/回滚。这三个只留给 role=admin。
+ADMIN_ONLY_KEYS = ("users", "system", "companies")
 
 # 可以授予普通用户的后台模块
 GRANTABLE_ADMIN_KEYS = [k for k in ADMIN_MODULE_KEYS if k not in ADMIN_ONLY_KEYS]
@@ -342,6 +350,7 @@ ADMIN_PATH_MODULES = (
     ("/api/admin/activity-tasks", "tasks"),
     ("/api/admin/tasks", "tasks"),
     ("/api/admin/monitoring", "monitoring"),
+    ("/api/admin/companies", "companies"),
     ("/api/admin/store-users", "store_users"),
     ("/api/admin/store-sessions", "store_users"),
     ("/api/admin/store-logs", "store_center"),

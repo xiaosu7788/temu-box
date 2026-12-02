@@ -7,6 +7,7 @@ const BulkActivity = () => import('./views/BulkActivity.vue')
 const StoreConsole = () => import('./views/StoreConsole.vue')
 const TaskHistory = () => import('./views/TaskHistory.vue')
 const AdminUsers = () => import('./views/AdminUsers.vue')
+const AdminCompanies = () => import('./views/AdminCompanies.vue')
 const AdminRegions = () => import('./views/AdminRegions.vue')
 const AdminCategories = () => import('./views/AdminCategories.vue')
 const AdminSettings = () => import('./views/AdminSettings.vue')
@@ -49,6 +50,7 @@ export const router = createRouter({
     },
     { path: '/tasks', component: TaskHistory, meta: { title: '任务记录' } },
     { path: '/admin', redirect: '/admin/monitoring' },
+    { path: '/admin/companies', component: AdminCompanies, meta: { title: '公司管理' } },
     { path: '/admin/users', component: AdminUsers, meta: { title: '用户管理' } },
     { path: '/admin/regions', component: AdminRegions, meta: { title: '区域设置' } },
     { path: '/admin/categories', component: AdminCategories, meta: { title: '品类管理' } },

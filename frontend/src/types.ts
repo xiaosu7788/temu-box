@@ -237,6 +237,10 @@ export interface User {
   categories?: string[]
   /** 后台管理权限（/admin 页面 key）：空 = 没有任何后台权限 */
   admin_modules?: string[]
+  /** 所属公司（数据域）：决定能访问哪家公司的业务数据；null = 未分配 */
+  company_id?: number | null
+  /** 公司名称（后端 join 回填，只读） */
+  company_name?: string
   is_admin?: boolean
   /** 以下为 /api/admin/users 下发的权限快照 */
   /** 是否被管理员显式配置过（false = 还按默认策略生效） */
@@ -277,7 +281,7 @@ export interface PermissionCatalog {
   store_modules: PermissionModule[]
   /** 后台管理模块（/admin/*），key 与前端路由一一对应 */
   admin_modules: PermissionModule[]
-  /** 不可下放的模块 key（users / system）：只能 role=admin 使用 */
+  /** 不可下放的模块 key（users / system / companies）：只能 role=admin 使用 */
   admin_only: string[]
   templates: PermissionTemplate[]
   all_categories: string

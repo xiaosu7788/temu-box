@@ -113,6 +113,8 @@ class AdminUserUpdateRequest(BaseModel):
     display_name: Optional[str] = Field(default=None, max_length=120)
     note: Optional[str] = Field(default=None, max_length=500)
     store_access: Optional[bool] = None
+    # 所属公司（数据域）：未传表示不改；传 None 由服务端解释为「保持原值」
+    company_id: Optional[int] = Field(default=None, ge=1)
     # 空列表 = 显式关掉全部（服务端写哨兵，不会退化成默认）
     modules: Optional[list[str]] = None
     store_modules: Optional[list[str]] = None
@@ -130,11 +132,28 @@ class AdminUserBulkUpdateRequest(BaseModel):
     note: Optional[str] = Field(default=None, max_length=500)
     status: Optional[str] = Field(default=None, max_length=20)
     store_access: Optional[bool] = None
+    # 所属公司：未传表示不动
+    company_id: Optional[int] = Field(default=None, ge=1)
     # 权限三件套：语义与单用户更新一致，未传表示不动
     modules: Optional[list[str]] = None
     store_modules: Optional[list[str]] = None
     categories: Optional[list[str]] = None
     admin_modules: Optional[list[str]] = None
+
+
+class CompanyCreateRequest(BaseModel):
+    """公司分组（数据域）。code 用作未来按公司分目录存文件，限定小写字母/数字/短横线。"""
+
+    code: str = Field(min_length=2, max_length=32, pattern=r"^[a-z0-9][a-z0-9-]*$")
+    name: str = Field(min_length=1, max_length=80)
+    note: str = Field(default="", max_length=500)
+
+
+class CompanyUpdateRequest(BaseModel):
+    code: Optional[str] = Field(default=None, min_length=2, max_length=32, pattern=r"^[a-z0-9][a-z0-9-]*$")
+    name: Optional[str] = Field(default=None, min_length=1, max_length=80)
+    status: Optional[str] = Field(default=None, pattern=r"^(active|disabled)$")
+    note: Optional[str] = Field(default=None, max_length=500)
 
 
 class StoreLoginRequest(BaseModel):

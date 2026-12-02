@@ -7,10 +7,12 @@ import {
   deleteAdminUser,
   getAdminUsers,
   getCategories,
+  getCompanies,
   getPermissionCatalog,
   updateAdminUser,
   updateUserStatus,
 } from '../api'
+import type { Company } from '../api'
 import { confirmAction, notifyError, notifySuccess } from '../feedback'
 import PermissionEditor from '../components/PermissionEditor.vue'
 import AdminPageHeader from '../components/AdminPageHeader.vue'
@@ -35,10 +37,13 @@ const catalog = ref<PermissionCatalog | null>(null)
 /** 可供分配的品类（管理员接口一次拿全量） */
 const categoryOptions = ref<Array<{ code: string; name: string }>>([])
 
-const editForm = reactive({ username: '', display_name: '', note: '', password: '' })
-const bulkForm = reactive({ setDisplayName: false, display_name: '', setNote: false, note: '' })
+/** 公司分组（数据域）：绑定后该用户只能访问本公司的业务数据 */
+const companyOptions = ref<Company[]>([])
+
+const editForm = reactive({ username: '', display_name: '', note: '', password: '', company_id: null as number | null })
+const bulkForm = reactive({ setDisplayName: false, display_name: '', setNote: false, note: '', setCompany: false, company_id: null as number | null })
 const selectedIds = computed(() => selectedUsers.value.filter((user) => user.role !== 'admin').map((user) => user.id))
-const canBulkEdit = computed(() => bulkForm.setDisplayName || bulkForm.setNote)
+const canBulkEdit = computed(() => bulkForm.setDisplayName || bulkForm.setNote || bulkForm.setCompany)
 
 // ---- 检索与筛选：用户多了以后表格必须有入口，不然只能翻页找 ----
 const keyword = ref('')
@@ -167,6 +172,15 @@ async function loadCatalog() {
   }
 }
 
+/** 拉公司列表：绑定用户时用，失败不影响其它功能 */
+async function loadCompanyOptions() {
+  try {
+    companyOptions.value = await getCompanies()
+  } catch {
+    companyOptions.value = []
+  }
+}
+
 /** 拉品类列表（/api/categories 已按当前用户过滤，管理员是全量） */
 async function loadCategoryOptions() {
   try {
@@ -230,6 +244,7 @@ function openEdit(user: User) {
   editForm.display_name = user.display_name || ''
   editForm.note = user.note || ''
   editForm.password = ''
+  editForm.company_id = user.company_id ?? null
   editDialogVisible.value = true
 }
 
@@ -243,6 +258,7 @@ async function saveUser() {
       display_name: editForm.display_name.trim(),
       note: editForm.note.trim(),
       password: editForm.password || undefined,
+      ...(editForm.company_id ? { company_id: editForm.company_id } : {}),
     })
     Object.assign(editing.value, updated)
     // 列表里的对象也要同步：openEdit 读的是 users 里的那一份，
@@ -286,15 +302,18 @@ function openBulkEdit() {
   bulkForm.display_name = ''
   bulkForm.setNote = false
   bulkForm.note = ''
+  bulkForm.setCompany = false
+  bulkForm.company_id = null
   bulkDialogVisible.value = true
 }
 
 async function saveBulkEdit() {
   if (!selectedIds.value.length || !canBulkEdit.value) return
   bulkSaving.value = true
-  const payload: { user_ids: number[]; display_name?: string; note?: string } = { user_ids: selectedIds.value }
+  const payload: { user_ids: number[]; display_name?: string; note?: string; company_id?: number } = { user_ids: selectedIds.value }
   if (bulkForm.setDisplayName) payload.display_name = bulkForm.display_name.trim()
   if (bulkForm.setNote) payload.note = bulkForm.note.trim()
+  if (bulkForm.setCompany && bulkForm.company_id) payload.company_id = bulkForm.company_id
   try {
     await bulkUpdateAdminUsers(payload)
     bulkDialogVisible.value = false
@@ -353,6 +372,7 @@ onMounted(() => {
   void load()
   void loadCatalog()
   void loadCategoryOptions()
+  void loadCompanyOptions()
 })
 </script>
 
@@ -454,6 +474,12 @@ onMounted(() => {
           </div>
         </template>
       </el-table-column>
+      <el-table-column label="公司" width="150">
+        <template #default="scope">
+          <span v-if="scope.row.company_name" class="company-cell">{{ scope.row.company_name }}</span>
+          <span v-else class="perm-warn">未分配</span>
+        </template>
+      </el-table-column>
       <el-table-column label="权限" min-width="260">
         <template #default="scope">
           <div v-if="scope.row.role === 'admin'" class="perm-cell">
@@ -526,6 +552,17 @@ onMounted(() => {
         <el-form-item label="显示名称"><el-input v-model="editForm.display_name" maxlength="120" placeholder="请输入显示名称" /></el-form-item>
         <el-form-item label="管理员备注"><el-input v-model="editForm.note" type="textarea" :rows="3" maxlength="500" show-word-limit placeholder="仅管理员可见" /></el-form-item>
         <el-form-item label="重置密码"><el-input v-model="editForm.password" type="password" show-password maxlength="128" autocomplete="new-password" placeholder="不修改密码请留空" /></el-form-item>
+        <el-form-item label="所属公司">
+          <el-select v-model="editForm.company_id" placeholder="选择公司" style="width: 100%" clearable>
+            <el-option
+              v-for="item in companyOptions"
+              :key="item.id"
+              :label="item.status === 'active' ? item.name : `${item.name}（已停用）`"
+              :value="item.id"
+            />
+          </el-select>
+          <p class="perm-hint">公司即数据域：绑定后该用户只能访问这家公司的业务数据。留空表示未分配。</p>
+        </el-form-item>
         <p class="perm-hint">功能权限和品类范围在列表的「权限」里设置。</p>
       </el-form>
       <template #footer>
@@ -545,6 +582,12 @@ onMounted(() => {
           <el-checkbox v-model="bulkForm.setNote">批量设置备注</el-checkbox>
           <el-input v-model="bulkForm.note" type="textarea" :rows="3" :disabled="!bulkForm.setNote" maxlength="500" show-word-limit placeholder="留空可清除所选用户的备注" />
         </el-form-item>
+        <el-form-item>
+          <el-checkbox v-model="bulkForm.setCompany">批量设置所属公司</el-checkbox>
+          <el-select v-model="bulkForm.company_id" :disabled="!bulkForm.setCompany" placeholder="选择公司" style="width: 100%">
+            <el-option v-for="item in companyOptions" :key="item.id" :label="item.name" :value="item.id" />
+          </el-select>
+        </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="bulkDialogVisible = false">取消</el-button>
@@ -555,6 +598,11 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.company-cell {
+  color: var(--text-regular);
+  font-size: 13px;
+}
+
 .user-toolbar,
 .row-actions {
   display: flex;

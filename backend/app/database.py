@@ -190,6 +190,31 @@ class ActivityJob(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
+class Company(Base):
+    """公司分组（数据域）。
+
+    用户绑定公司后只能访问本公司的业务数据；业务配置（品类 / 区域 / 成本参数）
+    与业务数据（库存 / 任务 / 头程名单）都将按 `company_id` 隔离。
+    当前阶段只建立公司与用户绑定关系，业务表关联在后续阶段接入。
+    """
+
+    __tablename__ = "companies"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    # 英文短码：用于未来按公司分目录存文件，也便于日志与排障
+    code: Mapped[str] = mapped_column(String(32), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(80))
+    # active = 可用；disabled = 停用（停用后其下用户无法访问业务数据）
+    status: Mapped[str] = mapped_column(String(20), default="active", server_default="active")
+    note: Mapped[str] = mapped_column(Text, default="", server_default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+# 默认公司：升级时把既有数据全部归到这里，保证行为与升级前一致
+DEFAULT_COMPANY_CODE = "default"
+DEFAULT_COMPANY_NAME = "默认公司"
+
+
 class User(Base):
     __tablename__ = "users"
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -199,6 +224,8 @@ class User(Base):
     note: Mapped[str] = mapped_column(Text, default="", server_default="")
     role: Mapped[str] = mapped_column(String(20), default="user")
     status: Mapped[str] = mapped_column(String(20), default="pending")
+    # 所属公司（数据域）：普通用户只能访问本公司的业务数据；NULL = 未分配（业务数据为空）
+    company_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
     # 店铺管理模块准入（管理员逐个开启；关闭时前端隐藏入口且接口 403）
     store_access: Mapped[bool] = mapped_column(Boolean, default=False, server_default=sa_false(), nullable=False)
     # 一级模块权限（JSON 数组）：orders/inventory/activities/tasks/store
@@ -688,6 +715,11 @@ def init_database() -> None:
         _ensure_temu_schema()
         # 兜底：模型里新加、但上面几个函数没覆盖到的列
         _ensure_all_columns()
+    # 公司分组：确保默认公司存在，并让未绑定的老用户落到它（单公司时等同于不隔离）
+    try:
+        ensure_default_company()
+    except Exception:  # noqa: BLE001 - 生产由 Alembic 建表，这里失败不阻断启动
+        logger.warning("初始化默认公司失败，请确认 companies 表已由迁移创建", exc_info=True)
     with SessionLocal.begin() as session:
         if session.scalar(select(InventoryItem.sku).limit(1)) is None:
             cache = _json(PRICE_CACHE_PATH, {})
@@ -1396,7 +1428,10 @@ def get_user_by_username(username: str) -> Optional[dict]:
 def get_user(user_id: int) -> Optional[dict]:
     with db_session() as session:
         row = session.get(User, user_id)
-        return user_dict(row) if row else None
+        if row is None:
+            return None
+        company = session.get(Company, row.company_id) if row.company_id else None
+        return {**user_dict(row), "company_name": company.name if company else ""}
 
 
 def _user_timestamp(value: Optional[datetime]) -> Optional[str]:
@@ -1428,6 +1463,127 @@ def _dump_json_list(items) -> str:
     return json.dumps(cleaned, ensure_ascii=False)
 
 
+# ==================== 公司分组（数据域） ====================
+
+def company_dict(row: Optional[Company]) -> Optional[dict]:
+    if not row:
+        return None
+    return {
+        "id": row.id,
+        "code": row.code,
+        "name": row.name,
+        "status": row.status,
+        "note": row.note or "",
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+    }
+
+
+def ensure_default_company() -> int:
+    """幂等地保证默认公司存在，并把未绑定公司的既有用户归到它。
+
+    升级时老数据全部落到默认公司——只有一家公司时「只看本公司数据」恒成立，
+    业务表现与升级前完全一致。
+    """
+    with db_session() as session:
+        company = session.scalars(select(Company).where(Company.code == DEFAULT_COMPANY_CODE)).first()
+        if company is None:
+            company = Company(code=DEFAULT_COMPANY_CODE, name=DEFAULT_COMPANY_NAME, note="升级时自动创建")
+            session.add(company)
+            session.flush()
+        session.query(User).filter(User.company_id.is_(None)).update(
+            {User.company_id: company.id}, synchronize_session=False
+        )
+        return company.id
+
+
+def list_companies() -> list[dict]:
+    with db_session() as session:
+        rows = session.scalars(select(Company).order_by(Company.id)).all()
+        counts = dict(
+            session.execute(select(User.company_id, func.count(User.id)).group_by(User.company_id)).all()
+        )
+        return [{**company_dict(row), "user_count": int(counts.get(row.id, 0))} for row in rows]
+
+
+def get_company(company_id: int) -> Optional[dict]:
+    with db_session() as session:
+        row = session.get(Company, company_id)
+        if row is None:
+            return None
+        count = session.scalar(select(func.count(User.id)).where(User.company_id == company_id)) or 0
+        return {**company_dict(row), "user_count": int(count)}
+
+
+def create_company(code: str, name: str, note: str = "") -> dict:
+    code = (code or "").strip().lower()
+    name = (name or "").strip()
+    if not code or not name:
+        raise ValueError("公司代号与名称不能为空")
+    with db_session() as session:
+        if session.scalars(select(Company).where(Company.code == code)).first():
+            raise ValueError(f"公司代号 {code} 已存在")
+        row = Company(code=code, name=name, note=note or "")
+        session.add(row)
+        session.flush()
+        return {**company_dict(row), "user_count": 0}
+
+
+def update_company(
+    company_id: int,
+    *,
+    name: Optional[str] = None,
+    code: Optional[str] = None,
+    status: Optional[str] = None,
+    note: Optional[str] = None,
+) -> Optional[dict]:
+    with db_session() as session:
+        row = session.get(Company, company_id)
+        if row is None:
+            return None
+        if code is not None:
+            code = code.strip().lower()
+            if not code:
+                raise ValueError("公司代号不能为空")
+            if row.code == DEFAULT_COMPANY_CODE and code != DEFAULT_COMPANY_CODE:
+                raise ValueError("默认公司的代号不可修改")
+            dup = session.scalars(
+                select(Company).where(Company.code == code, Company.id != company_id)
+            ).first()
+            if dup:
+                raise ValueError(f"公司代号 {code} 已存在")
+            row.code = code
+        if name is not None:
+            name = name.strip()
+            if not name:
+                raise ValueError("公司名称不能为空")
+            row.name = name
+        if status is not None:
+            if status not in ("active", "disabled"):
+                raise ValueError("状态只能是 active 或 disabled")
+            if row.code == DEFAULT_COMPANY_CODE and status != "active":
+                raise ValueError("默认公司不可停用")
+            row.status = status
+        if note is not None:
+            row.note = note
+        row.updated_at = datetime.now(timezone.utc)
+        session.flush()
+        count = session.scalar(select(func.count(User.id)).where(User.company_id == company_id)) or 0
+        return {**company_dict(row), "user_count": int(count)}
+
+
+def delete_company(company_id: int) -> None:
+    with db_session() as session:
+        row = session.get(Company, company_id)
+        if row is None:
+            raise ValueError("公司不存在")
+        if row.code == DEFAULT_COMPANY_CODE:
+            raise ValueError("默认公司不可删除")
+        count = session.scalar(select(func.count(User.id)).where(User.company_id == company_id)) or 0
+        if count:
+            raise ValueError(f"该公司下还有 {count} 个用户，请先把他们转移到其他公司")
+        session.delete(row)
+
+
 def user_dict(row: Optional[User]) -> Optional[dict]:
     if not row:
         return None
@@ -1438,6 +1594,7 @@ def user_dict(row: Optional[User]) -> Optional[dict]:
         "note": row.note or "",
         "role": row.role,
         "status": row.status,
+        "company_id": getattr(row, "company_id", None),
         "store_access": bool(row.store_access),
         "modules": _load_json_list(row.modules),
         "store_modules": _load_json_list(row.store_modules),
@@ -1448,9 +1605,13 @@ def user_dict(row: Optional[User]) -> Optional[dict]:
     }
 
 
-def create_user(username: str, password_hash: str, display_name: str = "", role: str = "user", status: str = "pending", store_access: bool = False, categories: Optional[list] = None) -> dict:
+def create_user(username: str, password_hash: str, display_name: str = "", role: str = "user", status: str = "pending", store_access: bool = False, categories: Optional[list] = None, company_id: Optional[int] = None) -> dict:
     with db_session() as session:
-        row = User(username=username, password_hash=password_hash, display_name=display_name, role=role, status=status, store_access=store_access, categories=json.dumps(list(categories or []), ensure_ascii=False), approved_at=datetime.now(timezone.utc) if status == "approved" else None)
+        if company_id is None:
+            # 未指定公司时归到默认公司：新注册账号与升级前的老账号行为一致
+            default = session.scalars(select(Company).where(Company.code == DEFAULT_COMPANY_CODE)).first()
+            company_id = default.id if default else None
+        row = User(username=username, password_hash=password_hash, display_name=display_name, role=role, status=status, store_access=store_access, company_id=company_id, categories=json.dumps(list(categories or []), ensure_ascii=False), approved_at=datetime.now(timezone.utc) if status == "approved" else None)
         session.add(row)
         session.flush()
         return {**user_dict(row), "password_hash": row.password_hash}
@@ -1477,11 +1638,14 @@ def update_user_credentials(
     store_modules: Optional[list] = None,
     categories: Optional[list] = None,
     admin_modules: Optional[list] = None,
+    company_id: Optional[int] = None,
 ) -> Optional[dict]:
     with db_session() as session:
         row = session.get(User, user_id)
         if not row:
             return None
+        if company_id is not None:
+            row.company_id = company_id
         if username is not None:
             row.username = username
         if password_hash:
@@ -1502,7 +1666,8 @@ def update_user_credentials(
             row.store_modules = _dump_json_list(store_modules)
         if admin_modules is not None:
             row.admin_modules = _dump_json_list(admin_modules)
-        return user_dict(row)
+        company = session.get(Company, row.company_id) if row.company_id else None
+        return {**user_dict(row), "company_name": company.name if company else ""}
 
 
 
@@ -1517,9 +1682,11 @@ def delete_user(user_id: int) -> bool:
 
 def list_users() -> list[dict]:
     with db_session() as session:
-        return [user_dict(row) for row in session.scalars(select(User).order_by(User.id.desc())).all()]
+        rows = session.scalars(select(User).order_by(User.id.desc())).all()
+        names = {row.id: row.name for row in session.scalars(select(Company)).all()}
+        return [{**user_dict(row), "company_name": names.get(row.company_id, "")} for row in rows]
 
-def bulk_update_users(user_ids: list[int], *, display_name: Optional[str] = None, note: Optional[str] = None, status: Optional[str] = None, store_access: Optional[bool] = None, modules: Optional[list] = None, store_modules: Optional[list] = None, categories: Optional[list] = None, admin_modules: Optional[list] = None) -> list[dict]:
+def bulk_update_users(user_ids: list[int], *, display_name: Optional[str] = None, note: Optional[str] = None, status: Optional[str] = None, store_access: Optional[bool] = None, modules: Optional[list] = None, store_modules: Optional[list] = None, categories: Optional[list] = None, admin_modules: Optional[list] = None, company_id: Optional[int] = None) -> list[dict]:
     """原子批量更新普通用户资料/状态/权限，禁止混入管理员账号。
 
     `modules` / `store_modules` / `categories` 传 `None` 表示不动；传列表（含空列表）按传入值覆盖。
@@ -1552,6 +1719,8 @@ def bulk_update_users(user_ids: list[int], *, display_name: Optional[str] = None
                 row.store_modules = _dump_json_list(store_modules)
             if admin_modules is not None:
                 row.admin_modules = _dump_json_list(admin_modules)
+            if company_id is not None:
+                row.company_id = company_id
             if categories is not None:
                 row.categories = json.dumps(list(categories), ensure_ascii=False)
         return [user_dict(row) for row in rows]

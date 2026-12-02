@@ -15,6 +15,7 @@ export const ALL_ADMIN_MODULES = [
   'activity',
   'store_users',
   'store_center',
+  'companies',
   'users',
   'system',
 ] as const
@@ -159,6 +160,7 @@ const ADMIN_MODULE_PATH: Record<string, string> = {
   activity: '/admin/activity-settings',
   store_users: '/admin/store-users',
   store_center: '/admin/store-center',
+  companies: '/admin/companies',
   users: '/admin/users',
   system: '/admin/system',
 }

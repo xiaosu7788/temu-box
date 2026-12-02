@@ -66,7 +66,8 @@ def test_resolve_admin_module_by_path():
 def test_catalog_exposes_admin_modules():
     catalog = permissions.catalog()
     assert [m["key"] for m in catalog["admin_modules"]] == permissions.ADMIN_MODULE_KEYS
-    assert set(catalog["admin_only"]) == {"users", "system"}
+    # companies 与 users/system 同级：能改用户归属的数据域，等于能切换别人看到哪家公司的数据
+    assert set(catalog["admin_only"]) == {"users", "system", "companies"}
 
 
 def test_snapshot_reports_raw_and_effective():

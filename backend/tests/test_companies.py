@@ -1,0 +1,116 @@
+"""公司分组接口的端到端检查（pytest）。"""
+
+from fastapi.testclient import TestClient
+
+from app.database import (
+    create_company,
+    create_user,
+    list_companies,
+    list_users,
+    ensure_default_company,
+)
+from app.main import app
+from app.services.auth import hash_password
+
+
+def _login(client: TestClient, username: str, password: str) -> None:
+    response = client.post("/api/auth/login", json={"username": username, "password": password})
+    assert response.status_code == 200, response.text
+
+
+def test_default_company_exists_and_users_bound():
+    """升级后必须有默认公司，且所有用户都绑到它（单公司时等同于不隔离）。"""
+    ensure_default_company()
+    companies = list_companies()
+    default = next((c for c in companies if c["code"] == "default"), None)
+    assert default is not None, "缺少默认公司"
+    for user in list_users():
+        assert user["company_id"] is not None, f"用户 {user['username']} 未绑定公司"
+    assert default["name"] == "默认公司"
+
+
+def test_admin_can_manage_companies():
+    create_user("co_admin", hash_password("AdminPass12345"), role="admin", status="approved")
+    with TestClient(app) as client:
+        _login(client, "co_admin", "AdminPass12345")
+
+        created = client.post("/api/admin/companies", json={"code": "acme", "name": "Acme 贸易"})
+        assert created.status_code == 201, created.text
+        company = created.json()
+        assert company["code"] == "acme"
+        assert company["user_count"] == 0
+
+        listed = client.get("/api/admin/companies")
+        assert listed.status_code == 200
+        assert any(item["code"] == "acme" for item in listed.json()["items"])
+
+        renamed = client.patch(f"/api/admin/companies/{company['id']}", json={"name": "Acme 集团"})
+        assert renamed.status_code == 200
+        assert renamed.json()["name"] == "Acme 集团"
+
+        disabled = client.patch(f"/api/admin/companies/{company['id']}", json={"status": "disabled"})
+        assert disabled.status_code == 200
+        assert disabled.json()["status"] == "disabled"
+
+        removed = client.delete(f"/api/admin/companies/{company['id']}")
+        assert removed.status_code == 200
+
+
+def test_duplicate_code_rejected():
+    create_user("co_admin2", hash_password("AdminPass12345"), role="admin", status="approved")
+    with TestClient(app) as client:
+        _login(client, "co_admin2", "AdminPass12345")
+        assert client.post("/api/admin/companies", json={"code": "dupco", "name": "重复公司"}).status_code == 201
+        again = client.post("/api/admin/companies", json={"code": "dupco", "name": "再建一次"})
+        assert again.status_code == 400
+        assert "已存在" in again.json()["detail"]
+
+
+def test_delete_company_with_users_rejected():
+    company = create_company("busyco", "有人的公司")
+    create_user("bound_user", hash_password("UserPass12345"), status="approved", company_id=company["id"])
+    create_user("co_admin3", hash_password("AdminPass12345"), role="admin", status="approved")
+    with TestClient(app) as client:
+        _login(client, "co_admin3", "AdminPass12345")
+        response = client.delete(f"/api/admin/companies/{company['id']}")
+        assert response.status_code == 400
+        assert "还有" in response.json()["detail"]
+
+
+def test_default_company_protected():
+    ensure_default_company()
+    create_user("co_admin4", hash_password("AdminPass12345"), role="admin", status="approved")
+    default = next(c for c in list_companies() if c["code"] == "default")
+    with TestClient(app) as client:
+        _login(client, "co_admin4", "AdminPass12345")
+        assert client.delete(f"/api/admin/companies/{default['id']}").status_code == 400
+        assert client.patch(f"/api/admin/companies/{default['id']}", json={"status": "disabled"}).status_code == 400
+
+
+def test_bind_user_to_company():
+    company = create_company("bindco", "绑定测试公司")
+    target = create_user("bind_target", hash_password("UserPass12345"), status="approved")
+    create_user("co_admin5", hash_password("AdminPass12345"), role="admin", status="approved")
+    with TestClient(app) as client:
+        _login(client, "co_admin5", "AdminPass12345")
+        response = client.patch(f"/api/admin/users/{target['id']}", json={"company_id": company["id"]})
+        assert response.status_code == 200, response.text
+        assert response.json()["company_id"] == company["id"]
+        assert response.json()["company_name"] == "绑定测试公司"
+
+        # 批量绑定同样生效
+        second = create_user("bind_target2", hash_password("UserPass12345"), status="approved")
+        bulk = client.patch(
+            "/api/admin/users/bulk",
+            json={"user_ids": [target["id"], second["id"]], "company_id": company["id"]},
+        )
+        assert bulk.status_code == 200, bulk.text
+        assert all(item["company_id"] == company["id"] for item in bulk.json()["items"])
+
+
+def test_non_admin_cannot_manage_companies():
+    create_user("plain_user", hash_password("UserPass12345"), status="approved")
+    with TestClient(app) as client:
+        _login(client, "plain_user", "UserPass12345")
+        assert client.get("/api/admin/companies").status_code == 403
+        assert client.post("/api/admin/companies", json={"code": "nope", "name": "无权限"}).status_code == 403

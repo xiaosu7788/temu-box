@@ -42,6 +42,12 @@ from app.database import (
     get_user_by_username,
     get_temu_credential,
     list_users,
+    list_companies,
+    get_company,
+    create_company,
+    update_company,
+    delete_company,
+    ensure_default_company,
     delete_audit_logs,
     delete_kefu_actions,
     delete_temu_login_logs,
@@ -57,7 +63,7 @@ from app.database import (
     delete_inventory_category_def,
     save_activity_skc_rules,
 )
-from app.schemas import ActivitySkuRulesPayload, AdminUserBulkDeleteRequest, AdminUserBulkUpdateRequest, AdminUserUpdateRequest, CategoryCreateRequest, CategoryUpdateRequest, HalfHeadcostCreateRequest, HalfHeadcostUpdateRequest, InventoryApplyRequest, InventoryCategoryCreateRequest, InventoryCategoryUpdateRequest, InventoryItemCreateRequest, InventoryItemUpdateRequest, LoginRequest, RegionCreateRequest, RegionUpdateRequest, RegisterRequest, SettingsPayload, SkuQueryRequest, StoreKefuActionRequest, StoreKefuBatchRequest, StoreKefuQueryBatchRequest, StoreKefuQueryRequest, StoreLoginRequest, SystemSettingsPayload, WeightHeadcostCreateRequest, WeightHeadcostUpdateRequest
+from app.schemas import ActivitySkuRulesPayload, AdminUserBulkDeleteRequest, AdminUserBulkUpdateRequest, AdminUserUpdateRequest, CategoryCreateRequest, CategoryUpdateRequest, CompanyCreateRequest, CompanyUpdateRequest, HalfHeadcostCreateRequest, HalfHeadcostUpdateRequest, InventoryApplyRequest, InventoryCategoryCreateRequest, InventoryCategoryUpdateRequest, InventoryItemCreateRequest, InventoryItemUpdateRequest, LoginRequest, RegionCreateRequest, RegionUpdateRequest, RegisterRequest, SettingsPayload, SkuQueryRequest, StoreKefuActionRequest, StoreKefuBatchRequest, StoreKefuQueryBatchRequest, StoreKefuQueryRequest, StoreLoginRequest, SystemSettingsPayload, WeightHeadcostCreateRequest, WeightHeadcostUpdateRequest
 from app.services.auth import admin_access, current_user, hash_password, login_user, make_session, public_user, store_user, validate_username
 from app.services import audit, permissions, credential_cipher, product_create, product_templates, store_accounts, store_goods, store_kefu, store_kefu_actions, store_kefu_batch, store_kefu_retry, store_session, system, updater
 from app.services.store_session import StoreError
@@ -178,6 +184,9 @@ def bootstrap_admin() -> None:
         ensure_admin_user(ADMIN_USERNAME, hash_password(ADMIN_PASSWORD))
     elif not get_user_by_username(ADMIN_USERNAME):
         logging.getLogger("temubox.auth").warning("ADMIN_PASSWORD 未配置，管理员账号尚未创建")
+    # 管理员建好之后再回填一次：init_database 阶段还没有 admin 账号，
+    # 这一步保证它也归属默认公司（幂等，只补 company_id 为空的）
+    ensure_default_company()
     cleanup_scheduler.start()
     # 线程只能 start 一次：多个 TestClient / 多次 startup 时保持幂等
     if not store_kefu_retry.scheduler.is_alive():
@@ -2312,6 +2321,53 @@ def permission_catalog(_user: dict = Depends(current_user)):
     return permissions.catalog()
 
 
+@app.get("/api/admin/companies")
+def admin_companies(_admin: dict = Depends(admin_access)):
+    """公司分组（数据域）列表，带各自用户数。
+
+    当前阶段只承载「公司 + 用户归属」；品类/区域/库存等按公司隔离在后续阶段接入。
+    """
+    return {"items": list_companies()}
+
+
+@app.post("/api/admin/companies", status_code=201)
+def admin_create_company(payload: CompanyCreateRequest, request: Request, admin: dict = Depends(admin_access)):
+    try:
+        company = create_company(payload.code, payload.name, payload.note)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    audit.record(admin, "company.create", "company", company["code"], f"新建公司 {company['name']}", request)
+    return company
+
+
+@app.patch("/api/admin/companies/{company_id}")
+def admin_update_company(company_id: int, payload: CompanyUpdateRequest, request: Request, admin: dict = Depends(admin_access)):
+    try:
+        company = update_company(
+            company_id,
+            name=payload.name,
+            code=payload.code,
+            status=payload.status,
+            note=payload.note,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if company is None:
+        raise HTTPException(status_code=404, detail="公司不存在")
+    audit.record(admin, "company.update", "company", company["code"], f"更新公司 {company['name']}", request)
+    return company
+
+
+@app.delete("/api/admin/companies/{company_id}")
+def admin_delete_company(company_id: int, request: Request, admin: dict = Depends(admin_access)):
+    try:
+        delete_company(company_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    audit.record(admin, "company.delete", "company", str(company_id), "删除公司", request)
+    return {"message": "公司已删除"}
+
+
 @app.get("/api/admin/users")
 def admin_users(_admin: dict = Depends(admin_access)):
     """用户列表。每项带权限快照：区分「未配置（走默认）」与「显式全关」，
@@ -2424,7 +2480,7 @@ def admin_bulk_update_users(payload: AdminUserBulkUpdateRequest, request: Reques
     """
     fields = payload.model_fields_set
     permission_fields = {"modules", "store_modules", "categories", "admin_modules"}
-    if not fields.intersection({"display_name", "note", "status", "store_access"} | permission_fields):
+    if not fields.intersection({"display_name", "note", "status", "store_access", "company_id"} | permission_fields):
         raise HTTPException(status_code=400, detail="请至少选择一个要批量修改的字段")
     known_categories = {str(c.get("code")) for c in list_categories()}
     try:
@@ -2438,6 +2494,7 @@ def admin_bulk_update_users(payload: AdminUserBulkUpdateRequest, request: Reques
             store_modules=permissions.store_modules_for_storage(payload.store_modules) if "store_modules" in fields else None,
             categories=permissions.normalize_categories(payload.categories, known_categories) if "categories" in fields else None,
             admin_modules=permissions.admin_modules_for_storage(payload.admin_modules) if "admin_modules" in fields else None,
+            company_id=payload.company_id if "company_id" in fields else None,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2508,6 +2565,7 @@ def admin_update_user(user_id: int, payload: AdminUserUpdateRequest, request: Re
         store_modules=store_modules,
         categories=categories,
         admin_modules=admin_modules,
+        company_id=payload.company_id if "company_id" in fields else None,
     )
     if not user:
         raise HTTPException(status_code=404, detail="用户不存在")

@@ -1155,6 +1155,42 @@ export interface AdminUserPermissionPayload {
   categories?: string[]
   /** 后台管理权限：空数组 = 没有任何后台权限；`['*']` = 全部可下放模块 */
   admin_modules?: string[]
+  /** 所属公司（数据域）；不传 = 不改 */
+  company_id?: number
+}
+
+export interface Company {
+  id: number
+  code: string
+  name: string
+  status: 'active' | 'disabled'
+  note: string
+  /** 该公司下的用户数（后端统计，用于删除前提示） */
+  user_count: number
+  created_at?: string | null
+}
+
+export async function getCompanies() {
+  const { data } = await http.get<{ items: Company[] }>('/admin/companies')
+  return data.items
+}
+
+export async function createCompany(payload: { code: string; name: string; note?: string }) {
+  const { data } = await http.post<Company>('/admin/companies', payload)
+  return data
+}
+
+export async function updateCompany(
+  id: number,
+  payload: { code?: string; name?: string; status?: 'active' | 'disabled'; note?: string },
+) {
+  const { data } = await http.patch<Company>(`/admin/companies/${id}`, payload)
+  return data
+}
+
+export async function deleteCompany(id: number) {
+  const { data } = await http.delete<{ message: string }>(`/admin/companies/${id}`)
+  return data
 }
 
 export async function updateAdminUser(

@@ -19,6 +19,7 @@ import {
   Location,
   Menu as MenuIcon,
   Monitor,
+  OfficeBuilding,
   PriceTag,
   Search,
   Setting,
@@ -68,6 +69,7 @@ const navGroups: NavGroup[] = [
     label: '用户与权限',
     icon: UserFilled,
     children: [
+      { path: '/admin/companies', label: '公司管理', icon: OfficeBuilding, keywords: '公司 分组 数据域 归属', module: 'companies' },
       { path: '/admin/users', label: '用户管理', icon: UserFilled, keywords: '账号 权限 品类 角色', module: 'users' },
       { path: '/admin/store-users', label: '店铺用户', icon: UserFilled, keywords: '会员 店铺账号 准入', module: 'store_users' },
     ],
