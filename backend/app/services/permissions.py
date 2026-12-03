@@ -43,6 +43,24 @@ MODULES = [
         "group": "业务",
         "desc": "库存统计表、SKU 查询、头程名单",
     },
+    # 库存管理下的两个数据页。path 留空：它们不是独立页面，而是 /inventory 里的标签页，
+    # 进入页面仍需要 `inventory`，这里控制的是「看不看得到这份数据」。
+    {
+        "key": "inventory_half",
+        "label": "头程减半名单",
+        "path": "",
+        "group": "业务",
+        "parent": "inventory",
+        "desc": "库存管理里的「头程减半名单」：查看、导入、增删（需同时授予「库存管理」）",
+    },
+    {
+        "key": "inventory_weight",
+        "label": "克重计算头程",
+        "path": "",
+        "group": "业务",
+        "parent": "inventory",
+        "desc": "库存管理里的「克重计算头程」：查看、导入、增删（需同时授予「库存管理」）",
+    },
     {
         "key": "activities",
         "label": "批量报名活动",
@@ -126,7 +144,23 @@ ADMIN_MODULES = [
         "label": "库存管理",
         "path": "/admin/inventory",
         "group": "业务配置",
-        "desc": "库存统计表上传、SKU 价格、头程名单",
+        "desc": "库存统计表上传、SKU 价格",
+    },
+    {
+        "key": "half_headcost",
+        "label": "头程减半名单",
+        "path": "",
+        "group": "业务配置",
+        "parent": "inventory",
+        "desc": "后台「库存管理」里的头程减半名单标签页：查看、导入、增删",
+    },
+    {
+        "key": "weight_headcost",
+        "label": "克重计算头程",
+        "path": "",
+        "group": "业务配置",
+        "parent": "inventory",
+        "desc": "后台「库存管理」里的克重计算头程标签页：查看、导入、增删",
     },
     {
         "key": "categories",
@@ -334,15 +368,16 @@ def has_store_module(user: dict, key: str) -> bool:
 # 未列出的路径一律返回 None，调用方必须拒绝（宁可 403 也不要默认放行）。
 ADMIN_PATH_MODULES = (
     ("/api/admin/inventory", "inventory"),
-    ("/api/admin/half-headcost", "inventory"),
-    ("/api/admin/weight-headcost", "inventory"),
+    # 头程名单拆成独立后台权限：只给「库存管理」不再自动包含这两份数据
+    ("/api/admin/half-headcost", "half_headcost"),
+    ("/api/admin/weight-headcost", "weight_headcost"),
     # 后台库存页的上传/预览/重建与头程导入走的是不带 admin 前缀的老路径，
     # 但依赖同样是 admin_access。不登记这里，被授权用户会被当成「未登记路径」403。
     # 注意：`/api/inventory/categories`、`/api/inventory/items`(GET)、`/api/inventory/status`
     # 是**用户端**接口（current_user），不走 admin_access，登记不会影响它们。
     ("/api/inventory", "inventory"),
-    ("/api/half-headcost", "inventory"),
-    ("/api/weight-headcost", "inventory"),
+    ("/api/half-headcost", "half_headcost"),
+    ("/api/weight-headcost", "weight_headcost"),
     ("/api/admin/categories", "categories"),
     ("/api/admin/regions", "regions"),
     ("/api/admin/region-configs", "settings"),
@@ -370,6 +405,24 @@ def resolve_admin_module(path: str) -> Optional[str]:
     for prefix, key in ADMIN_PATH_MODULES:
         if normalized == prefix or normalized.startswith(prefix + "/"):
             return key
+    return None
+
+
+# 头程名单接口两端都会调：用户端「库存管理」标签页（业务模块）与后台「库存管理」
+# 标签页（后台模块）。中间件按「任一命中即放行」判定，否则只被授予后台权限的账号
+# 会被业务模块挡住。
+HEADCOST_ACCESS = (
+    ("/api/half-headcost", "inventory_half", "half_headcost"),
+    ("/api/weight-headcost", "inventory_weight", "weight_headcost"),
+)
+
+
+def headcost_access_for(path: str) -> Optional[tuple[str, str]]:
+    """命中头程名单路径时返回 (业务模块, 后台模块)。"""
+    normalized = (path or "").rstrip("/")
+    for prefix, business_key, admin_key in HEADCOST_ACCESS:
+        if normalized == prefix or normalized.startswith(prefix + "/"):
+            return (business_key, admin_key)
     return None
 
 

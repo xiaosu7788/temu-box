@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { Delete, Edit, Filter, More, Plus, Refresh, Search, Upload } from '@element-plus/icons-vue'
-import { isAdminUser } from '../permissions'
+import { canAdminModule, isAdminUser } from '../permissions'
 import type { UploadFile } from 'element-plus'
 import { applyPendingInventory, createInventoryCategory, createInventoryItem, deleteInventoryItem, discardPendingInventory, getAdminInventory, getAdminInventoryItems, getCategories, getInventoryCategories, getPendingInventory, previewInventory, rebuildInventory, updateInventoryCategory, updateInventoryItem } from '../api'
 import type { InventoryItemFilters } from '../api'
@@ -14,6 +14,9 @@ import CopyableText from '../components/CopyableText.vue'
 type InventoryTab = 'inventory' | 'half-headcost' | 'weight-headcost'
 
 const activeTab = ref<InventoryTab>('inventory')
+/** 头程名单是独立后台权限：没授权时不显示标签页，也不发起请求 */
+const canHalf = computed(() => canAdminModule('half_headcost'))
+const canWeight = computed(() => canAdminModule('weight_headcost'))
 const halfHeadcostRef = ref<{ reload: () => Promise<void> } | null>(null)
 const weightHeadcostRef = ref<{ reload: () => Promise<void> } | null>(null)
 const status = ref<InventoryStatus | null>(null)
@@ -187,14 +190,17 @@ function switchCategory(key: string) {
 
 /** 顶栏刷新按钮：按当前标签刷新对应内容 */
 function refreshActiveTab() {
-  if (activeTab.value === 'half-headcost') {
+  if (activeTab.value === 'half-headcost' && canHalf.value) {
     void halfHeadcostRef.value?.reload()
     return
   }
-  if (activeTab.value === 'weight-headcost') {
+  if (activeTab.value === 'weight-headcost' && canWeight.value) {
     void weightHeadcostRef.value?.reload()
     return
   }
+  // 当前标签没权限（权限被收回）时落回库存数据
+  if (!canHalf.value && activeTab.value === 'half-headcost') activeTab.value = 'inventory'
+  if (!canWeight.value && activeTab.value === 'weight-headcost') activeTab.value = 'inventory'
   void load()
 }
 
@@ -624,10 +630,10 @@ onMounted(async () => {
       <el-pagination v-if="total > pageSize" v-model:current-page="page" class="pagination inventory-pagination" layout="prev, pager, next" :page-size="pageSize" :total="total" @current-change="loadItems" />
     </section>
       </el-tab-pane>
-      <el-tab-pane name="half-headcost" label="头程减半名单">
+      <el-tab-pane v-if="canHalf" name="half-headcost" label="头程减半名单">
         <AdminHalfHeadcost ref="halfHeadcostRef" :inventory-category="inventoryCategory" />
       </el-tab-pane>
-      <el-tab-pane name="weight-headcost" label="克重计算头程">
+      <el-tab-pane v-if="canWeight" name="weight-headcost" label="克重计算头程">
         <AdminWeightHeadcost ref="weightHeadcostRef" :inventory-category="inventoryCategory" />
       </el-tab-pane>
     </el-tabs>

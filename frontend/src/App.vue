@@ -299,18 +299,18 @@ onBeforeUnmount(() => {
           <span class="breadcrumb-root">Temu-Box</span>
           <el-icon class="breadcrumb-sep"><ArrowRight /></el-icon>
           <strong class="breadcrumb-current">{{ pageTitle }}</strong>
-        </nav>
-        <div class="admin-topbar-actions">
-          <!-- 管理员可切换视角；普通用户只读显示自己所属公司，不提供切换 -->
-          <CompanySwitcher />
+          <!-- 公司名属于「账号归属」这类展示信息，放面包屑这行；顶栏右侧留给业务操作 -->
           <span
             v-if="!isAdminUser && showCompanyBadge && homeCompanyName"
-            class="company-badge"
+            class="breadcrumb-company"
             :title="`当前账号所属公司：${homeCompanyName}`"
           >
-            <el-icon><OfficeBuilding /></el-icon>
-            {{ homeCompanyName }}
+            <el-icon><OfficeBuilding /></el-icon>{{ homeCompanyName }}
           </span>
+        </nav>
+        <div class="admin-topbar-actions">
+          <!-- 管理员的公司切换是操作，留在功能区 -->
+          <CompanySwitcher />
           <RegionPicker v-if="showRegionPicker" v-model="selectedRegionCode" compact />
           <CategoryPicker v-if="showRegionPicker" v-model="selectedCategoryCode" compact filter-by-region />
           <div id="store-topbar-target" class="store-topbar-target"></div>

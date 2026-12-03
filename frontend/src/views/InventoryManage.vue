@@ -8,6 +8,7 @@ import { notifyError } from '../feedback'
 import type { CategorySummary, InventoryCategory, InventoryStatus, SkuResult } from '../types'
 import CategoryPicker from '../components/CategoryPicker.vue'
 import { selectedCategoryCode } from '../regionState'
+import { hasModule } from '../permissions'
 import HalfHeadcost from './HalfHeadcost.vue'
 import WeightHeadcost from './WeightHeadcost.vue'
 import CopyableText from '../components/CopyableText.vue'
@@ -17,9 +18,22 @@ const router = useRouter()
 
 type InventoryTab = 'inventory' | 'half-headcost' | 'weight-headcost'
 
+/** 头程名单拆成了独立权限：没授权时既不显示标签页，也不发起请求 */
+const canHalf = computed(() => hasModule('inventory_half'))
+const canWeight = computed(() => hasModule('inventory_weight'))
+
+function allowedTabs(): InventoryTab[] {
+  const tabs: InventoryTab[] = ['inventory']
+  if (canHalf.value) tabs.push('half-headcost')
+  if (canWeight.value) tabs.push('weight-headcost')
+  return tabs
+}
+
 function normalizeTab(value: unknown): InventoryTab {
-  if (value === 'weight-headcost') return value
-  return value === 'half-headcost' ? value : 'inventory'
+  const tabs = allowedTabs()
+  if (value === 'weight-headcost' && tabs.includes('weight-headcost')) return value
+  if (value === 'half-headcost' && tabs.includes('half-headcost')) return value
+  return 'inventory'
 }
 
 const activeTab = ref<InventoryTab>(normalizeTab(route.query.tab))
@@ -151,7 +165,9 @@ onMounted(async () => {
   } catch (error) {
     notifyError(error)
   }
-  await Promise.all([refresh(), loadItems()])
+  await refresh()
+  // 库存表还没上传时明细接口会 500，页面上已有提示，不必再发这个请求
+  if (status.value?.exists) await loadItems()
 })
 </script>
 
@@ -257,13 +273,13 @@ onMounted(async () => {
           <el-pagination v-if="total > pageSize" v-model:current-page="page" class="pagination inventory-pagination" layout="prev, pager, next" :page-size="pageSize" :total="total" @current-change="loadItems" />
         </section>
       </el-tab-pane>
-      <el-tab-pane name="half-headcost" label="头程减半名单">
+      <el-tab-pane v-if="canHalf" name="half-headcost" label="头程减半名单">
         <div v-if="!isAdmin" class="permission-hint">
           <el-alert type="info" :closable="false" title="头程减半名单为只读展示，如需导入、添加或修改请联系管理员" />
         </div>
         <HalfHeadcost />
       </el-tab-pane>
-      <el-tab-pane name="weight-headcost" label="克重计算头程">
+      <el-tab-pane v-if="canWeight" name="weight-headcost" label="克重计算头程">
         <div v-if="!isAdmin" class="permission-hint">
           <el-alert type="info" :closable="false" title="克重计算头程为只读展示，如需导入、添加或修改请联系管理员" />
         </div>

@@ -842,6 +842,8 @@ def init_database() -> None:
         _ensure_app_settings_schema()
         # 旧版全局业务文件（库存表/缓存/头程名单）迁到默认公司目录，幂等
         ensure_company_files()
+        # 库存管理拆出两个细分权限：老授权补齐，幂等
+        backfill_inventory_submodules()
     except Exception:  # noqa: BLE001 - 生产由 Alembic 建表，这里失败不阻断启动
         logger.warning("初始化默认公司失败，请确认 companies 表已由迁移创建", exc_info=True)
     with SessionLocal.begin() as session:
@@ -1684,6 +1686,37 @@ def _company_or_default(session, company_id: Optional[int]) -> int:
 
 def _setting_row(session, company_id: int, key: str):
     return session.get(AppSetting, (company_id, key))
+
+
+def backfill_inventory_submodules() -> None:
+    """把「库存管理」的旧授权补齐到两个细分项。
+
+    头程减半名单 / 克重计算头程 从「库存管理」里拆成独立权限后，老的显式配置
+    （如 `["orders","inventory"]`）会突然丢掉这两个标签页。这里给已授权
+    `inventory` 的账号补上细分项，保证升级前后可见范围一致。
+    幂等；未配置（`[]`，按默认全开）与显式全关（`["none"]`）都不动。
+    """
+    pairs = (
+        ("modules", "inventory", ("inventory_half", "inventory_weight")),
+        ("admin_modules", "inventory", ("half_headcost", "weight_headcost")),
+    )
+    with db_session() as session:
+        changed = 0
+        for row in session.scalars(select(User)).all():
+            touched = False
+            for column, parent, subs in pairs:
+                keys = _load_json_list(getattr(row, column))
+                if not keys or parent not in keys:
+                    continue
+                missing = [k for k in subs if k not in keys]
+                if not missing:
+                    continue
+                setattr(row, column, _dump_json_list(keys + missing))
+                touched = True
+            if touched:
+                changed += 1
+        if changed:
+            logger.info("已把 %s 个账号的库存授权补齐到细分项", changed)
 
 
 def _ensure_app_settings_schema() -> None:

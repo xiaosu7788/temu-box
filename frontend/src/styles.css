@@ -110,8 +110,8 @@ a:focus-visible {
 .breadcrumb-group { flex: 0 0 auto; padding: 0; color: var(--text-muted); background: none; border: 0; cursor: pointer; font-size: 13px; }
 .breadcrumb-group:hover { color: var(--primary); }
 .breadcrumb-current { min-width: 0; overflow: hidden; color: var(--text-strong); font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
-/* 普通用户端：只读显示所属公司（不提供切换） */
-.company-badge { display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 10px; color: var(--text-muted); background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 8px; font-size: 12px; white-space: nowrap; }
+/* 面包屑里的公司名：展示信息，弱化处理，不与业务控件抢位置 */
+.breadcrumb-company { display: inline-flex; align-items: center; gap: 4px; flex: 0 0 auto; padding: 1px 8px; color: var(--text-muted); background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 999px; font-size: 12px; font-weight: 400; white-space: nowrap; }
 /* 配置页：加载失败或缺少前置配置（空公司还没有品类/区域） */
 .settings-load-error { padding: 56px 24px; text-align: center; }
 .settings-load-error p { margin: 0 0 18px; color: var(--text-muted); font-size: 14px; line-height: 1.7; }

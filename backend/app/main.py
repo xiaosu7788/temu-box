@@ -153,8 +153,12 @@ def _module_rule(path: str, method: str) -> Optional[tuple[str, Optional[str]]]:
 
 @app.middleware("http")
 async def module_guard(request: Request, call_next):
-    rule = _module_rule(request.url.path, request.method)
-    if rule is None:
+    path = request.url.path
+    rule = _module_rule(path, request.method)
+    # 头程名单：用户端标签页（业务模块）与后台标签页（后台模块）共用同一批接口，
+    # 任一命中即放行，避免只被授予后台权限的账号被业务模块挡住
+    headcost = permissions.headcost_access_for(path) if rule is None else None
+    if rule is None and headcost is None:
         return await call_next(request)
 
     try:
@@ -162,6 +166,15 @@ async def module_guard(request: Request, call_next):
     except HTTPException:
         # 未登录交给原接口返回 401，这里不抢答
         return await call_next(request)
+
+    if headcost is not None:
+        business_key, admin_key = headcost
+        if permissions.has_module(user, business_key) or permissions.has_admin_module(user, admin_key):
+            return await call_next(request)
+        return JSONResponse(
+            status_code=403,
+            content={"detail": f"没有「{permissions.label_of(business_key)}」权限，请联系管理员开通"},
+        )
 
     module, sub_module = rule
     if not permissions.has_module(user, module):

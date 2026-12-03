@@ -9,6 +9,8 @@ export const ALL_ADMIN_MODULES = [
   'monitoring',
   'tasks',
   'inventory',
+  'half_headcost',
+  'weight_headcost',
   'categories',
   'regions',
   'settings',
@@ -117,6 +119,12 @@ export function firstAllowedPath(): string {
     }
   }
   return '/'
+}
+
+/** 业务模块权限（管理员恒开）。用于页面内的细分开关，如库存管理的两个头程标签页。 */
+export function hasModule(key: string): boolean {
+  if (isAdminUser.value) return true
+  return allowedModules.value.includes(key)
 }
 
 /** 该路径当前用户能否访问 */
