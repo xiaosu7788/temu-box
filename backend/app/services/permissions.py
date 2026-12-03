@@ -112,6 +112,11 @@ STORE_MODULES = [
     },
 ]
 
+# 二级模块统一标注父模块：权限面板据此把它们收进「店铺管理」行的细分弹窗，
+# 不在一级列表里单独占一行。
+for _sub in STORE_MODULES:
+    _sub["parent"] = "store"
+
 MODULE_KEYS = [m["key"] for m in MODULES]
 STORE_MODULE_KEYS = [m["key"] for m in STORE_MODULES]
 
@@ -241,6 +246,16 @@ GRANTABLE_ADMIN_KEYS = [k for k in ADMIN_MODULE_KEYS if k not in ADMIN_ONLY_KEYS
 DEFAULT_USER_MODULES = [k for k in MODULE_KEYS if k != "store"]
 
 # 权限模板：前端「一键套用」，后端也用它做默认值与校验。
+def _with_submodules(keys: list[str]) -> list[str]:
+    """模板里给了父模块就自动带上它的细分项，保持与拆权前一致的可见范围。"""
+    result = list(keys)
+    for parent in list(keys):
+        for sub in MODULES:
+            if sub.get("parent") == parent and sub["key"] not in result:
+                result.append(sub["key"])
+    return result
+
+
 TEMPLATES = [
     {
         "key": "full",
@@ -253,14 +268,14 @@ TEMPLATES = [
         "key": "biz",
         "label": "订单与库存",
         "desc": "只做订单成本和库存查询",
-        "modules": ["orders", "inventory"],
+        "modules": _with_submodules(["orders", "inventory"]),
         "store_modules": [],
     },
     {
         "key": "activity",
         "label": "活动运营",
         "desc": "订单、库存、批量报名、任务记录",
-        "modules": ["orders", "inventory", "activities", "tasks"],
+        "modules": _with_submodules(["orders", "inventory", "activities", "tasks"]),
         "store_modules": [],
     },
     {

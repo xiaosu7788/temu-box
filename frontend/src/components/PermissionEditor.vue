@@ -51,10 +51,11 @@ const moduleCatalog = computed(() => props.catalog?.modules ?? [])
 const storeCatalog = computed(() => props.catalog?.store_modules ?? [])
 const adminCatalog = computed(() => props.catalog?.admin_modules ?? [])
 const adminOnlyKeys = computed(() => new Set(props.catalog?.admin_only ?? ['users', 'system']))
-/** 后台模块按 group（概览/业务配置/店铺/系统）分组展示 */
+/** 后台模块按 group（概览/业务配置/店铺/系统）分组展示；细分项收进父模块弹窗，不占行 */
 const adminGroups = computed<Array<{ name: string; items: PermissionModule[] }>>(() => {
   const groups: Array<{ name: string; items: PermissionModule[] }> = []
   for (const item of adminCatalog.value) {
+    if (item.parent) continue
     const name = item.group || '其他'
     let bucket = groups.find((group) => group.name === name)
     if (!bucket) {
@@ -68,6 +69,92 @@ const adminGroups = computed<Array<{ name: string; items: PermissionModule[] }>>
 const templates = computed(() => props.catalog?.templates ?? [])
 const allCategoriesMarker = computed(() => props.catalog?.all_categories ?? '*')
 const storeEnabled = computed(() => modules.value.includes('store'))
+
+// ==================== 细分权限 ====================
+// 后端在目录里用 `parent` 标注细分项。这里统一收进父模块的弹窗，
+// 不让它们和一级模块平级占行——一级模块列表只显示顶层项。
+
+type SubSource = 'modules' | 'store_modules' | 'admin_modules'
+type SubItem = PermissionModule & { source: SubSource }
+
+/** 所有细分项，带来源（决定写回哪个数组） */
+const subItems = computed<SubItem[]>(() =>
+  [
+    ...moduleCatalog.value.map((m) => ({ ...m, source: 'modules' as SubSource })),
+    ...storeCatalog.value.map((m) => ({ ...m, source: 'store_modules' as SubSource })),
+    ...adminCatalog.value.map((m) => ({ ...m, source: 'admin_modules' as SubSource })),
+  ].filter((m) => m.parent),
+)
+
+/** 一级业务模块（去掉细分项） */
+const topModules = computed(() => moduleCatalog.value.filter((m) => !m.parent))
+
+/** 某个一级模块下的细分项。必须按来源区分：业务/店铺/后台三份目录里
+ *  可能都有 parent === 'inventory' 的子项，混在一起会算错分母。 */
+function subsOf(parentKey: string, scope: SubSource): SubItem[] {
+  return subItems.value.filter((m) => m.parent === parentKey && m.source === scope)
+}
+
+/** 业务侧一级模块的细分项：一级业务模块在 modules，店铺二级挂在 store_modules */
+function businessSubs(parentKey: string): SubItem[] {
+  return subItems.value.filter(
+    (m) => m.parent === parentKey && (m.source === 'modules' || m.source === 'store_modules'),
+  )
+}
+
+/** 后台侧一级模块的细分项 */
+function adminSubs(parentKey: string): SubItem[] {
+  return subsOf(parentKey, 'admin_modules')
+}
+
+function listOf(source: SubSource) {
+  if (source === 'store_modules') return storeModules
+  if (source === 'admin_modules') return adminModules
+  return modules
+}
+
+function isSubGranted(item: SubItem): boolean {
+  return listOf(item.source).value.includes(item.key)
+}
+
+/** 细分弹窗：点父模块那行的「细分」按钮打开 */
+const subDialog = ref<{ open: boolean; parentKey: string; title: string; scope: SubSource }>({
+  open: false,
+  parentKey: '',
+  title: '',
+  scope: 'modules',
+})
+const subDialogItems = computed(() => subsOf(subDialog.value.parentKey, subDialog.value.scope))
+const subDialogGranted = computed(() => subDialogItems.value.filter(isSubGranted).length)
+
+function openSubDialog(parentKey: string, label: string, scope: SubSource) {
+  subDialog.value = { open: true, parentKey, title: label, scope }
+}
+
+/** 业务侧父模块打开弹窗：来源取第一个子项（同一父模块的子项来源一致） */
+function openBusinessSubDialog(parentKey: string, label: string) {
+  const subs = businessSubs(parentKey)
+  openSubDialog(parentKey, label, subs[0]?.source ?? 'modules')
+}
+
+function toggleSub(item: SubItem, value: boolean) {
+  interacted.value = true
+  const next = new Set(listOf(item.source).value)
+  if (value) next.add(item.key)
+  else next.delete(item.key)
+  if (item.source === 'store_modules') {
+    storeModules.value = orderedKeys(storeCatalog.value.map((m) => m.key), [...next])
+  } else if (item.source === 'admin_modules') {
+    adminModules.value = orderedKeys(adminCatalog.value.map((m) => m.key), [...next])
+  } else {
+    modules.value = orderedKeys(moduleCatalog.value.map((m) => m.key), [...next])
+  }
+  // 给细分项开权限时父模块必须一起打开，否则这项权限没有入口
+  if (value && item.parent && !listOf(item.source).value.includes(item.parent)) {
+    if (item.source === 'admin_modules') toggleAdminModule(item.parent)
+    else toggleModule(item.parent, true)
+  }
+}
 const showUnconfiguredHint = computed(() => !isBulk.value && !!single.value && single.value.modules_configured === false)
 
 const subtitle = computed(() => {
@@ -209,16 +296,10 @@ function toggleModule(key: string, value: boolean) {
     }
   } else {
     next.delete(key)
+    // 细分项**保留**：父模块关掉后它们本来就不生效（入口和接口都被父模块挡住），
+    // 误点一下开关不该把细分配置一起丢掉，重新打开父模块就恢复原样。
   }
   modules.value = orderedKeys(moduleCatalog.value.map((m) => m.key), [...next])
-}
-
-function toggleStoreModule(key: string) {
-  interacted.value = true
-  const next = new Set(storeModules.value)
-  if (next.has(key)) next.delete(key)
-  else next.add(key)
-  storeModules.value = orderedKeys(storeCatalog.value.map((m) => m.key), [...next])
 }
 
 /** 后台管理权限：`users` / `system` 不可下放（否则等于能给自己提权） */
@@ -254,7 +335,9 @@ function toggleCategory(code: string) {
 }
 
 const previewModules = computed(() =>
-  moduleCatalog.value.filter((m) => modules.value.includes(m.key) && (m.key !== 'store' || storeModules.value.length)),
+  moduleCatalog.value.filter(
+    (m) => !m.parent && modules.value.includes(m.key) && (m.key !== 'store' || storeModules.value.length),
+  ),
 )
 const previewEmptyStore = computed(() => storeEnabled.value && storeModules.value.length === 0)
 const previewCategoryText = computed(() => {
@@ -264,10 +347,12 @@ const previewCategoryText = computed(() => {
   return names.length ? names.join('、') : selectedCategories.value.join('、')
 })
 const previewAdminText = computed(() => {
+  const tops = adminCatalog.value.filter((m) => !m.parent)
   if (isBulk.value) {
-    return adminModules.value.length ? `共 ${adminModules.value.length} 个后台页面` : '无后台权限'
+    const count = tops.filter((m) => adminModules.value.includes(m.key)).length
+    return count ? `共 ${count} 个后台页面` : '无后台权限'
   }
-  const labels = adminCatalog.value.filter((m) => adminModules.value.includes(m.key)).map((m) => m.label)
+  const labels = tops.filter((m) => adminModules.value.includes(m.key)).map((m) => m.label)
   return labels.length ? labels.join('、') : '无后台权限'
 })
 const diffText = computed(() => {
@@ -418,7 +503,7 @@ function resetAll() {
           </div>
 
           <ul class="module-list">
-            <li v-for="item in moduleCatalog" :key="item.key" class="module-row" :class="{ on: modules.includes(item.key) }">
+            <li v-for="item in topModules" :key="item.key" class="module-row" :class="{ on: modules.includes(item.key) }">
               <div class="module-main">
                 <el-switch
                   :model-value="modules.includes(item.key)"
@@ -429,21 +514,17 @@ function resetAll() {
                   <strong>{{ item.label }}</strong>
                   <span>{{ item.desc }}</span>
                 </div>
-                <span class="module-state">{{ modules.includes(item.key) ? '已授权' : '未授权' }}</span>
-              </div>
-
-              <div v-if="item.key === 'store' && storeEnabled" class="submodule-row">
+                <!-- 细分权限收进弹窗：一级模块列表保持一屏可读 -->
                 <button
-                  v-for="sub in storeCatalog"
-                  :key="sub.key"
+                  v-if="businessSubs(item.key).length"
                   type="button"
-                  class="perm-chip"
-                  :class="{ on: storeModules.includes(sub.key) }"
-                  :title="sub.desc"
-                  @click="toggleStoreModule(sub.key)"
+                  class="sub-entry"
+                  :title="`配置「${item.label}」下的细分权限`"
+                  @click="openBusinessSubDialog(item.key, item.label)"
                 >
-                  {{ sub.label }}
+                  细分 {{ businessSubs(item.key).filter(isSubGranted).length }}/{{ businessSubs(item.key).length }}
                 </button>
+                <span class="module-state">{{ modules.includes(item.key) ? '已授权' : '未授权' }}</span>
               </div>
             </li>
           </ul>
@@ -495,19 +576,29 @@ function resetAll() {
             <div v-for="group in adminGroups" :key="group.name" class="admin-chip-group">
               <span class="admin-chip-group__label">{{ group.name }}</span>
               <div class="module-chips">
-                <button
-                  v-for="item in group.items"
-                  :key="item.key"
-                  type="button"
-                  class="perm-chip"
-                  :class="{ on: adminModules.includes(item.key), locked: adminOnlyKeys.has(item.key) }"
-                  :title="adminOnlyKeys.has(item.key) ? `${item.desc}（仅管理员，不可下放）` : item.desc"
-                  :disabled="adminOnlyKeys.has(item.key)"
-                  @click="toggleAdminModule(item.key)"
-                >
-                  {{ item.label }}
-                  <span v-if="adminOnlyKeys.has(item.key)" class="perm-chip__lock">仅管理员</span>
-                </button>
+                <template v-for="item in group.items" :key="item.key">
+                  <button
+                    type="button"
+                    class="perm-chip"
+                    :class="{ on: adminModules.includes(item.key), locked: adminOnlyKeys.has(item.key) }"
+                    :title="adminOnlyKeys.has(item.key) ? `${item.desc}（仅管理员，不可下放）` : item.desc"
+                    :disabled="adminOnlyKeys.has(item.key)"
+                    @click="toggleAdminModule(item.key)"
+                  >
+                    {{ item.label }}
+                    <span v-if="adminOnlyKeys.has(item.key)" class="perm-chip__lock">仅管理员</span>
+                  </button>
+                  <button
+                    v-if="adminSubs(item.key).length"
+                    type="button"
+                    class="perm-chip perm-chip--sub"
+                    :class="{ on: adminSubs(item.key).filter(isSubGranted).length }"
+                    :title="`配置「${item.label}」下的细分权限`"
+                    @click="openSubDialog(item.key, item.label, 'admin_modules')"
+                  >
+                    细分 {{ adminSubs(item.key).filter(isSubGranted).length }}/{{ adminSubs(item.key).length }}
+                  </button>
+                </template>
               </div>
             </div>
           </div>
@@ -570,12 +661,68 @@ function resetAll() {
       </footer>
     </div>
   </el-drawer>
+
+  <!-- 细分权限弹窗：由父模块那行的「细分」按钮打开 -->
+  <el-dialog
+    v-model="subDialog.open"
+    :title="`${subDialog.title} · 细分权限`"
+    width="min(560px, calc(100vw - 32px))"
+    append-to-body
+    destroy-on-close
+    class="perm-sub-dialog"
+  >
+    <p class="perm-sub-intro">
+      「{{ subDialog.title }}」内部的细分权限。关掉后对应标签页与数据都看不到，直接调接口也会被拦住；
+      打开细分项会自动把父模块一起勾上。
+    </p>
+    <ul class="perm-sub-list">
+      <li v-for="item in subDialogItems" :key="item.key" class="perm-sub-row">
+        <el-switch
+          :model-value="isSubGranted(item)"
+          size="small"
+          @update:model-value="(value: boolean | string | number) => toggleSub(item, Boolean(value))"
+        />
+        <div class="perm-sub-text">
+          <strong>{{ item.label }}</strong>
+          <span v-if="item.desc">{{ item.desc }}</span>
+        </div>
+        <span class="perm-sub-state">{{ isSubGranted(item) ? '已授权' : '未授权' }}</span>
+      </li>
+    </ul>
+    <template #footer>
+      <el-button @click="subDialog.open = false">完成（已授权 {{ subDialogGranted }}/{{ subDialogItems.length }}）</el-button>
+    </template>
+  </el-dialog>
 </template>
 
 <style>
 /* 抽屉内部是 Element Plus 自己的 DOM，作用域选择器打不进去，统一用 .perm-drawer 前缀限定 */
 .perm-drawer .el-drawer__body { padding: 0; }
 .perm-drawer { max-width: 100vw; }
+
+/* 一级模块行上的「细分」入口：把细分权限收进弹窗，避免列表被撑长 */
+.sub-entry {
+  flex: 0 0 auto; padding: 2px 9px; color: var(--primary); background: #fff;
+  border: 1px solid var(--border); border-radius: 999px; font-size: 12px; line-height: 18px; cursor: pointer;
+  transition: border-color .15s ease, background .15s ease;
+}
+.sub-entry:hover { border-color: #c7d7f5; background: #f5f9ff; }
+
+/* 后台芯片区里的细分入口（与 perm-chip 并排） */
+.perm-drawer .perm-chip--sub { color: var(--primary); border-style: dashed; }
+.perm-drawer .perm-chip--sub.on { color: var(--primary); border-color: #c7d7f5; background: #f5f9ff; }
+
+/* 细分权限弹窗（teleport 到 body，不能挂在 .perm-drawer 前缀下） */
+.perm-sub-dialog .perm-sub-intro { margin: 0 0 12px; color: var(--text-muted); font-size: 12px; line-height: 1.7; }
+.perm-sub-dialog .perm-sub-list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 8px; }
+.perm-sub-dialog .perm-sub-row {
+  display: flex; align-items: flex-start; gap: 10px;
+  padding: 10px 12px; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 8px;
+}
+.perm-sub-dialog .perm-sub-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.perm-sub-dialog .perm-sub-text strong { font-size: 13px; color: var(--text-strong); }
+.perm-sub-dialog .perm-sub-text span { font-size: 12px; color: var(--text-muted); line-height: 1.6; }
+.perm-sub-dialog .perm-sub-state { flex: 0 0 auto; font-size: 12px; color: var(--text-muted); }
 
 .perm-sheet { display: flex; flex-direction: column; height: 100%; min-height: 0; background: #fff; }
 
