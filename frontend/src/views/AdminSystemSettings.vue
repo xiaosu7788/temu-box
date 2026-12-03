@@ -25,6 +25,7 @@ const form = reactive<SystemSettings>({
   kefu_auto_retry_enabled: true,
   store_login_log_retention_days: 90,
   kefu_action_retention_days: 180,
+  show_company_badge: true,
 })
 
 /** 设置分组：通用（任务/清理）与店铺（写操作/日志审计） */
@@ -142,6 +143,12 @@ onMounted(load)
             </el-form-item>
             <p class="pool-status">当前订单任务池：{{ poolLine(pools?.orders) }}</p>
             <p class="pool-status">当前活动任务池：{{ poolLine(pools?.activities) }}</p>
+
+            <h3>界面显示</h3>
+            <el-form-item label="显示所属公司">
+              <el-switch v-model="form.show_company_badge" active-text="显示" inactive-text="隐藏" />
+              <span class="form-hint">用户端顶栏是否显示账号所属的公司名。关闭后普通用户看不到公司标签，管理员切换公司不受影响</span>
+            </el-form-item>
 
             <h3>自动清理</h3>
             <el-form-item label="启用自动清理">

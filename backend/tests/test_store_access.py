@@ -47,8 +47,10 @@ def test_admin_always_has_store_access_even_if_flag_is_false():
         # 前端依赖 me.store_access 渲染入口；管理员恒为 True
         assert client.get("/api/auth/me").json()["store_access"] is True
         assert client.get("/api/store/session").status_code == 200
-        # 管理员账号不能被当作普通用户编辑
-        assert client.patch(f"/api/admin/users/{admin['id']}", json={"store_access": False}).status_code == 404
+        # 管理员账号只能改所属公司，其它字段一律拒绝（400 + 明确原因，不再是误导性的 404）
+        blocked = client.patch(f"/api/admin/users/{admin['id']}", json={"store_access": False})
+        assert blocked.status_code == 400
+        assert "所属公司" in blocked.json()["detail"]
 
 
 def test_revoking_access_forces_store_logout_and_clears_credentials(monkeypatch):

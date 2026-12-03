@@ -130,6 +130,28 @@ def test_admin_can_view_and_update_system_settings_with_live_pool_apply():
     task_manager.apply_pool_settings(system.get())
 
 
+def test_show_company_badge_setting_persists():
+    """界面开关必须能存进去。
+
+    回归点：SystemSettingsPayload 若不声明字段，Pydantic 会静默丢弃，
+    表现为「保存成功但值没变」——之前新增设置项踩过一次。
+    """
+    create_user("badge_admin", hash_password("adminpass123"), role="admin", status="approved")
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"username": "badge_admin", "password": "adminpass123"}).status_code == 200
+        payload = client.get("/api/admin/system-settings").json()["settings"]
+        payload["show_company_badge"] = False
+        saved = client.put("/api/admin/system-settings", json=payload)
+        assert saved.status_code == 200
+        assert saved.json()["settings"]["show_company_badge"] is False
+        # 再读一次，确认落库而不是只在响应里
+        assert client.get("/api/admin/system-settings").json()["settings"]["show_company_badge"] is False
+        # 用户端 /api/status 下发给前端
+        assert client.get("/api/status").json()["show_company_badge"] is False
+    # 还原，避免影响其它用例
+    system.update({"show_company_badge": True})
+
+
 def test_regular_user_cannot_access_system_admin_endpoints():
     create_user("system_reader", hash_password("readerpass123"), status="approved", categories=["A"])
     with TestClient(app) as client:

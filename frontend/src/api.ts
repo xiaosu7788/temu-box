@@ -805,6 +805,8 @@ export async function getStatus() {
     inventory: InventoryStatus
     half_headcost_count: number
     tasks: TaskItem[]
+    /** 用户端顶栏是否显示所属公司（系统设置开关） */
+    show_company_badge?: boolean
   }>('/status')
   return data
 }

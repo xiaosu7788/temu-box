@@ -1115,11 +1115,18 @@ def load_half_entries(category_id: int, inventory_category: Optional[str] = "A")
         return {row.sku: row.set_type for row in session.scalars(select(HalfHeadcostSku).where(HalfHeadcostSku.category_id == category_id, HalfHeadcostSku.inventory_category == key)).all()}
 
 
-def count_half_entries(inventory_category: Optional[str] = None) -> int:
+def count_half_entries(inventory_category: Optional[str] = None, company_id: Optional[int] = None) -> int:
     with db_session() as session:
         statement = select(func.count()).select_from(HalfHeadcostSku)
         if inventory_category:
             statement = statement.where(HalfHeadcostSku.inventory_category == (inventory_category or "A").strip().upper())
+        if company_id is not None:
+            # 名单挂在品类上，品类属于公司：按公司下的品类集合过滤
+            statement = statement.where(
+                HalfHeadcostSku.category_id.in_(
+                    select(Category.id).where(Category.company_id == int(company_id))
+                )
+            )
         return session.scalar(statement) or 0
 
 
@@ -1579,7 +1586,12 @@ def prune_temu_kefu_actions(before: datetime) -> int:
 def get_user_by_username(username: str) -> Optional[dict]:
     with db_session() as session:
         row = session.scalar(select(User).where(User.username == username))
-        return {**user_dict(row), "password_hash": row.password_hash} if row else None
+        if row is None:
+            return None
+        # 与 get_user 保持同构：登录响应直接用这个 dict，缺 company_name 会让
+        # 前端登录后拿不到所属公司（刷新一次才恢复）
+        company = session.get(Company, row.company_id) if row.company_id else None
+        return {**user_dict(row), "company_name": company.name if company else "", "password_hash": row.password_hash}
 
 
 def get_user(user_id: int) -> Optional[dict]:

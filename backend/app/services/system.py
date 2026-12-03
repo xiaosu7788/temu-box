@@ -17,9 +17,12 @@ DEFAULTS = {
     "kefu_auto_retry_enabled": True,      # 平台「系统忙碌」是否自动重试
     "store_login_log_retention_days": 90,  # 店铺登录日志保留天数
     "kefu_action_retention_days": 180,     # 客服操作审计保留天数
+    # 用户端顶栏是否显示「所属公司」标签（多公司部署时用户常被问「我在哪家公司」，
+    # 单公司部署又嫌多余，交给管理员决定）
+    "show_company_badge": True,
 }
 
-BOOL_KEYS = {"cleanup_enabled", "kefu_writes_enabled", "kefu_auto_retry_enabled"}
+BOOL_KEYS = {"cleanup_enabled", "kefu_writes_enabled", "kefu_auto_retry_enabled", "show_company_badge"}
 
 LIMITS = {
     "store_login_log_retention_days": (7, 3650),

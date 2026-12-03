@@ -30,10 +30,9 @@ function change(value: number | 0) {
 
 <template>
   <el-dropdown v-if="isAdminUser && companies.length > 1" trigger="click" @command="change">
-    <button class="company-switch" :class="{ 'is-switched': isSwitched }" type="button" :title="isSwitched ? `正在以「${activeCompanyLabel}」的视角操作：这里看到的、改的都是这家公司的数据。点此切回自己的公司。` : '切换公司视角：切换后看到的是该公司的品类、区域、成本参数与库存'">
+    <button class="company-switch" :class="{ 'is-switched': isSwitched }" type="button" :title="isSwitched ? `当前正在查看「${activeCompanyLabel}」的数据，点此切回自己的公司` : '切换公司：切换后看到的是该公司的品类、区域、成本参数与库存'">
       <el-icon><OfficeBuilding /></el-icon>
       <span class="company-switch__name">{{ activeCompanyLabel }}</span>
-      <span v-if="isSwitched" class="company-switch__flag">代为查看</span>
     </button>
     <template #dropdown>
       <el-dropdown-menu>

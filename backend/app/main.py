@@ -286,13 +286,15 @@ def me(user: dict = Depends(current_user)):
 
 
 @app.get("/api/status")
-def status(user: dict = Depends(current_user)):
-    half_count = count_half_entries()
+def status(user: dict = Depends(current_user), company: Optional[int] = Depends(company_scope)):
+    half_count = count_half_entries(company_id=company)
     return {
         "version": app.version,
-        "inventory": inventory_status(),
+        "inventory": inventory_status(company_id=company),
         "half_headcost_count": half_count,
-        "tasks": task_manager.list(8, user["id"]),
+        "tasks": task_manager.list(8, user["id"], company),
+        # 用户端顶栏是否显示「所属公司」标签：系统设置里的开关
+        "show_company_badge": bool(system.get().get("show_company_badge", True)),
     }
 
 
@@ -1916,10 +1918,11 @@ def list_half_headcost(
     category_code: Optional[str] = Query(None, max_length=16),
     inventory_category: Optional[str] = Query(None, max_length=16),
     _user: dict = Depends(current_user),
+    company: Optional[int] = Depends(company_scope),
 ):
     category_code = guard_category(_user, category_code)
     try:
-        category = get_category(category_code)
+        category = get_category(category_code, company_id=company)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     inventory_key = resolve_inventory_category(inventory_category)
@@ -1941,6 +1944,7 @@ async def import_half_headcost(
     category_code: Optional[str] = Form(None),
     inventory_category: Optional[str] = Form(None),
     _admin: dict = Depends(admin_access),
+    company: Optional[int] = Depends(company_scope),
 ):
     validate_excel(file)
     content = await file.read(MAX_UPLOAD_BYTES + 1)
@@ -1952,7 +1956,7 @@ async def import_half_headcost(
     category_code = guard_category(_admin, category_code)
     inventory_category = guard_inventory_category(_admin, inventory_category)
     try:
-        category = get_category(category_code, include_disabled=True)
+        category = get_category(category_code, include_disabled=True, company_id=company)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     inventory_key = resolve_inventory_category(inventory_category)
@@ -1965,13 +1969,13 @@ async def import_half_headcost(
 
 
 @app.delete("/api/half-headcost/{sku}")
-def remove_half_headcost(sku: str, request: Request, category_code: Optional[str] = Query(None, max_length=16), inventory_category: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_access)):
+def remove_half_headcost(sku: str, request: Request, category_code: Optional[str] = Query(None, max_length=16), inventory_category: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     normalized = sku.strip().upper()
     # 删除同样按品类收口：越权的品类/库存类目直接 403，不静默改到别的类目上
     category_code = guard_category(_admin, category_code)
     inventory_category = guard_inventory_category(_admin, inventory_category)
     try:
-        category = get_category(category_code, include_disabled=True)
+        category = get_category(category_code, include_disabled=True, company_id=company)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     inventory_key = resolve_inventory_category(inventory_category)
@@ -1983,12 +1987,12 @@ def remove_half_headcost(sku: str, request: Request, category_code: Optional[str
 
 
 @app.post("/api/admin/half-headcost", status_code=201)
-def admin_create_half_headcost(payload: HalfHeadcostCreateRequest, request: Request, _admin: dict = Depends(admin_access)):
+def admin_create_half_headcost(payload: HalfHeadcostCreateRequest, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     normalized = payload.sku.strip().upper()
     if not normalized:
         raise HTTPException(status_code=400, detail="SKU 不能为空")
     try:
-        category = get_category(guard_category(_admin, payload.category_code), include_disabled=True)
+        category = get_category(guard_category(_admin, payload.category_code), include_disabled=True, company_id=company)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     inventory_key = resolve_inventory_category(guard_inventory_category(_admin, payload.inventory_category))
@@ -2010,12 +2014,12 @@ def admin_create_half_headcost(payload: HalfHeadcostCreateRequest, request: Requ
 
 
 @app.put("/api/admin/half-headcost/{sku}")
-def admin_update_half_headcost(sku: str, payload: HalfHeadcostUpdateRequest, request: Request, _admin: dict = Depends(admin_access)):
+def admin_update_half_headcost(sku: str, payload: HalfHeadcostUpdateRequest, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     normalized = sku.strip().upper()
     if not normalized:
         raise HTTPException(status_code=400, detail="SKU 不能为空")
     try:
-        category = get_category(guard_category(_admin, payload.category_code), include_disabled=True)
+        category = get_category(guard_category(_admin, payload.category_code), include_disabled=True, company_id=company)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     inventory_key = resolve_inventory_category(guard_inventory_category(_admin, payload.inventory_category))
@@ -2041,10 +2045,11 @@ def list_weight_headcost(
     category_code: Optional[str] = Query(None, max_length=16),
     inventory_category: Optional[str] = Query(None, max_length=16),
     _user: dict = Depends(current_user),
+    company: Optional[int] = Depends(company_scope),
 ):
     category_code = guard_category(_user, category_code)
     try:
-        category = get_category(category_code)
+        category = get_category(category_code, company_id=company)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     inventory_key = resolve_inventory_category(inventory_category)
@@ -2066,6 +2071,7 @@ async def import_weight_headcost(
     category_code: Optional[str] = Form(None),
     inventory_category: Optional[str] = Form(None),
     _admin: dict = Depends(admin_access),
+    company: Optional[int] = Depends(company_scope),
 ):
     validate_excel(file)
     content = await file.read(MAX_UPLOAD_BYTES + 1)
@@ -2077,7 +2083,7 @@ async def import_weight_headcost(
     category_code = guard_category(_admin, category_code)
     inventory_category = guard_inventory_category(_admin, inventory_category)
     try:
-        category = get_category(category_code, include_disabled=True)
+        category = get_category(category_code, include_disabled=True, company_id=company)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     inventory_key = resolve_inventory_category(inventory_category)
@@ -2090,13 +2096,13 @@ async def import_weight_headcost(
 
 
 @app.delete("/api/weight-headcost/{sku}")
-def remove_weight_headcost(sku: str, request: Request, category_code: Optional[str] = Query(None, max_length=16), inventory_category: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_access)):
+def remove_weight_headcost(sku: str, request: Request, category_code: Optional[str] = Query(None, max_length=16), inventory_category: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     normalized = sku.strip().upper()
     # 删除同样按品类收口：越权的品类/库存类目直接 403，不静默改到别的类目上
     category_code = guard_category(_admin, category_code)
     inventory_category = guard_inventory_category(_admin, inventory_category)
     try:
-        category = get_category(category_code, include_disabled=True)
+        category = get_category(category_code, include_disabled=True, company_id=company)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     inventory_key = resolve_inventory_category(inventory_category)
@@ -2107,12 +2113,12 @@ def remove_weight_headcost(sku: str, request: Request, category_code: Optional[s
 
 
 @app.post("/api/admin/weight-headcost", status_code=201)
-def admin_create_weight_headcost(payload: WeightHeadcostCreateRequest, request: Request, _admin: dict = Depends(admin_access)):
+def admin_create_weight_headcost(payload: WeightHeadcostCreateRequest, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     normalized = payload.sku.strip().upper()
     if not normalized:
         raise HTTPException(status_code=400, detail="编号不能为空")
     try:
-        category = get_category(guard_category(_admin, payload.category_code), include_disabled=True)
+        category = get_category(guard_category(_admin, payload.category_code), include_disabled=True, company_id=company)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     inventory_key = resolve_inventory_category(guard_inventory_category(_admin, payload.inventory_category))
@@ -2133,12 +2139,12 @@ def admin_create_weight_headcost(payload: WeightHeadcostCreateRequest, request: 
 
 
 @app.put("/api/admin/weight-headcost/{sku}")
-def admin_update_weight_headcost(sku: str, payload: WeightHeadcostUpdateRequest, request: Request, _admin: dict = Depends(admin_access)):
+def admin_update_weight_headcost(sku: str, payload: WeightHeadcostUpdateRequest, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     normalized = sku.strip().upper()
     if not normalized:
         raise HTTPException(status_code=400, detail="编号不能为空")
     try:
-        category = get_category(guard_category(_admin, payload.category_code), include_disabled=True)
+        category = get_category(guard_category(_admin, payload.category_code), include_disabled=True, company_id=company)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     inventory_key = resolve_inventory_category(guard_inventory_category(_admin, payload.inventory_category))
@@ -2560,9 +2566,13 @@ def admin_bulk_delete_users(payload: AdminUserBulkDeleteRequest, request: Reques
 @app.patch("/api/admin/users/{user_id}")
 def admin_update_user(user_id: int, payload: AdminUserUpdateRequest, request: Request, _admin: dict = Depends(admin_access)):
     target = get_user(user_id)
-    if not target or target["role"] == "admin":
-        raise HTTPException(status_code=404, detail="普通用户不存在")
+    if not target:
+        raise HTTPException(status_code=404, detail="用户不存在")
     fields = payload.model_fields_set
+    # 管理员账号只允许改「所属公司」（数据域）——管理员可以给自己或同行管理员换绑公司，
+    # 但用户名/密码/状态/权限仍走各自的管理流程，不能从这个接口改。
+    if target["role"] == "admin" and fields - {"company_id"}:
+        raise HTTPException(status_code=400, detail="管理员账号只能修改所属公司")
     username = target["username"]
     if payload.username is not None:
         try:
@@ -2611,6 +2621,8 @@ def admin_update_user(user_id: int, payload: AdminUserUpdateRequest, request: Re
         changed.append("品类权限")
     if "admin_modules" in fields:
         changed.append("后台权限")
+    if "company_id" in fields:
+        changed.append("所属公司")
     audit.record(_admin, "user.update", "user", user["username"], f"修改用户账号（{', '.join(changed) or '无字段变化'}）", request)
     if store_access is not None:
         audit.record(

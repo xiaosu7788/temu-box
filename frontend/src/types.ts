@@ -1093,6 +1093,8 @@ export interface SystemSettings {
   store_login_log_retention_days: number
   /** 客服操作审计保留天数 */
   kefu_action_retention_days: number
+  /** 用户端顶栏是否显示账号所属公司（系统设置里的开关） */
+  show_company_badge: boolean
 }
 
 export interface TaskPoolStats {

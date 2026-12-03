@@ -311,6 +311,59 @@ def test_task_records_filter_by_company():
         assert alpha_task["id"] not in switched_ids
 
 
+def test_half_and_weight_headcost_are_company_scoped():
+    """头程名单挂在品类上，品类属于公司：切公司后只看得到本公司的名单。"""
+    from app.services.categories import get_category
+    from app.services.half_headcost import save_entry as save_half_entry
+    from app.services.weight_headcost import save_entry as save_weight_entry
+
+    alpha, beta = _seed_two_companies("hh")
+    alpha_admin = _user_in(alpha, "hh_admin", role="admin")
+
+    alpha_cat = get_category("A", company_id=alpha["id"])
+    beta_cat = get_category("A", company_id=beta["id"])
+    assert alpha_cat["id"] != beta_cat["id"]
+
+    save_half_entry(f"{ALPHA_MARK}-HALF", "单品", alpha_cat["id"], "A")
+    save_half_entry(f"{BETA_MARK}-HALF", "单品", beta_cat["id"], "A")
+    save_weight_entry(f"{ALPHA_MARK}-WT", 100.0, alpha_cat["id"], "A")
+    save_weight_entry(f"{BETA_MARK}-WT", 200.0, beta_cat["id"], "A")
+
+    with TestClient(app) as client:
+        _login(client, alpha_admin["username"])
+        for path in ("/api/half-headcost", "/api/weight-headcost"):
+            own = client.get(path, params={"category_code": "A", "page_size": 200})
+            assert own.status_code == 200, f"{path} -> {own.status_code} {own.text[:200]}"
+            assert ALPHA_MARK in own.text, f"{path} 没取到本公司的名单"
+            assert BETA_MARK not in own.text, f"{path} 泄露了另一家公司的名单"
+
+        # 切到 beta 后反转
+        switched = client.get("/api/half-headcost", params={"category_code": "A", "page_size": 200}, headers={"X-Company-Id": str(beta["id"])})
+        assert switched.status_code == 200
+        assert BETA_MARK in switched.text
+        assert ALPHA_MARK not in switched.text
+
+
+def test_admin_can_rebind_own_company():
+    """管理员可以给自己换绑公司，但其它字段仍不允许从这个接口改。"""
+    alpha, beta = _seed_two_companies("selfbind")
+    admin = _user_in(alpha, "selfbind_admin", role="admin")
+
+    with TestClient(app) as client:
+        _login(client, admin["username"])
+        moved = client.patch(f"/api/admin/users/{admin['id']}", json={"company_id": beta["id"]})
+        assert moved.status_code == 200, moved.text
+        assert moved.json()["company_id"] == beta["id"]
+        assert moved.json()["company_name"] == beta["name"]
+
+        # 换绑生效：/api/auth/me 跟着变
+        assert client.get("/api/auth/me").json()["company_id"] == beta["id"]
+
+        # 管理员资料/状态仍不可通过该接口改
+        blocked = client.patch(f"/api/admin/users/{admin['id']}", json={"display_name": "改名"})
+        assert blocked.status_code == 400
+
+
 def test_audit_logs_carry_company():
     """审计日志记录操作者所属公司，并能按公司过滤。"""
     from app.database import list_audit_logs

@@ -265,6 +265,8 @@ class SystemSettingsPayload(BaseModel):
     kefu_auto_retry_enabled: bool = True
     store_login_log_retention_days: int = Field(ge=7, le=3650)
     kefu_action_retention_days: int = Field(ge=7, le=3650)
+    # 界面显示：用户端顶栏是否显示账号所属公司
+    show_company_badge: bool = True
 
 class RegionCreateRequest(BaseModel):
     code: str = Field(min_length=2, max_length=16)

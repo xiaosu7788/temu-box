@@ -34,6 +34,8 @@ import { applyStoreFeature, storeFeatureEnabled } from './storeState'
 const route = useRoute()
 const router = useRouter()
 const online = ref(false)
+/** 用户端顶栏是否显示公司标签：由「系统设置 → 通用设置 → 显示所属公司」控制 */
+const showCompanyBadge = ref(true)
 const mobileMenu = ref(false)
 const authLoading = ref(true)
 const user = ref<User | null>(null)
@@ -137,8 +139,10 @@ watch(
 async function checkHealth() {
   if (!user.value) return
   try {
-    await getStatus()
+    const status = await getStatus()
     online.value = true
+    // 系统设置里的开关：关掉后用户端不显示公司标签
+    showCompanyBadge.value = status.show_company_badge !== false
   } catch {
     online.value = false
   }
@@ -300,7 +304,7 @@ onBeforeUnmount(() => {
           <!-- 管理员可切换视角；普通用户只读显示自己所属公司，不提供切换 -->
           <CompanySwitcher />
           <span
-            v-if="!isAdminUser && homeCompanyName"
+            v-if="!isAdminUser && showCompanyBadge && homeCompanyName"
             class="company-badge"
             :title="`当前账号所属公司：${homeCompanyName}`"
           >
