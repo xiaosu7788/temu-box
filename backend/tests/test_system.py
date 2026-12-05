@@ -152,6 +152,25 @@ def test_show_company_badge_setting_persists():
     system.update({"show_company_badge": True})
 
 
+def test_client_ip_prefers_proxy_headers():
+    """审计/店铺登录日志要记真实来源 IP，不能只记 nginx 后面的 Docker 内网地址。"""
+    from starlette.requests import Request
+
+    from app.services.audit import client_ip
+
+    def make(headers, peer="172.21.0.5"):
+        raw = [(k.lower().encode(), v.encode()) for k, v in headers]
+        return Request({"type": "http", "headers": raw, "client": (peer, 1234)})
+
+    # XFF 有多跳时取第一跳（最靠近客户端的那段）
+    assert client_ip(make([("X-Forwarded-For", "203.0.113.9, 70.41.3.18, 150.172.238.178")])) == "203.0.113.9"
+    # 只有 X-Real-IP 时用它
+    assert client_ip(make([("X-Real-IP", "198.51.100.7")])) == "198.51.100.7"
+    # 都没有才退回 socket 对端地址
+    assert client_ip(make([], peer="172.21.0.5")) == "172.21.0.5"
+    assert client_ip(None) == ""
+
+
 def test_regular_user_cannot_access_system_admin_endpoints():
     create_user("system_reader", hash_password("readerpass123"), status="approved", categories=["A"])
     with TestClient(app) as client:

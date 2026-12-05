@@ -409,7 +409,9 @@ def _store_http_error(exc: StoreError) -> HTTPException:
 
 
 def _client_ip(request: Request) -> str:
-    return request.client.host if request.client else ""
+    # 走 nginx 反代后 request.client.host 是 Docker 内网地址，
+    # 真实来源 IP 在转发头里（见 audit.client_ip）
+    return audit.client_ip(request)
 
 
 @app.get("/api/store/session")
