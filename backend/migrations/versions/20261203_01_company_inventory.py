@@ -23,6 +23,31 @@ depends_on = None
 DEFAULT_COMPANY_CODE = "default"
 
 
+def _primary_key_name(connection, table: str):
+    """查询表真实的主键约束名。
+
+    不能写死 `xxx_pkey`：现场库的约束名可能是 `xxx_pkey1` 之类的历史遗留
+    （重命名表/手工建表都会留下这种名字）。写死会直接报
+    `constraint "xxx_pkey" of relation "xxx" does not exist`。
+    """
+    row = connection.execute(
+        sa.text(
+            "SELECT conname FROM pg_constraint "
+            "WHERE conrelid = CAST(:t AS regclass) AND contype = 'p'"
+        ),
+        {"t": table},
+    ).fetchone()
+    return row[0] if row else None
+
+
+def _swap_primary_key(connection, table: str, columns: list[str]) -> None:
+    """把主键换成 columns（PostgreSQL）。约束名沿用现场已有的名字。"""
+    current = _primary_key_name(connection, table)
+    if current:
+        op.drop_constraint(current, table, type_="primary")
+    op.create_primary_key(current or f"{table}_pkey", table, columns)
+
+
 def _default_company_id(connection) -> int:
     row = connection.execute(
         sa.text("SELECT id FROM companies WHERE code = :code"), {"code": DEFAULT_COMPANY_CODE}
@@ -88,10 +113,7 @@ def upgrade() -> None:
                 "inventory_items",
                 sa.Column("company_id", sa.Integer(), nullable=False, server_default=str(cid)),
             )
-            op.drop_constraint("inventory_items_pkey", "inventory_items", type_="primary")
-            op.create_primary_key(
-                "inventory_items_pkey", "inventory_items", ["company_id", "sku", "category"]
-            )
+            _swap_primary_key(connection, "inventory_items", ["company_id", "sku", "category"])
             op.create_index("ix_inventory_items_company_id", "inventory_items", ["company_id"], unique=False)
             connection.execute(sa.text("UPDATE inventory_items SET company_id = :cid"), {"cid": cid})
 
@@ -116,10 +138,7 @@ def upgrade() -> None:
                 "inventory_exclusions",
                 sa.Column("company_id", sa.Integer(), nullable=False, server_default=str(cid)),
             )
-            op.drop_constraint("inventory_exclusions_pkey", "inventory_exclusions", type_="primary")
-            op.create_primary_key(
-                "inventory_exclusions_pkey", "inventory_exclusions", ["company_id", "sku"]
-            )
+            _swap_primary_key(connection, "inventory_exclusions", ["company_id", "sku"])
             op.create_index("ix_inventory_exclusions_company_id", "inventory_exclusions", ["company_id"], unique=False)
             connection.execute(sa.text("UPDATE inventory_exclusions SET company_id = :cid"), {"cid": cid})
 
@@ -142,10 +161,12 @@ def downgrade() -> None:
             ))
             connection.execute(sa.text("DROP TABLE inventory_exclusions_legacy"))
         else:
-            op.drop_constraint("inventory_exclusions_pkey", "inventory_exclusions", type_="primary")
+            pk = _primary_key_name(connection, "inventory_exclusions")
+            if pk:
+                op.drop_constraint(pk, "inventory_exclusions", type_="primary")
             op.drop_index("ix_inventory_exclusions_company_id", table_name="inventory_exclusions")
             op.drop_column("inventory_exclusions", "company_id")
-            op.create_primary_key("inventory_exclusions_pkey", "inventory_exclusions", ["sku"])
+            op.create_primary_key(pk or "inventory_exclusions_pkey", "inventory_exclusions", ["sku"])
 
     if "company_id" in _column_names(connection, "inventory_items"):
         if dialect == "sqlite":
@@ -167,10 +188,12 @@ def downgrade() -> None:
             ))
             connection.execute(sa.text("DROP TABLE inventory_items_legacy"))
         else:
-            op.drop_constraint("inventory_items_pkey", "inventory_items", type_="primary")
+            pk = _primary_key_name(connection, "inventory_items")
+            if pk:
+                op.drop_constraint(pk, "inventory_items", type_="primary")
             op.drop_index("ix_inventory_items_company_id", table_name="inventory_items")
             op.drop_column("inventory_items", "company_id")
-            op.create_primary_key("inventory_items_pkey", "inventory_items", ["sku", "category"])
+            op.create_primary_key(pk or "inventory_items_pkey", "inventory_items", ["sku", "category"])
 
     if "company_id" in _column_names(connection, "inventory_versions"):
         op.drop_index("ix_inventory_versions_company_id", table_name="inventory_versions")
