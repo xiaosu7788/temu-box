@@ -73,7 +73,8 @@ def parse_changelog(text: str, limit: int = MAX_VERSIONS) -> list[dict]:
 
 @lru_cache(maxsize=1)
 def version() -> str:
-    text = _text(VERSION_FILE, "VERSION").strip()
+    # 去掉 BOM：文件被 Windows 工具重写时可能带上 \ufeff，留着会让版本比对永远不相等
+    text = _text(VERSION_FILE, "VERSION").strip().lstrip("\ufeff").strip()
     return text.splitlines()[0].strip() if text else "0.0.0"
 
 
