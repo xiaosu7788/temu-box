@@ -5,6 +5,19 @@
 
 条目分类：**新增**（功能）、**优化**（性能与体验）、**修复**（缺陷）。
 
+## 0.28.3 - 2026-12-06
+
+### 修复
+- **迁移在 PostgreSQL 上报 `operator does not exist: boolean = integer`**：
+  `20261205_01` 用 `WHERE is_default = 1` / `SET is_default = 1` 处理布尔列，
+  SQLite 能过，PostgreSQL 不接受布尔与整数比较。改为布尔条件本身 + `TRUE` 字面量。
+  `database.py` 里同源的 `ensure_company_flag_schema()` 一起改了（本地 SQLite 路径，保持一致）。
+
+### 验证
+- `pytest` 269 项全通过。
+- 生产库实测：前 4 个迁移（`20261201_01`~`20261204_01`）已在 PostgreSQL 上跑通，
+  本轮修掉 `20261205_01` 的布尔比较后 6 个迁移全部应用。
+
 ## 0.28.2 - 2026-12-06
 
 ### 修复

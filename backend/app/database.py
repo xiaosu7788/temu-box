@@ -1664,10 +1664,11 @@ def ensure_company_flag_schema() -> None:
         if "is_default" not in columns:
             connection.execute(text("ALTER TABLE companies ADD COLUMN is_default BOOLEAN NOT NULL DEFAULT 0"))
             logger.info("已给 companies 补 is_default 列")
-        existing = connection.execute(text("SELECT 1 FROM companies WHERE is_default = 1 LIMIT 1")).fetchone()
+        # 布尔列直接出现在条件里，不要写 = 1：PostgreSQL 的 boolean 不接受整数比较
+        existing = connection.execute(text("SELECT 1 FROM companies WHERE is_default LIMIT 1")).fetchone()
         if existing is None:
             connection.execute(
-                text("UPDATE companies SET is_default = 1 WHERE code = :code"),
+                text("UPDATE companies SET is_default = TRUE WHERE code = :code"),
                 {"code": DEFAULT_COMPANY_CODE},
             )
 

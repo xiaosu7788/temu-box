@@ -35,10 +35,11 @@ def upgrade() -> None:
             sa.Column("is_default", sa.Boolean(), nullable=False, server_default=sa.false()),
         )
     # 一家默认公司都没有时，把锚点设为默认（保持升级前行为）
-    existing = connection.execute(sa.text("SELECT 1 FROM companies WHERE is_default = 1 LIMIT 1")).fetchone()
+    # 注意用布尔字面量而不是 = 1：PostgreSQL 的 boolean 不接受整数比较
+    existing = connection.execute(sa.text("SELECT 1 FROM companies WHERE is_default LIMIT 1")).fetchone()
     if existing is None:
         connection.execute(
-            sa.text("UPDATE companies SET is_default = 1 WHERE code = :code"),
+            sa.text("UPDATE companies SET is_default = TRUE WHERE code = :code"),
             {"code": DEFAULT_COMPANY_CODE},
         )
 
