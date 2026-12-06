@@ -229,6 +229,42 @@ def test_bulk_approve_can_assign_company():
         assert rows[uid]["company_id"] == target["id"]
 
 
+def test_company_with_data_cannot_be_disabled_or_deleted():
+    """有业务数据的公司不能停用/删除——保护的是数据，不是某个特殊代号。"""
+    from app.database import delete_company, update_company
+    from app.services.categories import create_category
+
+    ensure_default_company()
+    create_user("data_guard_admin", hash_password("UserPass12345"), role="admin", status="approved")
+    victim = create_company("data-guard", "有数据的公司")
+    create_category({"code": "A", "name": "数据公司品类"}, company_id=victim["id"])
+
+    with TestClient(app) as client:
+        _login(client, "data_guard_admin", "UserPass12345")
+        blocked_status = client.patch(f"/api/admin/companies/{victim['id']}", json={"status": "disabled"})
+        assert blocked_status.status_code == 400
+        assert "不能停用" in blocked_status.json()["detail"]
+        blocked_delete = client.delete(f"/api/admin/companies/{victim['id']}")
+        assert blocked_delete.status_code == 400
+        assert "不能删除" in blocked_delete.json()["detail"]
+
+    # 目录列表里带上数据摘要，界面据此解释为什么不能点
+    row = next(c for c in list_companies() if c["id"] == victim["id"])
+    assert row["data_summary"]["categories"] == 1
+
+
+def test_empty_company_can_be_disabled_and_deleted():
+    """没有任何数据的公司可以自由停用、删除（不再靠代号判断）。"""
+    ensure_default_company()
+    create_user("empty_admin", hash_password("UserPass12345"), role="admin", status="approved")
+    empty = create_company("empty-co", "空公司")
+
+    with TestClient(app) as client:
+        _login(client, "empty_admin", "UserPass12345")
+        assert client.patch(f"/api/admin/companies/{empty['id']}", json={"status": "disabled"}).status_code == 200
+        assert client.delete(f"/api/admin/companies/{empty['id']}").status_code == 200
+
+
 def test_non_admin_cannot_manage_companies():
     create_user("plain_user", hash_password("UserPass12345"), status="approved")
     with TestClient(app) as client:

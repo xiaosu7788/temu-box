@@ -110,6 +110,35 @@ async function setDefault(company: Company) {
   }
 }
 
+/** 有业务数据的公司不能停用/删除：停用等于让这些数据不可访问，删除会让它们失去归属 */
+function dataText(company: Company): string {
+  const summary = company.data_summary
+  if (!summary) return ''
+  const parts: string[] = []
+  if (summary.categories) parts.push(`${summary.categories} 个品类`)
+  if (summary.regions) parts.push(`${summary.regions} 个区域`)
+  if (summary.inventory_items) parts.push(`${summary.inventory_items} 条库存`)
+  if (summary.tasks) parts.push(`${summary.tasks} 个任务`)
+  if (summary.activity_jobs) parts.push(`${summary.activity_jobs} 个活动任务`)
+  return parts.join('、')
+}
+
+function statusBlockedReason(company: Company): string {
+  if (company.status !== 'active') return ''
+  if (company.is_default) return '默认公司不可停用，请先把默认公司改成别家'
+  const data = dataText(company)
+  if (data) return `该公司下还有 ${data}，停用后这些数据将无法访问`
+  return ''
+}
+
+function deleteBlockedReason(company: Company): string {
+  if (company.is_default) return '默认公司不可删除，请先把默认公司改成别家'
+  if (company.user_count > 0) return `该公司下还有 ${company.user_count} 个用户，请先把他们转移到其他公司`
+  const data = dataText(company)
+  if (data) return `该公司下还有 ${data}，删除后这些数据会失去归属`
+  return ''
+}
+
 async function toggleStatus(company: Company) {
   const next = company.status === 'active' ? 'disabled' : 'active'
   saving.value = true
@@ -126,7 +155,7 @@ async function toggleStatus(company: Company) {
 
 async function remove(company: Company) {
   const ok = await confirmAction(
-    `删除公司「${company.name}」后不可恢复。只有该公司下没有用户时才能删除。`,
+    `删除公司「${company.name}」后不可恢复。只有该公司下没有用户、也没有业务数据时才能删除。`,
     '删除公司',
   )
   if (!ok) return
@@ -172,7 +201,6 @@ onMounted(load)
           <template #default="scope">
             <span>{{ scope.row.name }}</span>
             <el-tag v-if="scope.row.is_default" size="small" type="primary" style="margin-left: 8px">默认</el-tag>
-            <el-tag v-if="scope.row.is_anchor" size="small" type="info" style="margin-left: 8px">锚点</el-tag>
           </template>
         </el-table-column>
         <el-table-column prop="code" label="代号" width="140">
@@ -212,30 +240,38 @@ onMounted(load)
                 </span>
               </el-tooltip>
               <el-tooltip
-                :disabled="!scope.row.is_default && !scope.row.is_anchor"
-                :content="scope.row.is_anchor ? '锚点公司承载升级前的全部历史数据，停用会让老账号无法访问' : '默认公司不可停用，请先把默认公司改成别家'"
+                :disabled="!statusBlockedReason(scope.row)"
+                :content="statusBlockedReason(scope.row)"
                 placement="top"
               >
                 <span>
                   <el-button
                     link
                     type="primary"
-                    :disabled="scope.row.is_default || scope.row.is_anchor"
+                    :disabled="Boolean(statusBlockedReason(scope.row))"
                     @click="toggleStatus(scope.row)"
                   >
                     {{ scope.row.status === 'active' ? '停用' : '启用' }}
                   </el-button>
                 </span>
               </el-tooltip>
-              <el-button
-                link
-                type="danger"
-                :icon="Delete"
-                :disabled="scope.row.is_default || scope.row.is_anchor || scope.row.user_count > 0"
-                @click="remove(scope.row)"
+              <el-tooltip
+                :disabled="!deleteBlockedReason(scope.row)"
+                :content="deleteBlockedReason(scope.row)"
+                placement="top"
               >
-                删除
-              </el-button>
+                <span>
+                  <el-button
+                    link
+                    type="danger"
+                    :icon="Delete"
+                    :disabled="Boolean(deleteBlockedReason(scope.row))"
+                    @click="remove(scope.row)"
+                  >
+                    删除
+                  </el-button>
+                </span>
+              </el-tooltip>
             </div>
           </template>
         </el-table-column>
@@ -243,7 +279,8 @@ onMounted(load)
 
       <p class="company-hint">
         <strong>默认</strong>：新注册的账号自动归到这家公司，随时可以点「设为默认」换到别家。<br />
-        <strong>锚点</strong>：承载升级前的全部历史数据，代号 <code>default</code> 锁定，不可停用/删除。<br />
+        <strong>有业务数据的公司不能停用或删除</strong>：那样会让已有的品类、库存、任务失去归属。
+        把数据清空（或迁到别家）后即可操作。<br />
         业务配置不需要单独绑定——切到某家公司视角后新建的品类/区域/成本参数就属于那家公司。
         换绑用户请到 <router-link to="/admin/users">用户管理</router-link>。
       </p>
@@ -276,7 +313,7 @@ onMounted(load)
         <el-form-item label="公司代号">
           <el-input v-model="editForm.code" maxlength="32" :disabled="editing?.code === DEFAULT_CODE" />
           <div v-if="editing?.code === DEFAULT_CODE" class="company-code-hint">
-            默认公司的代号是升级兼容锚点（系统按 default 找回历史数据），不可修改；名称与备注可以随便改
+            这家公司是升级时创建的初始公司，代号用于系统定位历史数据，不可修改；名称与备注可以随便改
           </div>
           <div v-else class="company-code-hint">小写字母/数字/短横线，公司内唯一</div>
         </el-form-item>

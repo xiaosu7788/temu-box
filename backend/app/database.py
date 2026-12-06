@@ -1851,7 +1851,10 @@ def list_companies() -> list[dict]:
         counts = dict(
             session.execute(select(User.company_id, func.count(User.id)).group_by(User.company_id)).all()
         )
-        return [{**company_dict(row), "user_count": int(counts.get(row.id, 0))} for row in rows]
+        return [
+            {**company_dict(row), "user_count": int(counts.get(row.id, 0)), "data_summary": company_data_summary(session, row.id)}
+            for row in rows
+        ]
 
 
 def get_company(company_id: int) -> Optional[dict]:
@@ -1895,7 +1898,8 @@ def update_company(
             if not code:
                 raise ValueError("公司代号不能为空")
             if row.code == DEFAULT_COMPANY_CODE and code != DEFAULT_COMPANY_CODE:
-                raise ValueError("这家公司是升级兼容锚点（代号 default），代号不可修改")
+                # 代号是系统找回「升级时那家公司」的锚，不对外暴露概念，只说清楚为什么锁
+                raise ValueError("这家公司是升级时创建的初始公司，代号用于系统定位历史数据，不可修改")
             dup = session.scalars(
                 select(Company).where(Company.code == code, Company.id != company_id)
             ).first()
@@ -1916,17 +1920,54 @@ def update_company(
         if status is not None:
             if status not in ("active", "disabled"):
                 raise ValueError("状态只能是 active 或 disabled")
-            if row.code == DEFAULT_COMPANY_CODE and status != "active":
-                raise ValueError("锚点公司承载升级前的历史数据，不可停用")
-            if row.is_default and status != "active":
-                raise ValueError("默认公司不可停用，请先把默认公司改成别家")
+            if status != "active":
+                if row.is_default:
+                    raise ValueError("默认公司不可停用，请先把默认公司改成别家")
+                # 与删除同一条口径：有业务数据的公司停用等于让这些数据不可访问
+                summary = company_data_summary(session, company_id)
+                if any(summary.values()):
+                    raise ValueError(f"该公司下还有 {_data_summary_text(summary)}，不能停用")
             row.status = status
         if note is not None:
             row.note = note
         row.updated_at = datetime.now(timezone.utc)
         session.flush()
         count = session.scalar(select(func.count(User.id)).where(User.company_id == company_id)) or 0
-        return {**company_dict(row), "user_count": int(count)}
+        summary = company_data_summary(session, company_id)
+        return {**company_dict(row), "user_count": int(count), "data_summary": summary}
+
+
+def company_data_summary(session, company_id: int) -> dict:
+    """统计一家公司名下的业务数据量。
+
+    停用/删除的保护以「有没有业务数据」为准，而不是「是不是某家特殊公司」：
+    保护的目的本来就是别把数据搞丢，按数据判断更直接，也不会把保护绑死在代号上。
+    """
+    return {
+        "categories": int(session.scalar(select(func.count(Category.id)).where(Category.company_id == company_id)) or 0),
+        "regions": int(session.scalar(select(func.count(Region.id)).where(Region.company_id == company_id)) or 0),
+        "inventory_items": int(
+            session.scalar(select(func.count()).select_from(InventoryItem).where(InventoryItem.company_id == company_id)) or 0
+        ),
+        "tasks": int(session.scalar(select(func.count()).select_from(TaskRecord).where(TaskRecord.company_id == company_id)) or 0),
+        "activity_jobs": int(
+            session.scalar(select(func.count()).select_from(ActivityJob).where(ActivityJob.company_id == company_id)) or 0
+        ),
+    }
+
+
+def _data_summary_text(summary: dict) -> str:
+    parts = []
+    for key, label in (
+        ("categories", "个品类"),
+        ("regions", "个区域"),
+        ("inventory_items", "条库存"),
+        ("tasks", "个任务"),
+        ("activity_jobs", "个活动任务"),
+    ):
+        if summary.get(key):
+            parts.append(f"{summary[key]} {label}")
+    return "、".join(parts)
 
 
 def delete_company(company_id: int) -> None:
@@ -1934,13 +1975,15 @@ def delete_company(company_id: int) -> None:
         row = session.get(Company, company_id)
         if row is None:
             raise ValueError("公司不存在")
-        if row.code == DEFAULT_COMPANY_CODE:
-            raise ValueError("锚点公司承载升级前的历史数据，不可删除")
         if row.is_default:
             raise ValueError("默认公司不可删除，请先把默认公司改成别家")
         count = session.scalar(select(func.count(User.id)).where(User.company_id == company_id)) or 0
         if count:
             raise ValueError(f"该公司下还有 {count} 个用户，请先把他们转移到其他公司")
+        # 有业务数据的公司不能删：删掉后品类/库存/任务会失去归属，界面上再也看不到
+        summary = company_data_summary(session, company_id)
+        if any(summary.values()):
+            raise ValueError(f"该公司下还有 {_data_summary_text(summary)}，不能删除")
         session.delete(row)
 
 

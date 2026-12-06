@@ -1181,11 +1181,19 @@ export interface Company {
   status: 'active' | 'disabled'
   /** 新账号默认归属的公司（同一时间只有一家） */
   is_default: boolean
-  /** 升级锚点（code=default，承载升级前的历史数据，代号锁定） */
+  /** 升级锚点（code=default）：仅用于内部定位，界面不再单独标注 */
   is_anchor: boolean
   note: string
   /** 该公司下的用户数（后端统计，用于删除前提示） */
   user_count: number
+  /** 该公司名下的业务数据量；有任何一项就不能停用/删除 */
+  data_summary?: {
+    categories: number
+    regions: number
+    inventory_items: number
+    tasks: number
+    activity_jobs: number
+  }
   created_at?: string | null
 }
 

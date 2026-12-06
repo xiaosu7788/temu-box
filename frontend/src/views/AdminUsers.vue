@@ -103,6 +103,8 @@ const canBulkEdit = computed(() => bulkForm.setDisplayName || bulkForm.setNote |
 // ---- 检索与筛选：用户多了以后表格必须有入口，不然只能翻页找 ----
 const keyword = ref('')
 const statusFilter = ref<'all' | 'pending' | 'approved' | 'rejected'>('all')
+/** 公司筛选：'all' = 全部；'none' = 未分配公司；数字 = 指定公司 */
+const companyFilter = ref<'all' | 'none' | number>('all')
 const permFilter = ref<'all' | 'no_modules' | 'no_categories' | 'store'>('all')
 
 const moduleLabels = computed(() => {
@@ -159,9 +161,19 @@ function adminTag(user: User): string {
   return `后台 · ${labels.slice(0, 2).join('/')}${labels.length > 2 ? ` 等 ${labels.length} 页` : ''}`
 }
 
+/** 按公司筛选后的用户集合：统计卡片和列表都以它为基准 */
+const companyFilteredUsers = computed(() => {
+  if (companyFilter.value === 'all') return users.value
+  if (companyFilter.value === 'none') return users.value.filter((user) => !user.company_id)
+  return users.value.filter((user) => user.company_id === companyFilter.value)
+})
+
+/** 有未分配公司的账号时才显示这个筛选项，避免多一个永远为空的选项 */
+const hasUnassignedUser = computed(() => users.value.some((user) => !user.company_id))
+
 const filteredUsers = computed(() => {
   const text = keyword.value.trim().toLowerCase()
-  return users.value.filter((user) => {
+  return companyFilteredUsers.value.filter((user) => {
     if (text) {
       const haystack = `${user.username} ${user.display_name || ''} ${user.note || ''}`.toLowerCase()
       if (!haystack.includes(text)) return false
@@ -183,7 +195,7 @@ const filteredUsers = computed(() => {
 })
 
 const stats = computed(() => {
-  const normal = users.value.filter((user) => user.role !== 'admin')
+  const normal = companyFilteredUsers.value.filter((user) => user.role !== 'admin')
   return {
     total: normal.length,
     pending: normal.filter((user) => user.status === 'pending').length,
@@ -548,6 +560,16 @@ onMounted(() => {
         <el-option label="待审核" value="pending" />
         <el-option label="已启用" value="approved" />
         <el-option label="已禁用" value="rejected" />
+      </el-select>
+      <el-select v-model="companyFilter" class="filter-select" aria-label="按公司筛选">
+        <el-option label="全部公司" value="all" />
+        <el-option
+          v-for="item in companyOptions"
+          :key="item.id"
+          :label="item.name"
+          :value="item.id"
+        />
+        <el-option v-if="hasUnassignedUser" label="未分配公司" value="none" />
       </el-select>
       <el-select v-model="permFilter" class="filter-select" aria-label="按权限筛选">
         <el-option label="全部权限" value="all" />
