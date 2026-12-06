@@ -68,6 +68,7 @@ from app.services.auth import admin_access, company_scope, current_user, hash_pa
 from app.services import audit, permissions, credential_cipher, product_create, product_templates, store_accounts, store_goods, store_kefu, store_kefu_actions, store_kefu_batch, store_kefu_retry, store_session, system, updater
 from app.services import pricing as pricing_service
 from app.services import tools as tool_service
+from app.tool_catalog import TOOLS as TOOL_CATALOG, tool_module_key
 from app.services.store_session import StoreError
 from app.services.categories import backfill_region_configs, category_allowed_pieces, category_skc_rules, create_category, delete_category, get_category, list_categories, TEMPLATE_TYPES, update_category
 from app.services.cleanup import cleanup_scheduler, purge_all, run_once as run_cleanup_once
@@ -147,6 +148,12 @@ def _module_rule(path: str, method: str) -> Optional[tuple[str, Optional[str]]]:
     if path.startswith("/api/inventory"):
         return ("inventory", None)
     if path.startswith("/api/tools"):
+        # 列表接口要「工具箱」本身；具体工具（/api/tools/<code>...）要该工具的细分权限
+        rest = path[len("/api/tools"):].strip("/")
+        if rest:
+            tool_code = rest.split("/")[0]
+            if any(item["code"] == tool_code for item in TOOL_CATALOG):
+                return (tool_module_key(tool_code), None)
         return ("tools", None)
     if path.startswith("/api/activities"):
         return ("activities", None)

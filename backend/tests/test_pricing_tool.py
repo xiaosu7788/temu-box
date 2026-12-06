@@ -50,6 +50,22 @@ def test_seventh_tier_is_not_served():
     assert "塞浦路斯" in row["countries"]
 
 
+def test_germany_baseline_row():
+    """第 0 档是德国本地基准：价差与三种加价恒为 0，目的国运费就是德国 DHL 运费。"""
+    result = pricing.calculate(pricing.DEFAULT_CONFIG, 4)
+    first = result["rows"][0]
+    assert first["key"] == "T0"
+    assert first["label"] == "0档"
+    assert first["countries"] == ["德国"]
+    assert first["baseline"] is True
+    # 起步价 = 德国价卡 1kg 折后价；运费 = 当前重量档位价（4kg → 5kg 档 4.0832 → 四位 4.08）
+    assert first["basic"] == 3.432
+    assert first["per_kg"] is None
+    assert first["dest_cost"] == result["german_cost"]["dhl"]
+    assert (first["spread_eur"], first["spread_rmb"]) == (0.0, 0.0)
+    assert (first["half_eur"], first["self_eur"], first["local_half_eur"]) == (0.0, 0.0, 0.0)
+
+
 def test_weight_changes_result_and_ceil_rule():
     light = pricing.calculate(pricing.DEFAULT_CONFIG, 2)
     heavy = pricing.calculate(pricing.DEFAULT_CONFIG, 20)
@@ -102,15 +118,28 @@ def _make_user(username: str, password: str, modules=None, admin_modules=None):
 
 
 def test_tools_api_and_permission_gate():
-    _make_user("tools_allowed", "UserPass12345", ["tools"])
+    from app.tool_catalog import tool_module_key
+
+    tool_key = tool_module_key("eu-pricing")
+    _make_user("tools_allowed", "UserPass12345", ["tools", tool_key])
     _make_user("tools_blocked", "UserPass12345", ["orders"])
-    _make_user("tools_admin", "UserPass12345", ["tools"], ["tools"])
+    # 只开了「工具箱」但没开这个工具：能看列表，进不去工具
+    _make_user("tools_list_only", "UserPass12345", ["tools"])
+    _make_user("tools_admin", "UserPass12345", ["tools", tool_key], ["tools"])
 
     with TestClient(app) as client:
         assert client.post("/api/auth/login", json={"username": "tools_blocked", "password": "UserPass12345"}).status_code == 200
         blocked = client.get("/api/tools")
         assert blocked.status_code == 403
         assert "工具箱" in blocked.json()["detail"]
+
+        # 有工具箱、没有该工具 → 列表能看，详情与计算 403
+        assert client.post("/api/auth/login", json={"username": "tools_list_only", "password": "UserPass12345"}).status_code == 200
+        assert client.get("/api/tools").status_code == 200
+        denied = client.get("/api/tools/eu-pricing")
+        assert denied.status_code == 403
+        assert "泛欧定价计算器" in denied.json()["detail"]
+        assert client.get("/api/tools/eu-pricing/calc", params={"weight": 4}).status_code == 403
 
         # 换一个有权账号再看（登录会覆盖 cookie）
         assert client.post("/api/auth/login", json={"username": "tools_allowed", "password": "UserPass12345"}).status_code == 200
@@ -119,6 +148,7 @@ def test_tools_api_and_permission_gate():
         codes = [item["code"] for item in listed.json()["items"]]
         assert "eu-pricing" in codes
         assert listed.json()["items"][0]["config_customized"] is False
+        assert listed.json()["items"][0]["module"] == tool_key
 
         detail = client.get("/api/tools/eu-pricing")
         assert detail.status_code == 200
@@ -127,6 +157,7 @@ def test_tools_api_and_permission_gate():
         calc = client.get("/api/tools/eu-pricing/calc", params={"weight": 4})
         assert calc.status_code == 200
         assert calc.json()["german_cost"]["total"] == 5.16
+        assert calc.json()["rows"][0]["key"] == "T0"
         assert client.get("/api/tools/eu-pricing/calc", params={"weight": 0}).status_code == 422
 
         # 普通用户动不了后台参数
@@ -134,7 +165,9 @@ def test_tools_api_and_permission_gate():
 
 
 def test_admin_can_update_and_reset_tool_config():
-    _make_user("tools_admin2", "UserPass12345", ["tools"], ["tools"])
+    from app.tool_catalog import tool_module_key
+
+    _make_user("tools_admin2", "UserPass12345", ["tools", tool_module_key("eu-pricing")], ["tools"])
     with TestClient(app) as client:
         assert client.post("/api/auth/login", json={"username": "tools_admin2", "password": "UserPass12345"}).status_code == 200
 

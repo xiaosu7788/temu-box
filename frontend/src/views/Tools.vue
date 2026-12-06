@@ -11,6 +11,7 @@ import { Box, Coin, Document, Grid, Money, Odometer, Refresh, Search, Setting, S
 import { getTools } from '../api'
 import type { ToolCard } from '../api'
 import { notifyError } from '../feedback'
+import { hasModule } from '../permissions'
 
 const router = useRouter()
 const loading = ref(false)
@@ -22,11 +23,13 @@ const keyword = ref('')
 /** 后端只给图标名，这里做一层白名单映射，避免动态 import 整个图标库 */
 const ICONS: Record<string, unknown> = { Money, Coin, Grid, Box, Setting, Document, Odometer, Star }
 
+/** 只保留被开通的工具（工具级细分权限） */
+const visibleTools = computed(() => tools.value.filter((tool) => !tool.module || hasModule(tool.module)))
+
 const tabs = computed(() => {
-  const all = tools.value.length
-  const items = [{ key: '全部', label: '全部', count: all }]
+  const items = [{ key: '全部', label: '全部', count: visibleTools.value.length }]
   for (const name of categories.value) {
-    const count = tools.value.filter((tool) => tool.category === name).length
+    const count = visibleTools.value.filter((tool) => tool.category === name).length
     if (count) items.push({ key: name, label: name, count })
   }
   return items
@@ -34,7 +37,7 @@ const tabs = computed(() => {
 
 const filtered = computed(() => {
   const text = keyword.value.trim().toLowerCase()
-  return tools.value.filter((tool) => {
+  return visibleTools.value.filter((tool) => {
     if (activeCategory.value !== '全部' && tool.category !== activeCategory.value) return false
     if (!text) return true
     const haystack = `${tool.name} ${tool.desc} ${tool.keywords || ''}`.toLowerCase()

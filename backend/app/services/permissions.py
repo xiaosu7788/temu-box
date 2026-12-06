@@ -20,6 +20,7 @@ from __future__ import annotations
 from typing import Optional
 
 from app.database import _dump_json_list, _load_json_list
+from app.tool_catalog import TOOLS, tool_module_key
 
 # 哨兵：显式「一个都不给」。它不是合法 key，normalize 时特殊处理。
 NONE_MARKER = "none"
@@ -123,6 +124,20 @@ STORE_MODULES = [
 # 不在一级列表里单独占一行。
 for _sub in STORE_MODULES:
     _sub["parent"] = "store"
+
+# 每个工具一个细分权限，挂在「工具箱」下面：只给用户开他能用的工具。
+# 目录来自 tool_catalog，新增工具自动获得权限项，不用改这里。
+for _tool in TOOLS:
+    MODULES.append(
+        {
+            "key": tool_module_key(_tool["code"]),
+            "label": _tool["name"],
+            "path": "",
+            "group": "业务",
+            "parent": "tools",
+            "desc": f"工具箱里的「{_tool['name']}」",
+        }
+    )
 
 MODULE_KEYS = [m["key"] for m in MODULES]
 STORE_MODULE_KEYS = [m["key"] for m in STORE_MODULES]

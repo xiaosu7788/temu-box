@@ -107,37 +107,40 @@ onMounted(load)
             <tr>
               <th rowspan="2">档位</th>
               <th rowspan="2">覆盖国家</th>
-              <th colspan="2">目的国运费 (EUR)</th>
+              <th colspan="3">目的国运费 (EUR)</th>
               <th colspan="2">价差</th>
               <th colspan="3">半托管加价</th>
               <th colspan="2">自营加价</th>
-              <th rowspan="2">本土店半托 (EUR)</th>
+              <th rowspan="2">本土店半托<br />(EUR)</th>
             </tr>
             <tr>
               <th>起步</th>
               <th>每kg</th>
+              <th>运费</th>
               <th>EUR</th>
-              <th>RMB</th>
+              <th class="eu-rmb-head">RMB</th>
               <th>EUR</th>
               <th>USD</th>
-              <th>RMB</th>
+              <th class="eu-rmb-head">RMB</th>
               <th>EUR</th>
               <th>USD</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="row in servableRows" :key="row.key">
+            <tr v-for="row in servableRows" :key="row.key" :class="{ 'eu-baseline': row.baseline }">
               <td class="eu-tier">{{ row.label }}</td>
               <td class="eu-countries">
                 <span v-for="name in row.countries" :key="name" class="eu-country">{{ name }}</span>
+                <span v-if="row.baseline" class="eu-baseline-tag">基准</span>
               </td>
               <td>{{ fmt(row.basic) }}</td>
-              <td>{{ fmt(row.per_kg, 4) }}</td>
-              <td class="eu-strong">{{ fmt(row.spread_eur, 3) }}</td>
-              <td>{{ fmt(row.spread_rmb) }}</td>
-              <td class="eu-strong">{{ fmt(row.half_eur) }}</td>
+              <td>{{ row.per_kg === null ? '档位计费' : fmt(row.per_kg, 4) }}</td>
+              <td>{{ fmt(row.dest_cost) }}</td>
+              <td>{{ fmt(row.spread_eur, 3) }}</td>
+              <td class="eu-rmb">{{ fmt(row.spread_rmb) }}</td>
+              <td>{{ fmt(row.half_eur) }}</td>
               <td>{{ fmt(row.half_usd) }}</td>
-              <td>{{ fmt(row.half_rmb) }}</td>
+              <td class="eu-rmb">{{ fmt(row.half_rmb) }}</td>
               <td>{{ fmt(row.self_eur) }}</td>
               <td>{{ fmt(row.self_usd) }}</td>
               <td>{{ fmt(row.local_half_eur) }}</td>
@@ -189,15 +192,35 @@ onMounted(load)
 .eu-summary__hint { font-size: 11px; color: var(--text-muted); line-height: 1.5; }
 
 .eu-table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; background: #fff; }
-.eu-table { width: 100%; border-collapse: collapse; font-size: 12px; min-width: 980px; }
-.eu-table th, .eu-table td { padding: 8px 10px; text-align: right; border-bottom: 1px solid var(--border); white-space: nowrap; }
-.eu-table thead th { color: var(--text-muted); font-weight: 600; background: #fafbfd; text-align: right; }
+.eu-table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12px; min-width: 1060px; }
+/* 数值区用实线表格呈现，行列对齐才好看 */
+.eu-table th, .eu-table td {
+  padding: 8px 10px; text-align: right; white-space: nowrap;
+  border-right: 1px solid var(--border); border-bottom: 1px solid var(--border);
+}
+.eu-table th:last-child, .eu-table td:last-child { border-right: none; }
+.eu-table tbody tr:last-child td { border-bottom: none; }
+.eu-table thead th { color: var(--text-muted); font-weight: 600; background: #fafbfd; }
+.eu-table thead tr:first-child th { border-bottom: 1px solid var(--border); }
 .eu-table thead th:nth-child(1), .eu-table thead th:nth-child(2) { text-align: left; }
 .eu-table tbody td:nth-child(1), .eu-table tbody td:nth-child(2) { text-align: left; }
-.eu-table tbody tr:hover { background: #f7faff; }
+.eu-table tbody tr:hover td { background: #f7faff; }
+
 .eu-tier { font-weight: 600; color: var(--text-strong); }
-.eu-strong { font-weight: 600; color: var(--primary); }
-.eu-countries { white-space: normal; min-width: 220px; }
+/* RMB 列是给国内同事看的，只有这几列高亮 */
+.eu-rmb { color: var(--primary); font-weight: 600; background: #f2f7ff; }
+.eu-rmb-head { color: var(--primary) !important; background: #e8f1ff !important; }
+.eu-table tbody tr:hover .eu-rmb { background: #e6efff; }
+/* 第 0 档（德国）是基准行，弱化处理 */
+.eu-baseline td { background: #fbfbfc; color: var(--text-muted); }
+.eu-baseline .eu-tier, .eu-baseline .eu-rmb { color: var(--text-regular); }
+.eu-baseline .eu-rmb { background: #f3f4f7; font-weight: 600; }
+.eu-baseline-tag {
+  margin-left: 6px; padding: 0 6px; color: var(--text-muted);
+  background: #eef0f4; border-radius: 4px; font-size: 11px;
+}
+
+.eu-countries { white-space: normal; min-width: 210px; }
 .eu-country { display: inline-block; margin: 1px 4px 1px 0; padding: 0 6px; color: var(--text-regular); background: #f2f4f8; border-radius: 4px; }
 
 .eu-skip { margin: 0; font-size: 12px; color: var(--text-muted); line-height: 1.7; }

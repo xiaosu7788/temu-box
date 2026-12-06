@@ -13,22 +13,7 @@ from typing import Optional
 
 from app.database import get_tool_config, reset_tool_config, save_tool_config
 from app.services import pricing
-
-# 分类顺序即界面 Tab 顺序
-CATEGORIES = ["定价", "计算", "其他"]
-
-TOOLS = [
-    {
-        "code": "eu-pricing",
-        "name": "泛欧定价计算器",
-        "desc": "输入实重，算出欧盟各国与德国的价差，以及半托管 / 自营 / 本土店三种定价差",
-        "category": "定价",
-        "icon": "Money",
-        "has_config": True,
-        "path": "/tools/eu-pricing",
-        "keywords": "泛欧 欧盟 定价 差价 运费 DHL 半托管 自营 本土店",
-    },
-]
+from app.tool_catalog import CATEGORIES, TOOLS, tool_module_key, tool_path
 
 # 有参数的工具在这里登记默认值
 DEFAULTS = {
@@ -37,13 +22,16 @@ DEFAULTS = {
 
 
 def list_tools(company_id: Optional[int] = None) -> list[dict]:
-    """工具列表。带上该公司是否保存过参数、当前版本。"""
+    """工具列表。带上该公司是否保存过参数、当前版本，以及各自需要的权限 key。"""
     items = []
     for tool in TOOLS:
         saved = get_tool_config(tool["code"], company_id) if tool.get("has_config") else None
         items.append(
             {
                 **tool,
+                "path": tool_path(tool["code"]),
+                # 前端据此过滤卡片：没有对应工具权限就不显示
+                "module": tool_module_key(tool["code"]),
                 "config_version": saved["version"] if saved else 0,
                 "config_customized": bool(saved),
                 "updated_at": saved["updated_at"] if saved else None,

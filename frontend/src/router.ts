@@ -25,6 +25,7 @@ const NoAccess = () => import('./views/NoAccess.vue')
 const Tools = () => import('./views/Tools.vue')
 const ToolDetail = () => import('./views/ToolDetail.vue')
 const AdminTools = () => import('./views/AdminTools.vue')
+const AdminToolConfig = () => import('./views/AdminToolConfig.vue')
 
 export const router = createRouter({
   history: createWebHistory(),
@@ -62,6 +63,7 @@ export const router = createRouter({
     { path: '/admin/settings', component: AdminSettings, meta: { title: '成本参数' } },
     { path: '/admin/activity-settings', component: AdminActivitySettings, meta: { title: '批量报活动设置' } },
     { path: '/admin/tools', component: AdminTools, meta: { title: '工具管理' } },
+    { path: '/admin/tools/:code', component: AdminToolConfig, meta: { title: '工具参数' } },
     { path: '/admin/inventory', component: AdminInventory, meta: { title: '库存管理' } },
     { path: '/admin/tasks', component: AdminTasks, meta: { title: '任务记录' } },
     { path: '/admin/store-users', component: AdminStoreUsers, meta: { title: '用户管理' } },

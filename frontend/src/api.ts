@@ -1399,6 +1399,8 @@ export interface ToolCard {
   icon: string
   has_config: boolean
   path: string
+  /** 该工具需要的权限 key（如 tool_eu_pricing）；没有就不显示卡片 */
+  module?: string
   keywords?: string
   /** 该公司保存过的参数版本；0 = 用默认值 */
   config_version: number
@@ -1417,6 +1419,8 @@ export interface EuPricingRow {
   countries: string[]
   colors: string[]
   not_served: boolean
+  /** 第 0 档德国基准行：价差与加价恒为 0 */
+  baseline?: boolean
   basic: number | null
   per_kg: number | null
   dest_cost: number | null

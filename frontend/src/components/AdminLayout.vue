@@ -122,7 +122,14 @@ const commandItems = computed<CommandItem[]>(() =>
 )
 
 const currentGroup = computed(() => visibleGroups.value.find((group) => group.children.some((leaf) => leaf.path === route.path)))
-const currentLeaf = computed(() => allLeaves.value.find((leaf) => leaf.path === route.path))
+const currentLeaf = computed(() => {
+  const exact = allLeaves.value.find((leaf) => leaf.path === route.path)
+  if (exact) return exact
+  // 子页面（如 /admin/tools/:code）没有自己的导航项，回退到最长的父路径，侧栏才有选中态
+  return allLeaves.value
+    .filter((leaf) => route.path.startsWith(leaf.path + '/'))
+    .sort((left, right) => right.path.length - left.path.length)[0]
+})
 
 const NAV_STATE_KEY = 'temubox.admin.expanded-groups'
 function loadExpanded(): string[] {
@@ -231,7 +238,7 @@ onBeforeUnmount(() => {
               v-for="leaf in group.children"
               :key="leaf.path"
               class="nav-child"
-              :class="{ active: route.path === leaf.path }"
+              :class="{ active: currentLeaf?.path === leaf.path }"
               type="button"
               @click="navigate(leaf.path)"
             >

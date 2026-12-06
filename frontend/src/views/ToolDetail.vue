@@ -11,6 +11,7 @@ import { ArrowLeft } from '@element-plus/icons-vue'
 import { getToolDetail } from '../api'
 import type { ToolCard } from '../api'
 import { notifyError } from '../feedback'
+import { hasModule } from '../permissions'
 import EuPricingCalculator from '../components/tools/EuPricingCalculator.vue'
 
 const route = useRoute()
@@ -26,6 +27,8 @@ const BODIES: Record<string, unknown> = {
   'eu-pricing': EuPricingCalculator,
 }
 const body = computed(() => BODIES[code.value] || null)
+/** 工具级细分权限：没开通就不渲染主体 */
+const allowed = computed(() => !tool.value?.module || hasModule(tool.value.module))
 
 async function load() {
   if (!code.value) return
@@ -59,7 +62,8 @@ onMounted(load)
       </span>
     </div>
 
-    <component :is="body" v-if="body" />
+    <component :is="body" v-if="body && allowed" />
+    <el-empty v-else-if="!loading && !allowed" description="没有这个工具的权限，请联系管理员开通" />
     <el-empty v-else-if="!loading" description="该工具还没有做详情页" />
   </section>
 </template>

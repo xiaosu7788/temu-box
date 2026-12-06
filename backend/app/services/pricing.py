@@ -226,6 +226,31 @@ def calculate(config: dict, weight: float) -> dict:
     german = german_total_cost(config, weight)
 
     rows = []
+    # 第 0 档 = 德国本地基准：自己跟自己比，价差与三种加价恒为 0。
+    # 放在最前面是为了让「加价多少」有一个直观的参照点。
+    first_card = config["german_price_card"][0]
+    rows.append(
+        {
+            "key": "T0",
+            "label": "0档",
+            "countries": ["德国"],
+            "colors": ["green"],
+            "not_served": False,
+            "baseline": True,
+            "basic": round(float(first_card["rate"]) * discount, 4),
+            "per_kg": None,  # 德国按重量档位计费，没有「每公斤」线性价
+            "dest_cost": round(german["dhl"], 4),
+            "spread_eur": 0.0,
+            "spread_rmb": 0.0,
+            "half_eur": 0.0,
+            "half_usd": 0.0,
+            "half_rmb": 0.0,
+            "self_eur": 0.0,
+            "self_usd": 0.0,
+            "local_half_eur": 0.0,
+        }
+    )
+
     for tier in config["tiers"]:
         countries = [c["name"] for c in tier.get("countries", [])]
         colors = sorted({c.get("color", "green") for c in tier.get("countries", [])})
@@ -237,6 +262,7 @@ def calculate(config: dict, weight: float) -> dict:
                     "countries": countries,
                     "colors": colors,
                     "not_served": True,
+                    "baseline": False,
                     "basic": None,
                     "per_kg": None,
                     "dest_cost": None,
@@ -265,6 +291,7 @@ def calculate(config: dict, weight: float) -> dict:
                 "countries": countries,
                 "colors": colors,
                 "not_served": False,
+                "baseline": False,
                 "basic": round(basic, 4),
                 "per_kg": round(per_kg, 4),
                 "dest_cost": round(dest_cost, 4),
