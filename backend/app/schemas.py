@@ -126,6 +126,15 @@ class AdminUserUpdateRequest(BaseModel):
 
 
 
+class UserApproveRequest(BaseModel):
+    """审核通过时可一并指定归属公司。
+
+    不传 = 保持注册时分配的默认公司（历史行为不变）。
+    """
+
+    company_id: Optional[int] = Field(default=None, ge=1)
+
+
 class AdminUserBulkUpdateRequest(BaseModel):
     user_ids: List[int] = Field(min_length=1, max_length=500)
     display_name: Optional[str] = Field(default=None, max_length=120)

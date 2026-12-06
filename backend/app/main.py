@@ -63,7 +63,7 @@ from app.database import (
     delete_inventory_category_def,
     save_activity_skc_rules,
 )
-from app.schemas import ActivitySkuRulesPayload, AdminUserBulkDeleteRequest, AdminUserBulkUpdateRequest, AdminUserUpdateRequest, CategoryCreateRequest, CategoryUpdateRequest, CompanyCreateRequest, CompanyUpdateRequest, HalfHeadcostCreateRequest, HalfHeadcostUpdateRequest, InventoryApplyRequest, InventoryCategoryCreateRequest, InventoryCategoryUpdateRequest, InventoryItemCreateRequest, InventoryItemUpdateRequest, LoginRequest, RegionCreateRequest, RegionUpdateRequest, RegisterRequest, SettingsPayload, SkuQueryRequest, StoreKefuActionRequest, StoreKefuBatchRequest, StoreKefuQueryBatchRequest, StoreKefuQueryRequest, StoreLoginRequest, SystemSettingsPayload, WeightHeadcostCreateRequest, WeightHeadcostUpdateRequest
+from app.schemas import ActivitySkuRulesPayload, AdminUserBulkDeleteRequest, AdminUserBulkUpdateRequest, AdminUserUpdateRequest, CategoryCreateRequest, CategoryUpdateRequest, CompanyCreateRequest, CompanyUpdateRequest, HalfHeadcostCreateRequest, HalfHeadcostUpdateRequest, InventoryApplyRequest, InventoryCategoryCreateRequest, InventoryCategoryUpdateRequest, InventoryItemCreateRequest, InventoryItemUpdateRequest, LoginRequest, RegionCreateRequest, RegionUpdateRequest, RegisterRequest, SettingsPayload, SkuQueryRequest, StoreKefuActionRequest, StoreKefuBatchRequest, StoreKefuQueryBatchRequest, StoreKefuQueryRequest, StoreLoginRequest, SystemSettingsPayload, UserApproveRequest, WeightHeadcostCreateRequest, WeightHeadcostUpdateRequest
 from app.services.auth import admin_access, company_scope, current_user, hash_password, login_user, make_session, public_user, store_user, validate_username
 from app.services import audit, permissions, credential_cipher, product_create, product_templates, store_accounts, store_goods, store_kefu, store_kefu_actions, store_kefu_batch, store_kefu_retry, store_session, system, updater
 from app.services.store_session import StoreError
@@ -2498,14 +2498,36 @@ def admin_view_store_credential(user_id: int, request: Request, admin: dict = De
 
 @app.post("/api/admin/users/{user_id}/approve")
 @app.post("/api/admin/users/{user_id}/enable", include_in_schema=False)
-def approve_user(user_id: int, request: Request, _admin: dict = Depends(admin_access)):
+def approve_user(
+    user_id: int,
+    request: Request,
+    payload: Optional[UserApproveRequest] = None,
+    _admin: dict = Depends(admin_access),
+):
+    """审核通过（启用）。
+
+    可顺带指定归属公司：新用户注册时落在「默认公司」，管理员审核时在哪个公司视角下
+    就放进哪家，省掉事后手动换绑。不传 company_id 则保持原归属（历史行为）。
+    """
     target = get_user(user_id)
     if not target or target["role"] == "admin":
         raise HTTPException(status_code=404, detail="普通用户不存在")
-    user = update_user_status(user_id, "approved")
+
+    company_id = payload.company_id if payload else None
+    company_name = ""
+    if company_id is not None:
+        company = get_company(company_id)
+        if not company:
+            raise HTTPException(status_code=400, detail="指定的公司不存在")
+        if company.get("status") != "active":
+            raise HTTPException(status_code=400, detail="停用的公司不能作为归属")
+        company_name = company["name"]
+
+    user = update_user_status(user_id, "approved", company_id)
     if not user:
         raise HTTPException(status_code=404, detail="用户不存在")
-    audit.record(_admin, "user.enable", "user", user["username"], "启用用户账号", request)
+    detail = f"启用用户账号（归属公司：{company_name}）" if company_name else "启用用户账号"
+    audit.record(_admin, "user.enable", "user", user["username"], detail, request)
     return public_user(user)
 
 

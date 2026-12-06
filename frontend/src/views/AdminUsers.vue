@@ -15,6 +15,7 @@ import {
 } from '../api'
 import type { Company } from '../api'
 import { confirmAction, notifyError, notifySuccess } from '../feedback'
+import { activeCompanyId } from '../companyState'
 import PermissionEditor from '../components/PermissionEditor.vue'
 import AdminPageHeader from '../components/AdminPageHeader.vue'
 import AdminFilterBar from '../components/AdminFilterBar.vue'
@@ -49,6 +50,52 @@ const companySaving = ref(false)
 const companyForm = reactive({ company_id: null as number | null })
 /** 当前登录账号 id：管理员改自己的公司后要刷新页面，否则视角会错位 */
 const currentUserId = ref<number | null>(null)
+// 审核通过时顺带指定归属公司：新用户注册后落在「默认公司」，不一定是管理员想要的那家
+const approveDialogVisible = ref(false)
+const approveTargets = ref<User[]>([])
+const approveCompanyId = ref<number | null>(null)
+const approveSaving = ref(false)
+const approveIsBulk = computed(() => approveTargets.value.length > 1)
+
+function companyNameOf(id: number | null): string {
+  return companyOptions.value.find((item) => item.id === id)?.name || ''
+}
+
+/** 默认选中管理员当前的公司视角；没切视角就沿用用户现有归属 */
+function openApproveDialog(targets: User[]) {
+  approveTargets.value = targets
+  approveCompanyId.value = activeCompanyId.value ?? targets[0]?.company_id ?? null
+  approveDialogVisible.value = true
+}
+
+async function confirmApprove() {
+  if (!approveTargets.value.length) return
+  if (!approveCompanyId.value) {
+    notifyError(new Error('请选择归属公司'))
+    return
+  }
+  approveSaving.value = true
+  try {
+    if (approveTargets.value.length === 1) {
+      const updated = await updateUserStatus(approveTargets.value[0].id, 'approve', approveCompanyId.value)
+      const idx = users.value.findIndex((item) => item.id === updated.id)
+      if (idx >= 0) users.value[idx] = { ...users.value[idx], ...updated }
+      notifySuccess(`已通过审核，归属「${updated.company_name || companyNameOf(approveCompanyId.value)}」`)
+    } else {
+      const ids = approveTargets.value.map((item) => item.id)
+      const result = await bulkUpdateAdminUsers({ user_ids: ids, status: 'approved', company_id: approveCompanyId.value })
+      selectedUsers.value = []
+      notifySuccess(`已通过 ${result.updated} 个用户，归属「${companyNameOf(approveCompanyId.value)}」`)
+    }
+    approveDialogVisible.value = false
+    approveTargets.value = []
+    await load()
+  } catch (error) {
+    notifyError(error)
+  } finally {
+    approveSaving.value = false
+  }
+}
 const bulkForm = reactive({ setDisplayName: false, display_name: '', setNote: false, note: '', setCompany: false, company_id: null as number | null })
 const selectedIds = computed(() => selectedUsers.value.filter((user) => user.role !== 'admin').map((user) => user.id))
 const canBulkEdit = computed(() => bulkForm.setDisplayName || bulkForm.setNote || bulkForm.setCompany)
@@ -224,6 +271,11 @@ function formatLocalDateTime(value?: string | null) {
 }
 
 async function changeStatus(user: User, action: 'approve' | 'enable' | 'disable') {
+  // 审核通过要选公司：新用户注册时落在「默认公司」，不一定是对的
+  if (action === 'approve') {
+    openApproveDialog([user])
+    return
+  }
   try {
     Object.assign(user, await updateUserStatus(user.id, action))
     notifySuccess(action === 'disable' ? '用户已禁用' : '用户已启用')
@@ -380,7 +432,11 @@ async function saveBulkEdit() {
 
 async function bulkSetStatus(status: 'approved' | 'rejected') {
   if (!selectedIds.value.length) return
-  const label = status === 'approved' ? '启用' : '禁用'
+  if (status === 'approved') {
+    openApproveDialog([...selectedUsers.value])
+    return
+  }
+  const label = '禁用'
   if (!await confirmAction(`确定${label}选中的 ${selectedIds.value.length} 个用户吗？`, `批量${label}`)) return
   bulkSaving.value = true
   try {
@@ -654,6 +710,33 @@ onMounted(() => {
         <el-button @click="companyDialogVisible = false">取消</el-button>
         <el-button type="primary" :loading="companySaving" :disabled="!companyForm.company_id" @click="saveCompany">
           保存绑定
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="approveDialogVisible" title="通过审核" width="min(460px, calc(100vw - 32px))" :close-on-click-modal="false" destroy-on-close>
+      <p class="bulk-summary">
+        <template v-if="approveIsBulk">将通过 {{ approveTargets.length }} 个用户的审核。</template>
+        <template v-else>将通过 <strong>{{ approveTargets[0]?.username }}</strong> 的审核。</template>
+        新用户注册时会先落到「默认公司」，这里选定归属后就只属于这家公司。
+      </p>
+      <el-form label-position="top">
+        <el-form-item label="归属公司">
+          <el-select v-model="approveCompanyId" placeholder="选择公司" style="width: 100%">
+            <el-option
+              v-for="item in companyOptions"
+              :key="item.id"
+              :label="item.status === 'active' ? item.name : `${item.name}（已停用）`"
+              :value="item.id"
+              :disabled="item.status !== 'active'"
+            />
+          </el-select>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="approveDialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="approveSaving" :disabled="!approveCompanyId" @click="confirmApprove">
+          通过并归入该公司
         </el-button>
       </template>
     </el-dialog>

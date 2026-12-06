@@ -1976,14 +1976,19 @@ def create_user(username: str, password_hash: str, display_name: str = "", role:
         return {**user_dict(row), "password_hash": row.password_hash}
 
 
-def update_user_status(user_id: int, status: str) -> Optional[dict]:
+def update_user_status(user_id: int, status: str, company_id: Optional[int] = None) -> Optional[dict]:
+    """改账号状态。`company_id` 传了才动归属公司（审核通过时可直接指定）。"""
     with db_session() as session:
         row = session.get(User, user_id)
         if not row:
             return None
         row.status = status
         row.approved_at = datetime.now(timezone.utc) if status == "approved" else None
-        return user_dict(row)
+        if company_id is not None:
+            row.company_id = int(company_id)
+        session.flush()
+        company = session.get(Company, row.company_id) if row.company_id else None
+        return {**user_dict(row), "company_name": company.name if company else ""}
 
 
 def update_user_credentials(

@@ -144,6 +144,91 @@ def test_bind_user_to_company():
         assert all(item["company_id"] == company["id"] for item in bulk.json()["items"])
 
 
+def test_approve_user_can_assign_company():
+    """审核通过时可以直接指定归属公司，省掉事后换绑。"""
+    ensure_default_company()
+    target = create_company("approve-target", "审核目标公司")
+    disabled = create_company("approve-off", "停用公司")
+    from app.database import update_company
+
+    update_company(disabled["id"], status="disabled")
+
+    create_user("approve_admin", hash_password("UserPass12345"), role="admin", status="approved")
+    applicant = create_user("approve_applicant", hash_password("UserPass12345"), status="pending")
+
+    with TestClient(app) as client:
+        _login(client, "approve_admin", "UserPass12345")
+
+        # 停用的公司不能作为归属
+        blocked = client.post(f"/api/admin/users/{applicant['id']}/approve", json={"company_id": disabled["id"]})
+        assert blocked.status_code == 400
+        assert "停用" in blocked.json()["detail"]
+
+        # 不存在的公司
+        assert client.post(f"/api/admin/users/{applicant['id']}/approve", json={"company_id": 999999}).status_code == 400
+
+        # 正常指定
+        ok = client.post(f"/api/admin/users/{applicant['id']}/approve", json={"company_id": target["id"]})
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["status"] == "approved"
+        assert ok.json()["company_id"] == target["id"]
+        assert ok.json()["company_name"] == target["name"]
+
+        # 落库生效
+        row = next(u for u in list_users() if u["id"] == applicant["id"])
+        assert row["company_id"] == target["id"]
+
+
+def test_approve_user_without_company_keeps_original():
+    """不传公司时保持注册时分配的默认公司（历史行为不变）。"""
+    ensure_default_company()
+    create_user("approve_admin2", hash_password("UserPass12345"), role="admin", status="approved")
+    applicant = create_user("approve_applicant2", hash_password("UserPass12345"), status="pending")
+    before = next(u for u in list_users() if u["id"] == applicant["id"])["company_id"]
+
+    with TestClient(app) as client:
+        _login(client, "approve_admin2", "UserPass12345")
+        ok = client.post(f"/api/admin/users/{applicant['id']}/approve")
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["company_id"] == before
+
+
+def test_register_lands_in_default_company():
+    """注册即落到「默认公司」（is_default），审核前就已确定归属。"""
+    from app.database import default_company_id
+
+    with TestClient(app) as client:
+        created = client.post("/api/auth/register", json={"username": "fresh_register_user", "password": "UserPass12345"})
+        assert created.status_code == 200, created.text
+
+    row = next(u for u in list_users() if u["username"] == "fresh_register_user")
+    assert row["status"] == "pending"
+    assert row["company_id"] == default_company_id()
+
+
+def test_bulk_approve_can_assign_company():
+    """批量审核走 /api/admin/users/bulk，同样支持指定公司（前端批量通过走这条路）。"""
+    ensure_default_company()
+    target = create_company("bulk-approve", "批量审核目标")
+    create_user("bulk_approve_admin", hash_password("UserPass12345"), role="admin", status="approved")
+    a = create_user("bulk_applicant_a", hash_password("UserPass12345"), status="pending")
+    b = create_user("bulk_applicant_b", hash_password("UserPass12345"), status="pending")
+
+    with TestClient(app) as client:
+        _login(client, "bulk_approve_admin", "UserPass12345")
+        result = client.patch(
+            "/api/admin/users/bulk",
+            json={"user_ids": [a["id"], b["id"]], "status": "approved", "company_id": target["id"]},
+        )
+        assert result.status_code == 200, result.text
+        assert result.json()["updated"] == 2
+
+    rows = {u["id"]: u for u in list_users()}
+    for uid in (a["id"], b["id"]):
+        assert rows[uid]["status"] == "approved"
+        assert rows[uid]["company_id"] == target["id"]
+
+
 def test_non_admin_cannot_manage_companies():
     create_user("plain_user", hash_password("UserPass12345"), status="approved")
     with TestClient(app) as client:

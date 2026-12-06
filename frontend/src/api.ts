@@ -1155,8 +1155,10 @@ export async function getPermissionCatalog() {
 
 export type AdminUserStatusAction = 'approve' | 'enable' | 'disable'
 
-export async function updateUserStatus(id: number, status: AdminUserStatusAction) {
-  const { data } = await http.post<User>(`/admin/users/${id}/${status}`)
+export async function updateUserStatus(id: number, status: AdminUserStatusAction, companyId?: number | null) {
+  // 审核通过时可顺带指定归属公司；不传则保持原归属
+  const body = status === 'approve' && companyId ? { company_id: companyId } : undefined
+  const { data } = await http.post<User>(`/admin/users/${id}/${status}`, body)
   return data
 }
 
