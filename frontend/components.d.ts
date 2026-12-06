@@ -68,6 +68,7 @@ declare module 'vue' {
     ElTooltip: typeof import('element-plus/es')['ElTooltip']
     ElTree: typeof import('element-plus/es')['ElTree']
     ElUpload: typeof import('element-plus/es')['ElUpload']
+    EuPricingCalculator: typeof import('./src/components/tools/EuPricingCalculator.vue')['default']
     FileUploadCard: typeof import('./src/components/FileUploadCard.vue')['default']
     FloatingTaskCenter: typeof import('./src/components/FloatingTaskCenter.vue')['default']
     GoodsDetailDrawer: typeof import('./src/components/GoodsDetailDrawer.vue')['default']

@@ -170,6 +170,25 @@ class Category(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), server_default=func.now())
 
 
+class ToolConfig(Base):
+    """工具参数（按公司隔离）。
+
+    工具本身（名称/说明/分类/图标）是代码里的静态目录，只有**参数**需要落库，
+    这样新增工具不用建表，改参数又不用发版。
+    """
+
+    __tablename__ = "tool_configs"
+    __table_args__ = (UniqueConstraint("company_id", "tool_code", name="uq_tool_config_company_code"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    company_id: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1", index=True)
+    tool_code: Mapped[str] = mapped_column(String(64), index=True)
+    config_json: Mapped[str] = mapped_column(Text)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    updated_by: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
 class RegionConfig(Base):
     __tablename__ = "region_configs"
     # 显式存 company_id：region/category 已各自带公司，但这里冗余一份便于统一过滤，
@@ -2974,3 +2993,65 @@ def load_batch_state(user_id: int) -> Optional[dict]:
             return data if isinstance(data, dict) else None
     except Exception:  # noqa: BLE001
         return None
+
+
+# ==================== 工具参数（按公司隔离） ====================
+
+
+def get_tool_config(tool_code: str, company_id: Optional[int] = None) -> Optional[dict]:
+    """读回某个工具保存过的参数；没保存过返回 None（调用方自行回退到默认参数）。"""
+    with db_session() as session:
+        cid = _company_or_default(session, company_id)
+        row = session.scalars(
+            select(ToolConfig).where(ToolConfig.company_id == cid, ToolConfig.tool_code == tool_code)
+        ).first()
+        if row is None:
+            return None
+        try:
+            config = json.loads(row.config_json)
+        except json.JSONDecodeError:
+            return None
+        return {
+            "config": config if isinstance(config, dict) else {},
+            "version": int(row.version or 1),
+            "updated_by": row.updated_by,
+            "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+        }
+
+
+def save_tool_config(tool_code: str, config: dict, company_id: Optional[int] = None, updated_by: Optional[int] = None) -> dict:
+    """保存工具参数；每保存一次 version +1，便于事后确认某个结果用的哪版参数。"""
+    encoded = json.dumps(config, ensure_ascii=False)
+    with db_session() as session:
+        cid = _company_or_default(session, company_id)
+        row = session.scalars(
+            select(ToolConfig).where(ToolConfig.company_id == cid, ToolConfig.tool_code == tool_code)
+        ).first()
+        if row is None:
+            row = ToolConfig(company_id=cid, tool_code=tool_code, config_json=encoded, version=1, updated_by=updated_by)
+            session.add(row)
+        else:
+            row.config_json = encoded
+            row.version = int(row.version or 1) + 1
+            row.updated_by = updated_by
+            row.updated_at = datetime.now(timezone.utc)
+        session.flush()
+        return {
+            "config": config,
+            "version": int(row.version),
+            "updated_by": row.updated_by,
+            "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+        }
+
+
+def reset_tool_config(tool_code: str, company_id: Optional[int] = None) -> bool:
+    """删掉保存的参数，回落到代码里的默认值。"""
+    with db_session() as session:
+        cid = _company_or_default(session, company_id)
+        row = session.scalars(
+            select(ToolConfig).where(ToolConfig.company_id == cid, ToolConfig.tool_code == tool_code)
+        ).first()
+        if row is None:
+            return False
+        session.delete(row)
+        return True

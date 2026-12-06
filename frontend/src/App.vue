@@ -9,6 +9,7 @@ import {
   Box,
   Calendar,
   Clock,
+  SetUp,
   Collection,
   DataAnalysis,
   Menu as MenuIcon,
@@ -70,12 +71,13 @@ const baseMenuItems: NavItem[] = [
   { path: '/inventory', label: '库存管理', icon: Box },
   { path: '/activities', label: '批量报名活动', icon: Calendar },
   { path: '/tasks', label: '任务记录', icon: Clock },
+  { path: '/tools', label: '工具箱', icon: SetUp },
 ]
 
 // 店铺管理入口按模块准入动态渲染（管理员在「用户管理」里逐个开通）；
 // 开通后是「我的店铺」可展开分组，子菜单对应三个二级页面。
 const menuItems = computed<NavItem[]>(() => {
-  const [orders, inventory, activities, tasks] = baseMenuItems
+  const [orders, inventory, activities, tasks, tools] = baseMenuItems
   // 上一版这里有个 `if (!storeFeatureEnabled.value) return baseMenuItems` 的提前返回，
   // 会把权限过滤整个绕过（店铺功能一关就是全员全菜单）。店铺开关只影响店铺分组。
   const allowed = allowedModules.value
@@ -98,6 +100,7 @@ const menuItems = computed<NavItem[]>(() => {
     entries.push({ path: '/store', label: '店铺管理', icon: Shop, children: storeChildren })
   }
   if (allowed.includes('tasks')) entries.push(tasks)
+  if (allowed.includes('tools')) entries.push(tools)
   return entries
 })
 

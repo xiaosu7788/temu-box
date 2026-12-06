@@ -85,6 +85,7 @@ const navGroups: NavGroup[] = [
       { path: '/admin/settings', label: '成本参数', icon: SetUp, keywords: '头程 操作费 利润', module: 'settings' },
       { path: '/admin/activity-settings', label: '活动设置', icon: PriceTag, keywords: '报名 SKC 规则', module: 'activity' },
       { path: '/admin/inventory', label: '库存管理', icon: Box, keywords: '库存表 上传 明细', module: 'inventory' },
+      { path: '/admin/tools', label: '工具管理', icon: Tools, keywords: '工具 泛欧 定价 参数', module: 'tools' },
     ],
   },
   {

@@ -76,6 +76,13 @@ MODULES = [
         "desc": "查看自己提交的批量任务与结果",
     },
     {
+        "key": "tools",
+        "label": "工具箱",
+        "path": "/tools",
+        "group": "业务",
+        "desc": "泛欧定价计算器等小工具",
+    },
+    {
         "key": "store",
         "label": "店铺管理",
         "path": "/store",
@@ -194,6 +201,13 @@ ADMIN_MODULES = [
         "path": "/admin/activity-settings",
         "group": "业务配置",
         "desc": "活动默认值、SKC 识别规则",
+    },
+    {
+        "key": "tools",
+        "label": "工具管理",
+        "path": "/admin/tools",
+        "group": "业务配置",
+        "desc": "工具箱里各工具的参数（价格表、汇率、利润率等）",
     },
     {
         "key": "store_users",
@@ -398,6 +412,7 @@ ADMIN_PATH_MODULES = (
     ("/api/admin/region-configs", "settings"),
     ("/api/admin/settings", "settings"),
     ("/api/admin/activity-settings", "activity"),
+    ("/api/admin/tools", "tools"),
     ("/api/admin/activity-tasks", "tasks"),
     ("/api/admin/tasks", "tasks"),
     ("/api/admin/monitoring", "monitoring"),

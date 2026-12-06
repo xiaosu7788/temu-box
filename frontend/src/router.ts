@@ -22,6 +22,9 @@ const AdminSystemSettings = () => import('./views/AdminSystemSettings.vue')
 const AdminAuditLogs = () => import('./views/AdminAuditLogs.vue')
 const AdminMonitoring = () => import('./views/AdminMonitoring.vue')
 const NoAccess = () => import('./views/NoAccess.vue')
+const Tools = () => import('./views/Tools.vue')
+const ToolDetail = () => import('./views/ToolDetail.vue')
+const AdminTools = () => import('./views/AdminTools.vue')
 
 export const router = createRouter({
   history: createWebHistory(),
@@ -49,6 +52,8 @@ export const router = createRouter({
       ],
     },
     { path: '/tasks', component: TaskHistory, meta: { title: '任务记录' } },
+    { path: '/tools', component: Tools, meta: { title: '工具箱' } },
+    { path: '/tools/:code', component: ToolDetail, meta: { title: '工具' } },
     { path: '/admin', redirect: '/admin/monitoring' },
     { path: '/admin/companies', component: AdminCompanies, meta: { title: '公司管理' } },
     { path: '/admin/users', component: AdminUsers, meta: { title: '用户管理' } },
@@ -56,6 +61,7 @@ export const router = createRouter({
     { path: '/admin/categories', component: AdminCategories, meta: { title: '品类管理' } },
     { path: '/admin/settings', component: AdminSettings, meta: { title: '成本参数' } },
     { path: '/admin/activity-settings', component: AdminActivitySettings, meta: { title: '批量报活动设置' } },
+    { path: '/admin/tools', component: AdminTools, meta: { title: '工具管理' } },
     { path: '/admin/inventory', component: AdminInventory, meta: { title: '库存管理' } },
     { path: '/admin/tasks', component: AdminTasks, meta: { title: '任务记录' } },
     { path: '/admin/store-users', component: AdminStoreUsers, meta: { title: '用户管理' } },

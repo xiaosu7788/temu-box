@@ -2,7 +2,7 @@
 
 import { ref } from 'vue'
 
-export const ALL_MODULES = ['orders', 'inventory', 'activities', 'tasks', 'store'] as const
+export const ALL_MODULES = ['orders', 'inventory', 'activities', 'tasks', 'tools', 'store'] as const
 export const ALL_STORE_MODULES = ['goods', 'create', 'kefu', 'actions'] as const
 /** 后台模块：与后端 permissions.ADMIN_MODULES 一一对应（顺序也保持一致）。 */
 export const ALL_ADMIN_MODULES = [
@@ -15,6 +15,7 @@ export const ALL_ADMIN_MODULES = [
   'regions',
   'settings',
   'activity',
+  'tools',
   'store_users',
   'store_center',
   'companies',
@@ -89,6 +90,7 @@ const PATH_MODULE: Array<[RegExp, string]> = [
   [/^\/inventory/, 'inventory'],
   [/^\/activities/, 'activities'],
   [/^\/tasks/, 'tasks'],
+  [/^\/tools/, 'tools'],
   [/^\/store/, 'store'],
 ]
 
@@ -106,6 +108,7 @@ export function firstAllowedPath(): string {
     inventory: '/inventory',
     activities: '/activities',
     tasks: '/tasks',
+    tools: '/tools',
     store: '/store/goods',
   }
   for (const key of ALL_MODULES) {
@@ -148,6 +151,7 @@ const ADMIN_PATH_MODULE: Array<[RegExp, string]> = [
   [/^\/admin\/regions/, 'regions'],
   [/^\/admin\/settings/, 'settings'],
   [/^\/admin\/activity-settings/, 'activity'],
+  [/^\/admin\/tools/, 'tools'],
   [/^\/admin\/store-users/, 'store_users'],
   [/^\/admin\/store-sessions/, 'store_users'],
   [/^\/admin\/store-center/, 'store_center'],
@@ -166,6 +170,7 @@ const ADMIN_MODULE_PATH: Record<string, string> = {
   regions: '/admin/regions',
   settings: '/admin/settings',
   activity: '/admin/activity-settings',
+  tools: '/admin/tools',
   store_users: '/admin/store-users',
   store_center: '/admin/store-center',
   companies: '/admin/companies',

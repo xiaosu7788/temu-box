@@ -1388,3 +1388,107 @@ export async function getVersion() {
   const { data } = await http.get<VersionInfo>('/version')
   return data
 }
+
+// ==================== 工具箱 ====================
+
+export interface ToolCard {
+  code: string
+  name: string
+  desc: string
+  category: string
+  icon: string
+  has_config: boolean
+  path: string
+  keywords?: string
+  /** 该公司保存过的参数版本；0 = 用默认值 */
+  config_version: number
+  config_customized: boolean
+  updated_at: string | null
+}
+
+export interface ToolList {
+  categories: string[]
+  items: ToolCard[]
+}
+
+export interface EuPricingRow {
+  key: string
+  label: string
+  countries: string[]
+  colors: string[]
+  not_served: boolean
+  basic: number | null
+  per_kg: number | null
+  dest_cost: number | null
+  spread_eur: number | null
+  spread_rmb: number | null
+  half_eur: number | null
+  half_usd: number | null
+  half_rmb: number | null
+  self_eur: number | null
+  self_usd: number | null
+  local_half_eur: number | null
+}
+
+export interface EuPricingResult {
+  weight: number
+  billable_kg: number
+  german_reference: number
+  german_cost: { dhl: number; inbound: number; outbound: number; total: number; rmb: number; usd: number }
+  rates: { discount: number; profit_rate: number; commission_rate: number; tax_rate: number; german_ref_rule: string }
+  rows: EuPricingRow[]
+  notes: string[]
+  config_version?: number
+  config_customized?: boolean
+}
+
+export async function getTools() {
+  const { data } = await http.get<ToolList>('/tools')
+  return data
+}
+
+export async function getToolDetail(code: string) {
+  const { data } = await http.get<{ tool: ToolCard; config: Record<string, unknown>; meta: { version: number; customized: boolean; updated_at: string | null } }>(
+    `/tools/${encodeURIComponent(code)}`,
+  )
+  return data
+}
+
+export async function calcEuPricing(weight: number) {
+  const { data } = await http.get<EuPricingResult>('/tools/eu-pricing/calc', { params: { weight } })
+  return data
+}
+
+export async function getAdminTools() {
+  const { data } = await http.get<ToolList>('/admin/tools')
+  return data
+}
+
+export async function getAdminTool(code: string) {
+  const { data } = await http.get<{
+    tool: ToolCard
+    config: Record<string, unknown>
+    meta: { version: number; customized: boolean; updated_at: string | null }
+    defaults: Record<string, unknown>
+  }>(`/admin/tools/${encodeURIComponent(code)}`)
+  return data
+}
+
+export async function updateAdminTool(code: string, config: Record<string, unknown>) {
+  const { data } = await http.put<{ message: string; config: Record<string, unknown>; version: number }>(
+    `/admin/tools/${encodeURIComponent(code)}`,
+    config,
+  )
+  return data
+}
+
+export async function resetAdminTool(code: string) {
+  const { data } = await http.post<{ message: string; reset: boolean }>(`/admin/tools/${encodeURIComponent(code)}/reset`)
+  return data
+}
+
+/** 用未保存的草稿参数试算（保存前看效果） */
+export async function previewAdminTool(code: string, config: Record<string, unknown>, weight: number) {
+  const { data } = await http.post<EuPricingResult>(`/admin/tools/${encodeURIComponent(code)}/preview`, { config, weight })
+  return data
+}

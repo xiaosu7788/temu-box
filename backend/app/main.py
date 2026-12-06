@@ -66,6 +66,8 @@ from app.database import (
 from app.schemas import ActivitySkuRulesPayload, AdminUserBulkDeleteRequest, AdminUserBulkUpdateRequest, AdminUserUpdateRequest, CategoryCreateRequest, CategoryUpdateRequest, CompanyCreateRequest, CompanyUpdateRequest, HalfHeadcostCreateRequest, HalfHeadcostUpdateRequest, InventoryApplyRequest, InventoryCategoryCreateRequest, InventoryCategoryUpdateRequest, InventoryItemCreateRequest, InventoryItemUpdateRequest, LoginRequest, RegionCreateRequest, RegionUpdateRequest, RegisterRequest, SettingsPayload, SkuQueryRequest, StoreKefuActionRequest, StoreKefuBatchRequest, StoreKefuQueryBatchRequest, StoreKefuQueryRequest, StoreLoginRequest, SystemSettingsPayload, UserApproveRequest, WeightHeadcostCreateRequest, WeightHeadcostUpdateRequest
 from app.services.auth import admin_access, company_scope, current_user, hash_password, login_user, make_session, public_user, store_user, validate_username
 from app.services import audit, permissions, credential_cipher, product_create, product_templates, store_accounts, store_goods, store_kefu, store_kefu_actions, store_kefu_batch, store_kefu_retry, store_session, system, updater
+from app.services import pricing as pricing_service
+from app.services import tools as tool_service
 from app.services.store_session import StoreError
 from app.services.categories import backfill_region_configs, category_allowed_pieces, category_skc_rules, create_category, delete_category, get_category, list_categories, TEMPLATE_TYPES, update_category
 from app.services.cleanup import cleanup_scheduler, purge_all, run_once as run_cleanup_once
@@ -144,6 +146,8 @@ def _module_rule(path: str, method: str) -> Optional[tuple[str, Optional[str]]]:
         return ("store", None)
     if path.startswith("/api/inventory"):
         return ("inventory", None)
+    if path.startswith("/api/tools"):
+        return ("tools", None)
     if path.startswith("/api/activities"):
         return ("activities", None)
     if path.startswith("/api/tasks"):
@@ -2868,6 +2872,99 @@ def admin_update_system_settings(payload: SystemSettingsPayload, request: Reques
             "activities": activity_task_manager.pool_stats(),
         },
     }
+
+
+# ==================== 工具箱 ====================
+# 工具目录是静态的（services/tools.py），参数按公司存在 tool_configs 表；
+# 没保存过就回退到默认参数，所以开箱即用。
+
+
+@app.get("/api/tools")
+def tools_index(_user: dict = Depends(current_user), company: Optional[int] = Depends(company_scope)):
+    """工具卡片墙用：目录 + 该公司是否自定义过参数。"""
+    return {"categories": tool_service.CATEGORIES, "items": tool_service.list_tools(company)}
+
+
+@app.get("/api/tools/{tool_code}")
+def tool_detail(tool_code: str, _user: dict = Depends(current_user), company: Optional[int] = Depends(company_scope)):
+    tool = tool_service.get_tool(tool_code)
+    if tool is None:
+        raise HTTPException(status_code=404, detail="工具不存在")
+    config, meta = tool_service.resolve_config(tool_code, company)
+    return {"tool": tool, "config": config, "meta": meta}
+
+
+@app.get("/api/tools/{tool_code}/calc")
+def tool_calc(
+    tool_code: str,
+    weight: float = Query(..., gt=0, le=pricing_service.MAX_WEIGHT),
+    _user: dict = Depends(current_user),
+    company: Optional[int] = Depends(company_scope),
+):
+    """按重量实时计算。目前只有泛欧定价挂了算法。"""
+    if tool_code != "eu-pricing":
+        raise HTTPException(status_code=400, detail="该工具不支持计算")
+    config, meta = tool_service.resolve_config(tool_code, company)
+    return {
+        **pricing_service.calculate(config, weight),
+        "config_version": meta["version"],
+        "config_customized": meta["customized"],
+    }
+
+
+@app.get("/api/admin/tools")
+def admin_tools(_admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
+    return {"categories": tool_service.CATEGORIES, "items": tool_service.list_tools(company)}
+
+
+@app.get("/api/admin/tools/{tool_code}")
+def admin_tool_detail(tool_code: str, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
+    tool = tool_service.get_tool(tool_code)
+    if tool is None:
+        raise HTTPException(status_code=404, detail="工具不存在")
+    config, meta = tool_service.resolve_config(tool_code, company)
+    return {"tool": tool, "config": config, "meta": meta, "defaults": tool_service.DEFAULTS.get(tool_code, {})}
+
+
+@app.put("/api/admin/tools/{tool_code}")
+def admin_update_tool(tool_code: str, payload: dict, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
+    try:
+        saved = tool_service.update_config(tool_code, payload, company, _admin.get("id"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    audit.record(_admin, "tool.config.update", "tool", tool_code, f"更新工具参数（版本 {saved['version']}）", request)
+    return {"message": "工具参数已保存", **saved}
+
+
+@app.post("/api/admin/tools/{tool_code}/preview")
+def admin_tool_preview(tool_code: str, payload: dict, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
+    """用「还没保存的草稿参数」试算，方便保存前先看效果。"""
+    if tool_code != "eu-pricing":
+        raise HTTPException(status_code=400, detail="该工具不支持预览")
+    raw = payload or {}
+    try:
+        weight = float(raw.get("weight") or 4)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="重量必须是数字") from None
+    if not (0 < weight <= pricing_service.MAX_WEIGHT):
+        raise HTTPException(status_code=400, detail=f"重量必须在 0 ~ {pricing_service.MAX_WEIGHT} 之间")
+    current, _ = tool_service.resolve_config(tool_code, company)
+    try:
+        config = pricing_service.normalize_config(raw.get("config") or {}, base=current)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return pricing_service.calculate(config, weight)
+
+
+@app.post("/api/admin/tools/{tool_code}/reset")
+def admin_reset_tool(tool_code: str, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
+    try:
+        changed = tool_service.revert_config(tool_code, company)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if changed:
+        audit.record(_admin, "tool.config.reset", "tool", tool_code, "恢复工具默认参数", request)
+    return {"message": "已恢复默认参数" if changed else "当前就是默认参数", "reset": changed}
 
 
 @app.get("/api/admin/audit-logs")
