@@ -412,6 +412,7 @@ onMounted(load)
 .preview-table table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .preview-table th, .preview-table td { padding: 6px 8px; border: 1px solid var(--border); text-align: right; }
 .preview-table th:first-child, .preview-table td:first-child { text-align: left; }
-.preview-table thead th { color: var(--text-muted); background: #fafbfd; }
+.preview-table thead th { color: var(--text-muted); background: #fafbfd; text-align: center; }
+.preview-table thead th:first-child { text-align: left; }
 .preview-table .rmb { color: var(--primary); font-weight: 600; background: #f2f7ff; }
 </style>

@@ -200,9 +200,11 @@ onMounted(load)
 }
 .eu-table th:last-child, .eu-table td:last-child { border-right: none; }
 .eu-table tbody tr:last-child td { border-bottom: none; }
-.eu-table thead th { color: var(--text-muted); font-weight: 600; background: #fafbfd; }
+.eu-table thead th { color: var(--text-muted); font-weight: 600; background: #fafbfd; text-align: center; }
 .eu-table thead tr:first-child th { border-bottom: 1px solid var(--border); }
-.eu-table thead th:nth-child(1), .eu-table thead th:nth-child(2) { text-align: left; }
+/* 前两列是文字列，左对齐；其余（含 colspan 分组表头）居中，否则文字会贴到合并单元格右边 */
+.eu-table thead tr:first-child th:nth-child(1),
+.eu-table thead tr:first-child th:nth-child(2) { text-align: left; }
 .eu-table tbody td:nth-child(1), .eu-table tbody td:nth-child(2) { text-align: left; }
 .eu-table tbody tr:hover td { background: #f7faff; }
 
