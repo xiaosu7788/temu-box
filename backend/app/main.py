@@ -1832,7 +1832,10 @@ def create_profit_preset(payload: dict, request: Request, user: dict = Depends(c
     rules = _preset_rules(payload)
     if not rules:
         raise HTTPException(status_code=400, detail="至少要有一条 ID 利润条件")
-    saved = save_activity_profit_preset(user["id"], name, rules, company)
+    try:
+        saved = save_activity_profit_preset(user["id"], name, rules, company)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     audit.record(user, "activity.preset.save", "activity_preset", str(saved["id"]), f"保存 ID 利润预设「{name}」（{len(rules)} 条）", request)
     return saved
 
@@ -1843,7 +1846,10 @@ def update_profit_preset(preset_id: int, payload: dict, request: Request, user: 
     rules = _preset_rules(payload)
     if not rules:
         raise HTTPException(status_code=400, detail="至少要有一条 ID 利润条件")
-    saved = save_activity_profit_preset(user["id"], name, rules, company, preset_id=preset_id)
+    try:
+        saved = save_activity_profit_preset(user["id"], name, rules, company, preset_id=preset_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     audit.record(user, "activity.preset.update", "activity_preset", str(preset_id), f"更新 ID 利润预设「{name}」（{len(rules)} 条）", request)
     return saved
 

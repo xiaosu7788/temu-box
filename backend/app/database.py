@@ -3132,6 +3132,18 @@ def save_activity_profit_preset(
                     ActivityProfitPreset.name == name,
                 )
             ).first()
+        elif row.name != name:
+            # 改名时不能撞上自己的另一条预设，否则唯一约束会抛 IntegrityError（500）
+            dup = session.scalars(
+                select(ActivityProfitPreset).where(
+                    ActivityProfitPreset.company_id == cid,
+                    ActivityProfitPreset.user_id == int(user_id),
+                    ActivityProfitPreset.name == name,
+                    ActivityProfitPreset.id != row.id,
+                )
+            ).first()
+            if dup is not None:
+                raise ValueError(f"已有同名预设「{name}」，换一个名字")
         if row is None:
             row = ActivityProfitPreset(company_id=cid, user_id=int(user_id), name=name, rules_json=encoded)
             session.add(row)

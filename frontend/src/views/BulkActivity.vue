@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ArrowDown, ArrowUp, CopyDocument, Delete, Download, Plus, RefreshRight, Search, UploadFilled } from '@element-plus/icons-vue'
+import { ArrowDown, ArrowUp, CopyDocument, Delete, Download, EditPen, Plus, RefreshRight, Search, UploadFilled } from '@element-plus/icons-vue'
 import type { UploadFile, UploadFiles, UploadUserFile } from 'element-plus'
 import { activityDownloadUrl, createActivityProfitPreset, deleteActivityProfitPreset, getActivityProfitPresets, getActivityTask, getActivityTasks, getSettings, previewActivitySkuRules, processBulkActivity, updateActivityProfitPreset } from '../api'
 import type { ActivityProfitPreset } from '../api'
@@ -242,32 +242,46 @@ async function applyProfitPreset(presetId: number | null) {
   notifySuccess(`已套用预设「${preset.name}」（${preset.rules.length} 条）`)
 }
 
-async function saveProfitPreset() {
+async function saveProfitPreset(mode: 'new' | 'update' = 'new') {
   if (!idProfitRules.value.length) {
     notifyWarning('当前没有可保存的条件，先添加几条再保存')
     return
   }
-  let name = ''
-  const input = await promptText('给这套 ID 利润条件起个名字，以后可以一键套用', '保存为预设', {
-    initialValue: selectedPreset.value?.name || '',
-    placeholder: '例如：主推款加利润',
-    validate: (value) => (value.length > 60 ? '名称不能超过 60 个字符' : true),
-  })
+  const target = mode === 'update' ? selectedPreset.value : null
+  if (mode === 'update' && !target) return
+
+  const input = await promptText(
+    mode === 'update'
+      ? '可以顺手改个名字；保存后这个预设的条件会被当前条件替换'
+      : '给这套 ID 利润条件起个名字，以后可以一键套用',
+    mode === 'update' ? '更新预设' : '保存为预设',
+    {
+      initialValue: target?.name || '',
+      placeholder: '例如：主推款加利润',
+      validate: (value) => (value.length > 60 ? '名称不能超过 60 个字符' : true),
+    },
+  )
   if (input === null) return
-  name = input
 
   presetSaving.value = true
   try {
-    const existing = profitPresets.value.find((item) => item.name === name)
-    if (existing) {
-      if (!await confirmAction(`已有同名预设「${name}」，用当前条件覆盖它吗？`, '覆盖预设')) return
-      await updateActivityProfitPreset(existing.id, name, idProfitRules.value)
-      notifySuccess(`已覆盖预设「${name}」`)
-      selectedPresetId.value = existing.id
+    if (target) {
+      if (!await confirmAction(`用当前 ${idProfitRules.value.length} 条条件更新预设「${target.name}」？`, '更新预设')) return
+      await updateActivityProfitPreset(target.id, input, idProfitRules.value)
+      notifySuccess(`已更新预设「${input}」`)
+      selectedPresetId.value = target.id
     } else {
-      const saved = await createActivityProfitPreset(name, idProfitRules.value)
-      notifySuccess(`已保存预设「${saved.name}」`)
-      selectedPresetId.value = saved.id
+      const existing = profitPresets.value.find((item) => item.name === input)
+      if (existing) {
+        if (!await confirmAction(`已有同名预设「${input}」，用当前条件覆盖它吗？`, '覆盖预设')) return
+        await updateActivityProfitPreset(existing.id, input, idProfitRules.value)
+        notifySuccess(`已覆盖预设「${input}」`)
+        selectedPresetId.value = existing.id
+      } else {
+        const saved = await createActivityProfitPreset(input, idProfitRules.value)
+        notifySuccess(`已保存预设「${saved.name}」`)
+        selectedPresetId.value = saved.id
+      }
     }
     profitPresets.value = await getActivityProfitPresets()
   } catch (error) {
@@ -710,7 +724,7 @@ onBeforeUnmount(stopPolling)
       <div class="activity-preset-bar">
         <div class="activity-preset-bar__head">
           <strong>我的预设</strong>
-          <span>{{ profitPresets.length ? '选中后点「套用」替换当前条件' : '还没有预设；把当前条件存下来，下次报活动就能一键套用' }}</span>
+          <span>{{ profitPresets.length ? '选中后可套用 / 更新 / 删除；改完条件点「更新所选预设」写回' : '还没有预设；把当前条件存下来，下次报活动就能一键套用' }}</span>
         </div>
         <div class="activity-preset-bar__body">
           <el-select
@@ -728,7 +742,8 @@ onBeforeUnmount(stopPolling)
             />
           </el-select>
           <el-button type="primary" :disabled="!selectedPresetId" @click="applyProfitPreset(selectedPresetId)">套用</el-button>
-          <el-button :icon="Plus" :loading="presetSaving" @click="saveProfitPreset">保存当前条件为预设</el-button>
+          <el-button :icon="EditPen" :loading="presetSaving" :disabled="!selectedPresetId" @click="saveProfitPreset('update')">更新所选预设</el-button>
+          <el-button :icon="Plus" :loading="presetSaving" @click="saveProfitPreset('new')">保存为新预设</el-button>
           <el-button :icon="Delete" type="danger" plain :loading="presetSaving" :disabled="!selectedPresetId" @click="removeProfitPreset">删除预设</el-button>
         </div>
       </div>

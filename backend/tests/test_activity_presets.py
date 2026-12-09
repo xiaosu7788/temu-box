@@ -78,6 +78,26 @@ def test_preset_validation():
         assert "SPU" in bad_type.json()["detail"]
 
 
+def test_preset_rename_collision_returns_400():
+    """改名撞上自己的另一条预设要报 400，而不是撞唯一约束变成 500。"""
+    _make_user("preset_rename", "UserPass12345")
+    with TestClient(app) as client:
+        _login(client, "preset_rename", "UserPass12345")
+        first = client.post("/api/activities/profit-presets", json={"name": "甲", "rules": RULES}).json()
+        client.post("/api/activities/profit-presets", json={"name": "乙", "rules": RULES})
+
+        conflict = client.put(f"/api/activities/profit-presets/{first['id']}", json={"name": "乙", "rules": RULES})
+        assert conflict.status_code == 400
+        assert "同名" in conflict.json()["detail"]
+
+        # 改成没人用的名字正常成功
+        ok = client.put(f"/api/activities/profit-presets/{first['id']}", json={"name": "丙", "rules": RULES})
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["name"] == "丙"
+        # 改名后两条都在
+        assert len(client.get("/api/activities/profit-presets").json()["items"]) == 2
+
+
 def test_preset_is_per_user_and_per_company():
     """预设跟着人走：别人看不到、删不掉；换公司也看不到。"""
     alpha = create_company("preset-alpha", "预设A公司")
