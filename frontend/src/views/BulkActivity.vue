@@ -2,8 +2,9 @@
 import { computed, onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ArrowDown, ArrowUp, CopyDocument, Delete, Download, Plus, RefreshRight, Search, UploadFilled } from '@element-plus/icons-vue'
 import type { UploadFile, UploadFiles, UploadUserFile } from 'element-plus'
-import { activityDownloadUrl, getActivityTask, getActivityTasks, getSettings, previewActivitySkuRules, processBulkActivity } from '../api'
-import { notifyError, notifySuccess, notifyWarning } from '../feedback'
+import { activityDownloadUrl, createActivityProfitPreset, deleteActivityProfitPreset, getActivityProfitPresets, getActivityTask, getActivityTasks, getSettings, previewActivitySkuRules, processBulkActivity, updateActivityProfitPreset } from '../api'
+import type { ActivityProfitPreset } from '../api'
+import { confirmAction, notifyError, notifySuccess, notifyWarning, promptText } from '../feedback'
 import type { ActivityIdProfitRule, ActivityIdType, ActivitySetMapping, ActivitySingleRule, ActivitySkuPreview, ActivitySkuPreviewItem, ActivitySkuRules, ActivityTaskItem } from '../types'
 import CostRules from '../components/CostRules.vue'
 import FileUploadCard from '../components/FileUploadCard.vue'
@@ -204,12 +205,102 @@ function removeIdProfitRule(index: number) {
   idProfitRules.value.splice(index, 1)
 }
 
+// ==================== ID 利润预设 ====================
+// 把自己常用的「ID → 利润调整」存下来，下次报活动一键套用，不用重填。
+// 预设按 (公司, 用户) 存，换公司不会串。
+
+const profitPresets = ref<ActivityProfitPreset[]>([])
+const selectedPresetId = ref<number | null>(null)
+const presetSaving = ref(false)
+const presetsLoaded = ref(false)
+
+const selectedPreset = computed(() => profitPresets.value.find((item) => item.id === selectedPresetId.value) || null)
+
+async function loadProfitPresets(force = false) {
+  if (presetsLoaded.value && !force) return
+  try {
+    profitPresets.value = await getActivityProfitPresets()
+    presetsLoaded.value = true
+  } catch (error) {
+    notifyError(error)
+  }
+}
+
+async function applyProfitPreset(presetId: number | null) {
+  if (!presetId) return
+  const preset = profitPresets.value.find((item) => item.id === presetId)
+  if (!preset) return
+  if (
+    idProfitRules.value.length
+    && !await confirmAction(
+      `套用预设「${preset.name}」会覆盖当前 ${idProfitRules.value.length} 条条件，确定吗？`,
+      '套用预设',
+    )
+  ) return
+  idProfitRules.value = preset.rules.map((rule) => ({ ...rule }))
+  useCustomIdProfitRules.value = true
+  notifySuccess(`已套用预设「${preset.name}」（${preset.rules.length} 条）`)
+}
+
+async function saveProfitPreset() {
+  if (!idProfitRules.value.length) {
+    notifyWarning('当前没有可保存的条件，先添加几条再保存')
+    return
+  }
+  let name = ''
+  const input = await promptText('给这套 ID 利润条件起个名字，以后可以一键套用', '保存为预设', {
+    initialValue: selectedPreset.value?.name || '',
+    placeholder: '例如：主推款加利润',
+    validate: (value) => (value.length > 60 ? '名称不能超过 60 个字符' : true),
+  })
+  if (input === null) return
+  name = input
+
+  presetSaving.value = true
+  try {
+    const existing = profitPresets.value.find((item) => item.name === name)
+    if (existing) {
+      if (!await confirmAction(`已有同名预设「${name}」，用当前条件覆盖它吗？`, '覆盖预设')) return
+      await updateActivityProfitPreset(existing.id, name, idProfitRules.value)
+      notifySuccess(`已覆盖预设「${name}」`)
+      selectedPresetId.value = existing.id
+    } else {
+      const saved = await createActivityProfitPreset(name, idProfitRules.value)
+      notifySuccess(`已保存预设「${saved.name}」`)
+      selectedPresetId.value = saved.id
+    }
+    profitPresets.value = await getActivityProfitPresets()
+  } catch (error) {
+    notifyError(error)
+  } finally {
+    presetSaving.value = false
+  }
+}
+
+async function removeProfitPreset() {
+  const preset = selectedPreset.value
+  if (!preset) return
+  if (!await confirmAction(`删除预设「${preset.name}」？已提交的任务不受影响。`, '删除预设')) return
+  presetSaving.value = true
+  try {
+    await deleteActivityProfitPreset(preset.id)
+    notifySuccess('预设已删除')
+    selectedPresetId.value = null
+    profitPresets.value = await getActivityProfitPresets()
+  } catch (error) {
+    notifyError(error)
+  } finally {
+    presetSaving.value = false
+  }
+}
+
 function openIdProfitDialog(fromSwitch = false) {
   idDialogOpenedBySwitch.value = fromSwitch
   idRuleDraftType.value = 'SPU'
   idRuleDraftIds.value = ''
   idRuleDraftProfit.value = 0
   idProfitDialogVisible.value = true
+  void loadProfitPresets()
 }
 
 function handleIdProfitToggle(enabled: boolean) {
@@ -615,6 +706,33 @@ onBeforeUnmount(stopPolling)
       destroy-on-close
       @closed="closeIdProfitDialog"
     >
+      <!-- 我的预设：存下来下次一键套用 -->
+      <div class="activity-preset-bar">
+        <div class="activity-preset-bar__head">
+          <strong>我的预设</strong>
+          <span>{{ profitPresets.length ? '选中后点「套用」替换当前条件' : '还没有预设；把当前条件存下来，下次报活动就能一键套用' }}</span>
+        </div>
+        <div class="activity-preset-bar__body">
+          <el-select
+            v-model="selectedPresetId"
+            class="activity-preset-select"
+            placeholder="选择已保存的预设"
+            clearable
+            :disabled="!profitPresets.length"
+          >
+            <el-option
+              v-for="preset in profitPresets"
+              :key="preset.id"
+              :label="`${preset.name}（${preset.rules.length} 条）`"
+              :value="preset.id"
+            />
+          </el-select>
+          <el-button type="primary" :disabled="!selectedPresetId" @click="applyProfitPreset(selectedPresetId)">套用</el-button>
+          <el-button :icon="Plus" :loading="presetSaving" @click="saveProfitPreset">保存当前条件为预设</el-button>
+          <el-button :icon="Delete" type="danger" plain :loading="presetSaving" :disabled="!selectedPresetId" @click="removeProfitPreset">删除预设</el-button>
+        </div>
+      </div>
+
       <div class="activity-id-profit-form">
         <div class="activity-id-profit-form-heading">
           <strong>批量添加条件</strong>

@@ -1496,3 +1496,33 @@ export async function previewAdminTool(code: string, config: Record<string, unkn
   const { data } = await http.post<EuPricingResult>(`/admin/tools/${encodeURIComponent(code)}/preview`, { config, weight })
   return data
 }
+
+// ==================== 活动 ID 利润预设 ====================
+
+export interface ActivityProfitPreset {
+  id: number
+  name: string
+  rules: ActivityIdProfitRule[]
+  created_at: string | null
+  updated_at: string | null
+}
+
+export async function getActivityProfitPresets() {
+  const { data } = await http.get<{ items: ActivityProfitPreset[] }>('/activities/profit-presets')
+  return data.items
+}
+
+export async function createActivityProfitPreset(name: string, rules: ActivityIdProfitRule[]) {
+  const { data } = await http.post<ActivityProfitPreset>('/activities/profit-presets', { name, rules })
+  return data
+}
+
+export async function updateActivityProfitPreset(id: number, name: string, rules: ActivityIdProfitRule[]) {
+  const { data } = await http.put<ActivityProfitPreset>(`/activities/profit-presets/${id}`, { name, rules })
+  return data
+}
+
+export async function deleteActivityProfitPreset(id: number) {
+  const { data } = await http.delete<{ message: string }>(`/activities/profit-presets/${id}`)
+  return data
+}

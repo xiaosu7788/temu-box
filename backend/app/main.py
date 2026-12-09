@@ -32,6 +32,9 @@ from app.database import (
     list_product_create_logs,
     get_temu_session,
     create_user,
+    delete_activity_profit_preset,
+    list_activity_profit_presets,
+    save_activity_profit_preset,
     database_status,
     create_inventory_item,
     delete_inventory_item,
@@ -1795,6 +1798,62 @@ async def process_bulk_activity(
 @app.get("/api/activities")
 def list_activity_tasks(limit: int = Query(50, ge=1, le=100), user: dict = Depends(current_user)):
     return {"items": activity_task_manager.list(user["id"], limit)}
+
+
+# ==================== 活动 ID 利润预设 ====================
+# 用户把自己常用的「ID → 利润调整」存下来，报活动时一键套用。
+# 路由必须声明在 /api/activities/{job_id} 之前，否则会被当成 job_id。
+
+
+def _preset_rules(payload: dict) -> list:
+    try:
+        return normalize_id_profit_rules((payload or {}).get("rules"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _preset_name(payload: dict) -> str:
+    name = str((payload or {}).get("name") or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="预设名称不能为空")
+    if len(name) > 60:
+        raise HTTPException(status_code=400, detail="预设名称不能超过 60 个字符")
+    return name
+
+
+@app.get("/api/activities/profit-presets")
+def list_profit_presets(user: dict = Depends(current_user), company: Optional[int] = Depends(company_scope)):
+    return {"items": list_activity_profit_presets(user["id"], company)}
+
+
+@app.post("/api/activities/profit-presets", status_code=201)
+def create_profit_preset(payload: dict, request: Request, user: dict = Depends(current_user), company: Optional[int] = Depends(company_scope)):
+    name = _preset_name(payload)
+    rules = _preset_rules(payload)
+    if not rules:
+        raise HTTPException(status_code=400, detail="至少要有一条 ID 利润条件")
+    saved = save_activity_profit_preset(user["id"], name, rules, company)
+    audit.record(user, "activity.preset.save", "activity_preset", str(saved["id"]), f"保存 ID 利润预设「{name}」（{len(rules)} 条）", request)
+    return saved
+
+
+@app.put("/api/activities/profit-presets/{preset_id}")
+def update_profit_preset(preset_id: int, payload: dict, request: Request, user: dict = Depends(current_user), company: Optional[int] = Depends(company_scope)):
+    name = _preset_name(payload)
+    rules = _preset_rules(payload)
+    if not rules:
+        raise HTTPException(status_code=400, detail="至少要有一条 ID 利润条件")
+    saved = save_activity_profit_preset(user["id"], name, rules, company, preset_id=preset_id)
+    audit.record(user, "activity.preset.update", "activity_preset", str(preset_id), f"更新 ID 利润预设「{name}」（{len(rules)} 条）", request)
+    return saved
+
+
+@app.delete("/api/activities/profit-presets/{preset_id}")
+def delete_profit_preset(preset_id: int, request: Request, user: dict = Depends(current_user), company: Optional[int] = Depends(company_scope)):
+    if not delete_activity_profit_preset(preset_id, user["id"], company):
+        raise HTTPException(status_code=404, detail="预设不存在")
+    audit.record(user, "activity.preset.delete", "activity_preset", str(preset_id), "删除 ID 利润预设", request)
+    return {"message": "预设已删除"}
 
 
 @app.get("/api/activities/{job_id}")

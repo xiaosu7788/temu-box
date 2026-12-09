@@ -229,6 +229,25 @@ class ActivityJob(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
+class ActivityProfitPreset(Base):
+    """用户自己保存的「ID 利润条件」预设，报活动时可一键套用。
+
+    按 (公司, 用户) 隔离：预设跟着人走，换公司后不会串到别的公司。
+    同一用户下名称唯一，重复保存同名会覆盖（前端会先确认）。
+    """
+
+    __tablename__ = "activity_profit_presets"
+    __table_args__ = (UniqueConstraint("company_id", "user_id", "name", name="uq_activity_profit_preset_name"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    company_id: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1", index=True)
+    user_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(60))
+    rules_json: Mapped[str] = mapped_column(Text, default="[]")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
 class Company(Base):
     """公司分组（数据域）。
 
@@ -3052,6 +3071,83 @@ def reset_tool_config(tool_code: str, company_id: Optional[int] = None) -> bool:
             select(ToolConfig).where(ToolConfig.company_id == cid, ToolConfig.tool_code == tool_code)
         ).first()
         if row is None:
+            return False
+        session.delete(row)
+        return True
+
+
+# ==================== 活动 ID 利润预设（按公司 + 用户隔离） ====================
+
+
+def _profit_preset_dict(row: ActivityProfitPreset) -> dict:
+    try:
+        rules = json.loads(row.rules_json or "[]")
+    except json.JSONDecodeError:
+        rules = []
+    return {
+        "id": row.id,
+        "name": row.name,
+        "rules": rules if isinstance(rules, list) else [],
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+    }
+
+
+def list_activity_profit_presets(user_id: int, company_id: Optional[int] = None) -> list[dict]:
+    with db_session() as session:
+        cid = _company_or_default(session, company_id)
+        rows = session.scalars(
+            select(ActivityProfitPreset)
+            .where(ActivityProfitPreset.company_id == cid, ActivityProfitPreset.user_id == int(user_id))
+            .order_by(ActivityProfitPreset.updated_at.desc(), ActivityProfitPreset.id.desc())
+        ).all()
+        return [_profit_preset_dict(row) for row in rows]
+
+
+def save_activity_profit_preset(
+    user_id: int,
+    name: str,
+    rules: list,
+    company_id: Optional[int] = None,
+    preset_id: Optional[int] = None,
+) -> dict:
+    """新建或更新预设。
+
+    同名已存在时更新那一条（同一用户下名称唯一），避免用户重复点保存报错。
+    """
+    encoded = json.dumps(rules, ensure_ascii=False)
+    with db_session() as session:
+        cid = _company_or_default(session, company_id)
+        row = None
+        if preset_id is not None:
+            row = session.get(ActivityProfitPreset, int(preset_id))
+            if row is not None and (row.user_id != int(user_id) or row.company_id != cid):
+                # 别人的预设不能被改，按「不存在」处理，不泄露存在性
+                row = None
+        if row is None:
+            row = session.scalars(
+                select(ActivityProfitPreset).where(
+                    ActivityProfitPreset.company_id == cid,
+                    ActivityProfitPreset.user_id == int(user_id),
+                    ActivityProfitPreset.name == name,
+                )
+            ).first()
+        if row is None:
+            row = ActivityProfitPreset(company_id=cid, user_id=int(user_id), name=name, rules_json=encoded)
+            session.add(row)
+        else:
+            row.name = name
+            row.rules_json = encoded
+            row.updated_at = datetime.now(timezone.utc)
+        session.flush()
+        return _profit_preset_dict(row)
+
+
+def delete_activity_profit_preset(preset_id: int, user_id: int, company_id: Optional[int] = None) -> bool:
+    with db_session() as session:
+        cid = _company_or_default(session, company_id)
+        row = session.get(ActivityProfitPreset, int(preset_id))
+        if row is None or row.user_id != int(user_id) or row.company_id != cid:
             return False
         session.delete(row)
         return True

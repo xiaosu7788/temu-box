@@ -439,6 +439,13 @@ a:focus-visible {
 .activity-id-profit-dialog .el-dialog__header, .activity-id-profit-dialog .el-dialog__footer { flex: 0 0 auto; }
 .activity-id-profit-dialog .el-dialog__body { min-height: 0; max-height: none; flex: 1 1 auto; overflow: hidden; display: flex; flex-direction: column; }
 .activity-id-profit-form { padding-bottom: 18px; border-bottom: 1px solid var(--border); }
+/* 「我的预设」：把常用 ID 利润条件存下来复用，省得每次重填 */
+.activity-preset-bar { display: flex; flex-direction: column; gap: 8px; padding-bottom: 16px; margin-bottom: 16px; border-bottom: 1px solid var(--border); }
+.activity-preset-bar__head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.activity-preset-bar__head strong { color: var(--text-regular); font-size: 13px; }
+.activity-preset-bar__head span { color: var(--text-muted); font-size: 12px; }
+.activity-preset-bar__body { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.activity-preset-select { width: 260px; }
 .activity-id-profit-form-heading { display: grid; gap: 4px; margin-bottom: 16px; }
 .activity-id-profit-form-heading strong, .activity-id-profit-current strong { color: var(--text-regular); font-size: 13px; }
 .activity-id-profit-form-heading span, .activity-id-profit-current span { color: var(--muted); font-size: 12px; line-height: 1.5; }
