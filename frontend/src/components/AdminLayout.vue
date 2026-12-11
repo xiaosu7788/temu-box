@@ -8,7 +8,7 @@
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { canAdminModule, firstAllowedPath } from '../permissions'
+import { canAdminModule, firstAllowedPath, isAdminUser } from '../permissions'
 import {
   ArrowDown,
   ArrowLeft,
@@ -51,7 +51,7 @@ const inventoryPage = computed(() => route.path === '/admin/inventory')
 const displayName = computed(() => props.user.display_name || props.user.username)
 const avatarText = computed(() => [...displayName.value][0]?.toUpperCase() || '管')
 
-type NavLeaf = { path: string; label: string; icon: Component; keywords?: string; module: string }
+type NavLeaf = { path: string; label: string; icon: Component; keywords?: string; module: string; adminOnly?: boolean }
 type NavGroup = { key: string; label: string; icon: Component; children: NavLeaf[] }
 
 // `module` 对应后端 permissions.ADMIN_MODULES 的 key，导航按当前用户的后台权限过滤
@@ -72,6 +72,7 @@ const navGroups: NavGroup[] = [
     children: [
       { path: '/admin/companies', label: '公司管理', icon: OfficeBuilding, keywords: '公司 分组 数据域 归属', module: 'companies' },
       { path: '/admin/users', label: '用户管理', icon: UserFilled, keywords: '账号 权限 品类 角色', module: 'users' },
+      { path: '/admin/permission-groups', label: '权限组', icon: UserFilled, keywords: '角色 预设 权限模板', module: 'permission_groups', adminOnly: true },
       { path: '/admin/store-users', label: '店铺用户', icon: UserFilled, keywords: '会员 店铺账号 准入', module: 'store_users' },
     ],
   },
@@ -109,7 +110,7 @@ const navGroups: NavGroup[] = [
 /** 只保留当前用户有权限的后台页面；组内empty的整组隐藏。 */
 const visibleGroups = computed<NavGroup[]>(() =>
   navGroups
-    .map((group) => ({ ...group, children: group.children.filter((leaf) => canAdminModule(leaf.module)) }))
+    .map((group) => ({ ...group, children: group.children.filter((leaf) => canAdminModule(leaf.module) && (!leaf.adminOnly || isAdminUser.value)) }))
     .filter((group) => group.children.length > 0),
 )
 

@@ -10,16 +10,18 @@ import {
   getCompanies,
   getMe,
   getPermissionCatalog,
+  getPermissionGroups,
   updateAdminUser,
   updateUserStatus,
 } from '../api'
-import type { Company } from '../api'
+import type { Company, PermissionGroup } from '../api'
 import { confirmAction, notifyError, notifySuccess } from '../feedback'
 import { activeCompanyId } from '../companyState'
 import PermissionEditor from '../components/PermissionEditor.vue'
 import AdminPageHeader from '../components/AdminPageHeader.vue'
 import AdminFilterBar from '../components/AdminFilterBar.vue'
 import type { PermissionCatalog, User } from '../types'
+import { isAdminUser } from '../permissions'
 
 const users = ref<User[]>([])
 const selectedUsers = ref<User[]>([])
@@ -54,22 +56,50 @@ const currentUserId = ref<number | null>(null)
 const approveDialogVisible = ref(false)
 const approveTargets = ref<User[]>([])
 const approveCompanyId = ref<number | null>(null)
+const approvePermissionGroupId = ref<number | null>(null)
+const approvePermissionGroups = ref<PermissionGroup[]>([])
 const approveSaving = ref(false)
 const approveIsBulk = computed(() => approveTargets.value.length > 1)
+const canApplyApprovalGroup = computed(() => isAdminUser.value && approveTargets.value.length > 0 && approveTargets.value.every((user) => user.status === 'pending'))
+const selectedApprovalGroup = computed(() => approvePermissionGroups.value.find((item) => item.id === approvePermissionGroupId.value) ?? null)
+
+function approvalGroupSuffix(): string {
+  const group = approvePermissionGroups.value.find((item) => item.id === approvePermissionGroupId.value)
+  return group ? `，套用权限组「${group.name}」` : ''
+}
+
+function approvalGroupSummary(group: PermissionGroup): string {
+  const modules = group.permissions.modules.length + group.permissions.store_modules.length
+  const categoryText = group.permissions.categories.includes('*') ? '全部品类' : `${group.permissions.categories.length} 项品类`
+  const adminText = group.permissions.admin_modules.length ? ` · ${group.permissions.admin_modules.length} 个后台页面` : ''
+  return `${modules} 项权限 · ${categoryText}${adminText}`
+}
 
 function companyNameOf(id: number | null): string {
   return companyOptions.value.find((item) => item.id === id)?.name || ''
 }
 
 /** 默认选中管理员当前的公司视角；没切视角就沿用用户现有归属 */
-function openApproveDialog(targets: User[]) {
+async function openApproveDialog(targets: User[]) {
   approveTargets.value = targets
   approveCompanyId.value = activeCompanyId.value ?? targets[0]?.company_id ?? null
+  approvePermissionGroupId.value = null
   approveDialogVisible.value = true
+  if (isAdminUser.value) {
+    try {
+      approvePermissionGroups.value = await getPermissionGroups()
+    } catch (error) {
+      notifyError(error)
+    }
+  }
 }
 
 async function confirmApprove() {
   if (!approveTargets.value.length) return
+  if (approvePermissionGroupId.value && !isAdminUser.value) {
+    notifyError(new Error('只有管理员可以在审核时套用权限组'))
+    return
+  }
   if (!approveCompanyId.value) {
     notifyError(new Error('请选择归属公司'))
     return
@@ -77,15 +107,20 @@ async function confirmApprove() {
   approveSaving.value = true
   try {
     if (approveTargets.value.length === 1) {
-      const updated = await updateUserStatus(approveTargets.value[0].id, 'approve', approveCompanyId.value)
+      const updated = await updateUserStatus(approveTargets.value[0].id, 'approve', approveCompanyId.value, approvePermissionGroupId.value)
       const idx = users.value.findIndex((item) => item.id === updated.id)
       if (idx >= 0) users.value[idx] = { ...users.value[idx], ...updated }
-      notifySuccess(`已通过审核，归属「${updated.company_name || companyNameOf(approveCompanyId.value)}」`)
+      notifySuccess(`已通过审核，归属「${updated.company_name || companyNameOf(approveCompanyId.value)}」${approvalGroupSuffix()}`)
     } else {
       const ids = approveTargets.value.map((item) => item.id)
-      const result = await bulkUpdateAdminUsers({ user_ids: ids, status: 'approved', company_id: approveCompanyId.value })
+      const result = await bulkUpdateAdminUsers({
+        user_ids: ids,
+        status: 'approved',
+        company_id: approveCompanyId.value,
+        ...(approvePermissionGroupId.value ? { permission_group_id: approvePermissionGroupId.value } : {}),
+      })
       selectedUsers.value = []
-      notifySuccess(`已通过 ${result.updated} 个用户，归属「${companyNameOf(approveCompanyId.value)}」`)
+      notifySuccess(`已通过 ${result.updated} 个用户，归属「${companyNameOf(approveCompanyId.value)}」${approvalGroupSuffix()}`)
     }
     approveDialogVisible.value = false
     approveTargets.value = []
@@ -679,6 +714,7 @@ onMounted(() => {
     <!-- 权限面板：单个 / 批量共用 -->
     <PermissionEditor
       v-model="permissionVisible"
+      :allow-groups="isAdminUser"
       :users="permissionUsers"
       :catalog="catalog"
       :categories="categoryOptions"
@@ -754,6 +790,14 @@ onMounted(() => {
             />
           </el-select>
         </el-form-item>
+        <el-form-item v-if="canApplyApprovalGroup && approvePermissionGroups.length" label="权限组（可选）">
+          <el-select v-model="approvePermissionGroupId" clearable placeholder="不套用，使用默认权限" style="width: 100%">
+            <el-option v-for="group in approvePermissionGroups" :key="group.id" :label="group.name" :value="group.id" />
+          </el-select>
+          <p v-if="selectedApprovalGroup" class="approve-group-summary">
+            {{ selectedApprovalGroup.description || approvalGroupSummary(selectedApprovalGroup) }}
+          </p>
+        </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="approveDialogVisible = false">取消</el-button>
@@ -790,6 +834,7 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.approve-group-summary { margin: 6px 0 0; color: var(--text-muted); font-size: 12px; line-height: 1.5; }
 .company-cell {
   color: var(--text-regular);
   font-size: 13px;

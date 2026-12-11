@@ -267,6 +267,8 @@ export interface PermissionModule {
   desc?: string
   /** 属于哪个一级模块的细分权限；有值就不在一级列表里单独显示，收进父模块的弹窗 */
   parent?: string
+  /** 仅 role=admin 可管理或访问的后台页面 */
+  admin_only?: boolean
 }
 
 /** 权限模板：一键套用的一组模块 */

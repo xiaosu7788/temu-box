@@ -567,6 +567,41 @@ def snapshot_for_admin(user: dict) -> dict:
     }
 
 
+def normalize_permission_group(value, known_categories: Optional[set[str]] = None) -> dict:
+    """权限组只保存四个权限范围的逻辑快照，不保存 users 表的哨兵值。"""
+    if not isinstance(value, dict):
+        raise ValueError("权限组权限格式不正确")
+    modules = set(normalize_modules(value.get("modules")))
+    store_modules = set(normalize_store_modules(value.get("store_modules")))
+    admin_modules = set(normalize_admin_modules(value.get("admin_modules")))
+    # 细分项需要父模块入口；与权限抽屉开细分时的联动规则保持一致。
+    for item in MODULES:
+        if item.get("parent") and item["key"] in modules:
+            modules.add(item["parent"])
+    if store_modules:
+        modules.add("store")
+    for item in ADMIN_MODULES:
+        parent = item.get("parent")
+        if item["key"] in admin_modules and parent:
+            if parent in ADMIN_ONLY_KEYS:
+                admin_modules.discard(item["key"])
+            else:
+                admin_modules.add(parent)
+    raw_categories = value.get("categories", [])
+    if not isinstance(raw_categories, list) or len(raw_categories) > 100:
+        raise ValueError("权限组品类范围最多可包含 100 项")
+    if any(len(str(code).strip()) > 40 for code in raw_categories):
+        raise ValueError("品类代码长度不能超过 40 个字符")
+    if any(not str(code).strip() for code in raw_categories):
+        raise ValueError("权限组品类代码不能为空")
+    return {
+        "modules": normalize_modules(list(modules)),
+        "store_modules": normalize_store_modules(list(store_modules)),
+        "categories": normalize_categories(raw_categories, known_categories),
+        "admin_modules": normalize_admin_modules(list(admin_modules)),
+    }
+
+
 def normalize_categories(value, known: Optional[set[str]] = None) -> list[str]:
     """品类权限归一化：允许 `*`，其余必须是已知品类 code。"""
     out: list[str] = []

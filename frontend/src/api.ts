@@ -1153,11 +1153,50 @@ export async function getPermissionCatalog() {
   return data
 }
 
+export interface PermissionGroupSnapshot {
+  modules: string[]
+  store_modules: string[]
+  categories: string[]
+  admin_modules: string[]
+}
+
+export interface PermissionGroup {
+  id: number
+  name: string
+  description: string
+  permissions: PermissionGroupSnapshot
+  created_by: number | null
+  created_at: string | null
+  updated_at: string | null
+}
+
+export async function getPermissionGroups() {
+  const { data } = await http.get<{ items: PermissionGroup[] }>('/admin/permission-groups')
+  return data.items
+}
+
+export async function createPermissionGroup(payload: { name: string; description: string; permissions: PermissionGroupSnapshot }) {
+  const { data } = await http.post<PermissionGroup>('/admin/permission-groups', payload)
+  return data
+}
+
+export async function updatePermissionGroup(id: number, payload: { name: string; description: string; permissions: PermissionGroupSnapshot }) {
+  const { data } = await http.put<PermissionGroup>(`/admin/permission-groups/${id}`, payload)
+  return data
+}
+
+export async function deletePermissionGroup(id: number) {
+  const { data } = await http.delete<{ deleted: boolean; id: number }>(`/admin/permission-groups/${id}`)
+  return data
+}
+
 export type AdminUserStatusAction = 'approve' | 'enable' | 'disable'
 
-export async function updateUserStatus(id: number, status: AdminUserStatusAction, companyId?: number | null) {
-  // 审核通过时可顺带指定归属公司；不传则保持原归属
-  const body = status === 'approve' && companyId ? { company_id: companyId } : undefined
+export async function updateUserStatus(id: number, status: AdminUserStatusAction, companyId?: number | null, permissionGroupId?: number | null) {
+  // 审核通过时可同时指定归属公司与权限组；不传权限组则沿用原行为。
+  const body = status === 'approve' && (companyId || permissionGroupId)
+    ? { ...(companyId ? { company_id: companyId } : {}), ...(permissionGroupId ? { permission_group_id: permissionGroupId } : {}) }
+    : undefined
   const { data } = await http.post<User>(`/admin/users/${id}/${status}`, body)
   return data
 }
@@ -1231,6 +1270,7 @@ export async function updateAdminUser(
 export async function bulkUpdateAdminUsers(
   payload: {
     user_ids: number[]
+    permission_group_id?: number
     display_name?: string
     note?: string
     status?: 'approved' | 'rejected'

@@ -35,6 +35,13 @@ from app.database import (
     delete_activity_profit_preset,
     list_activity_profit_presets,
     save_activity_profit_preset,
+    create_permission_group,
+    delete_permission_group,
+    approve_user_with_permissions,
+    bulk_approve_users_with_permissions,
+    get_permission_group,
+    list_permission_groups,
+    update_permission_group,
     database_status,
     create_inventory_item,
     delete_inventory_item,
@@ -66,8 +73,8 @@ from app.database import (
     delete_inventory_category_def,
     save_activity_skc_rules,
 )
-from app.schemas import ActivitySkuRulesPayload, AdminUserBulkDeleteRequest, AdminUserBulkUpdateRequest, AdminUserUpdateRequest, CategoryCreateRequest, CategoryUpdateRequest, CompanyCreateRequest, CompanyUpdateRequest, HalfHeadcostCreateRequest, HalfHeadcostUpdateRequest, InventoryApplyRequest, InventoryCategoryCreateRequest, InventoryCategoryUpdateRequest, InventoryItemCreateRequest, InventoryItemUpdateRequest, LoginRequest, RegionCreateRequest, RegionUpdateRequest, RegisterRequest, SettingsPayload, SkuQueryRequest, StoreKefuActionRequest, StoreKefuBatchRequest, StoreKefuQueryBatchRequest, StoreKefuQueryRequest, StoreLoginRequest, SystemSettingsPayload, UserApproveRequest, WeightHeadcostCreateRequest, WeightHeadcostUpdateRequest
-from app.services.auth import admin_access, company_scope, current_user, hash_password, login_user, make_session, public_user, store_user, validate_username
+from app.schemas import ActivitySkuRulesPayload, AdminUserBulkDeleteRequest, AdminUserBulkUpdateRequest, AdminUserUpdateRequest, CategoryCreateRequest, CategoryUpdateRequest, CompanyCreateRequest, CompanyUpdateRequest, HalfHeadcostCreateRequest, HalfHeadcostUpdateRequest, InventoryApplyRequest, InventoryCategoryCreateRequest, InventoryCategoryUpdateRequest, InventoryItemCreateRequest, InventoryItemUpdateRequest, LoginRequest, RegionCreateRequest, RegionUpdateRequest, RegisterRequest, SettingsPayload, SkuQueryRequest, StoreKefuActionRequest, StoreKefuBatchRequest, StoreKefuQueryBatchRequest, StoreKefuQueryRequest, StoreLoginRequest, SystemSettingsPayload, PermissionGroupCreateRequest, PermissionGroupUpdateRequest, UserApproveRequest, WeightHeadcostCreateRequest, WeightHeadcostUpdateRequest
+from app.services.auth import admin_access, admin_user, company_scope, current_user, hash_password, login_user, make_session, public_user, store_user, validate_username
 from app.services import audit, permissions, credential_cipher, product_create, product_templates, store_accounts, store_goods, store_kefu, store_kefu_actions, store_kefu_batch, store_kefu_retry, store_session, system, updater
 from app.services import pricing as pricing_service
 from app.services import tools as tool_service
@@ -2447,8 +2454,76 @@ def permission_catalog(_user: dict = Depends(current_user)):
     return permissions.catalog()
 
 
+@app.get("/api/admin/permission-groups")
+def admin_list_permission_groups(_admin: dict = Depends(admin_user)):
+    return {"items": list_permission_groups()}
+
+
+def _resolve_permission_group_snapshot(group_id: int, company_id: int, group: Optional[dict] = None) -> dict:
+    group = group or get_permission_group(group_id)
+    if group is None:
+        raise HTTPException(status_code=400, detail="指定的权限组不存在")
+    company = get_company(int(company_id))
+    if company is None or company.get("status") != "active":
+        raise HTTPException(status_code=400, detail="用户归属公司不存在或已停用")
+    snapshot = permissions.normalize_permission_group(group["permissions"])
+    # 权限组全局共享；用户只能获得该公司当前启用的品类权限。
+    allowed_categories = {
+        str(category.get("code"))
+        for category in list_categories(company_id=company_id)
+    }
+    if "*" not in snapshot["categories"]:
+        snapshot["categories"] = [code for code in snapshot["categories"] if code in allowed_categories]
+    return snapshot
+
+
+def _normalized_permission_group_payload(payload: PermissionGroupCreateRequest) -> tuple[str, str, dict]:
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="权限组名称不能为空")
+    # 权限组全局共享；类别 code 由各公司的品类表独立维护，因此创建组时保留 code，
+    # 套用到用户权限时再由现有 user 更新接口按当前公司的有效品类过滤。
+    permissions_snapshot = permissions.normalize_permission_group(payload.permissions.model_dump())
+    return name, payload.description.strip(), permissions_snapshot
+
+
+@app.post("/api/admin/permission-groups", status_code=201)
+def admin_create_permission_group(payload: PermissionGroupCreateRequest, request: Request, admin: dict = Depends(admin_user)):
+    name, description, snapshot = _normalized_permission_group_payload(payload)
+    try:
+        item = create_permission_group(name, description, snapshot, admin.get("id"))
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    audit.record(admin, "permission_group.create", "permission_group", str(item["id"]), f"创建权限组「{name}」", request)
+    return item
+
+
+@app.put("/api/admin/permission-groups/{group_id}")
+def admin_update_permission_group(group_id: int, payload: PermissionGroupUpdateRequest, request: Request, admin: dict = Depends(admin_user)):
+    if not get_permission_group(group_id):
+        raise HTTPException(status_code=404, detail="权限组不存在")
+    name, description, snapshot = _normalized_permission_group_payload(payload)
+    try:
+        item = update_permission_group(group_id, name, description, snapshot)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if item is None:
+        raise HTTPException(status_code=404, detail="权限组不存在")
+    audit.record(admin, "permission_group.update", "permission_group", str(group_id), f"更新权限组「{name}」", request)
+    return item
+
+
+@app.delete("/api/admin/permission-groups/{group_id}")
+def admin_delete_permission_group(group_id: int, request: Request, admin: dict = Depends(admin_user)):
+    item = get_permission_group(group_id)
+    if item is None or not delete_permission_group(group_id):
+        raise HTTPException(status_code=404, detail="权限组不存在")
+    audit.record(admin, "permission_group.delete", "permission_group", str(group_id), f"删除权限组「{item['name']}」", request)
+    return {"deleted": True, "id": group_id}
+
+
 @app.get("/api/admin/companies")
-def admin_companies(_admin: dict = Depends(admin_access)):
+def admin_companies(_admin: dict = Depends(admin_access)): 
     """公司分组（数据域）列表，带各自用户数。
 
     当前阶段只承载「公司 + 用户归属」；品类/区域/库存等按公司隔离在后续阶段接入。
@@ -2591,6 +2666,7 @@ def approve_user(
 
     company_id = payload.company_id if payload else None
     company_name = ""
+    effective_company_id = company_id if company_id is not None else target.get("company_id")
     if company_id is not None:
         company = get_company(company_id)
         if not company:
@@ -2598,13 +2674,44 @@ def approve_user(
         if company.get("status") != "active":
             raise HTTPException(status_code=400, detail="停用的公司不能作为归属")
         company_name = company["name"]
+    elif effective_company_id is not None:
+        company = get_company(effective_company_id)
+        company_name = company["name"] if company else ""
 
-    user = update_user_status(user_id, "approved", company_id)
+    permission_group_name = ""
+    try:
+        if payload and payload.permission_group_id is not None:
+            if _admin.get("role") != "admin":
+                raise HTTPException(status_code=403, detail="只有管理员可以在审核时套用权限组")
+            if target.get("status") != "pending":
+                raise HTTPException(status_code=400, detail="权限组只可在首次审核待审核用户时套用")
+            if effective_company_id is None:
+                raise HTTPException(status_code=400, detail="请先为用户选择归属公司再套用权限组")
+            target_company = get_company(int(effective_company_id))
+            if target_company is None or target_company.get("status") != "active":
+                raise HTTPException(status_code=400, detail="用户归属公司不存在或已停用")
+            permission_group = get_permission_group(payload.permission_group_id)
+            snapshot = _resolve_permission_group_snapshot(payload.permission_group_id, int(effective_company_id), permission_group)
+            user = approve_user_with_permissions(
+                user_id,
+                company_id=company_id,
+                modules=snapshot["modules"],
+                store_modules=snapshot["store_modules"],
+                categories=snapshot["categories"],
+                admin_modules=permissions.admin_modules_for_storage(snapshot["admin_modules"]),
+            )
+            permission_group_name = permission_group["name"]
+        else:
+            user = update_user_status(user_id, "approved", company_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not user:
         raise HTTPException(status_code=404, detail="用户不存在")
     detail = f"启用用户账号（归属公司：{company_name}）" if company_name else "启用用户账号"
+    if permission_group_name:
+        detail += f"；套用权限组「{permission_group_name}」"
     audit.record(_admin, "user.enable", "user", user["username"], detail, request)
-    return public_user(user)
+    return public_user({**user, **permissions.snapshot_for_admin(user)})
 
 
 @app.post("/api/admin/users/{user_id}/disable")
@@ -2629,10 +2736,53 @@ def admin_bulk_update_users(payload: AdminUserBulkUpdateRequest, request: Reques
     """
     fields = payload.model_fields_set
     permission_fields = {"modules", "store_modules", "categories", "admin_modules"}
-    if not fields.intersection({"display_name", "note", "status", "store_access", "company_id"} | permission_fields):
+    approval_group_id = payload.permission_group_id if payload.status == "approved" else None
+    if payload.permission_group_id is not None and approval_group_id is None:
+        raise HTTPException(status_code=400, detail="权限组只能用于审核通过待审核用户")
+    if not fields.intersection({"display_name", "note", "status", "store_access", "company_id", "permission_group_id"} | permission_fields):
         raise HTTPException(status_code=400, detail="请至少选择一个要批量修改的字段")
     known_categories = {str(c.get("code")) for c in list_categories()}
     try:
+        if approval_group_id is not None:
+            if _admin.get("role") != "admin":
+                raise HTTPException(status_code=403, detail="只有管理员可以在审核时套用权限组")
+            if "status" not in fields or payload.status != "approved":
+                raise HTTPException(status_code=400, detail="权限组只能用于审核通过")
+            target_users = {user["id"]: user for user in list_users() if user["id"] in payload.user_ids}
+            if len(target_users) != len(set(payload.user_ids)):
+                raise HTTPException(status_code=400, detail="所选用户中包含不存在的账号")
+            if any(user["role"] == "admin" or user["status"] != "pending" for user in target_users.values()):
+                raise HTTPException(status_code=400, detail="权限组仅可用于待审核的普通用户")
+            company_id = payload.company_id
+            company = get_company(company_id) if company_id is not None else None
+            if company_id is not None and (company is None or company.get("status") != "active"):
+                raise HTTPException(status_code=400, detail="指定的公司不存在或已停用")
+            permission_group = get_permission_group(approval_group_id)
+            if permission_group is None:
+                raise HTTPException(status_code=400, detail="指定的权限组不存在")
+            resolved_groups: dict[int, dict] = {}
+            for user in target_users.values():
+                target_company = company_id if company_id is not None else user.get("company_id")
+                if target_company is None:
+                    raise HTTPException(status_code=400, detail="用户没有归属公司，无法校验权限组品类")
+                if target_company not in resolved_groups:
+                    resolved_groups[target_company] = _resolve_permission_group_snapshot(approval_group_id, int(target_company), permission_group)
+            try:
+                items = bulk_approve_users_with_permissions(
+                    payload.user_ids,
+                    company_id=payload.company_id,
+                    snapshots_by_company=resolved_groups,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            detail = f"批量审核通过 {len(items)} 个用户并套用权限组「{permission_group['name']}」"
+            audit.record(_admin, "user.bulk_update", "user", "bulk", detail, request)
+            return {
+                "items": [{**item, **permissions.snapshot_for_admin(item)} for item in items],
+                "updated": len(items),
+                "store_sessions_revoked": 0,
+            }
+
         items = bulk_update_users(
             payload.user_ids,
             display_name=(payload.display_name or "").strip() if "display_name" in fields else None,

@@ -126,13 +126,28 @@ class AdminUserUpdateRequest(BaseModel):
 
 
 
-class UserApproveRequest(BaseModel):
-    """审核通过时可一并指定归属公司。
+class PermissionGroupPermissions(BaseModel):
+    modules: List[str] = Field(default_factory=list, max_length=100)
+    store_modules: List[str] = Field(default_factory=list, max_length=100)
+    categories: List[str] = Field(default_factory=list, max_length=100)
+    admin_modules: List[str] = Field(default_factory=list, max_length=100)
 
-    不传 = 保持注册时分配的默认公司（历史行为不变）。
-    """
+
+class PermissionGroupCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    description: str = Field(default="", max_length=240)
+    permissions: PermissionGroupPermissions
+
+
+class PermissionGroupUpdateRequest(PermissionGroupCreateRequest):
+    pass
+
+
+class UserApproveRequest(BaseModel):
+    """审核通过时可一并指定归属公司与权限组。"""
 
     company_id: Optional[int] = Field(default=None, ge=1)
+    permission_group_id: Optional[int] = Field(default=None, ge=1)
 
 
 class AdminUserBulkUpdateRequest(BaseModel):
@@ -143,6 +158,7 @@ class AdminUserBulkUpdateRequest(BaseModel):
     store_access: Optional[bool] = None
     # 所属公司：未传表示不动
     company_id: Optional[int] = Field(default=None, ge=1)
+    permission_group_id: Optional[int] = Field(default=None, ge=1)
     # 权限三件套：语义与单用户更新一致，未传表示不动
     modules: Optional[list[str]] = None
     store_modules: Optional[list[str]] = None

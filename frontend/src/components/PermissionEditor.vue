@@ -14,8 +14,9 @@
  */
 import { computed, ref, watch } from 'vue'
 import { Close } from '@element-plus/icons-vue'
-import { bulkUpdateAdminUsers, updateAdminUser } from '../api'
-import { confirmAction, notifyError, notifySuccess } from '../feedback'
+import { bulkUpdateAdminUsers, createPermissionGroup, getPermissionGroups, updateAdminUser, updatePermissionGroup } from '../api'
+import type { PermissionGroup } from '../api'
+import { confirmAction, notifyError, notifySuccess, notifyWarning } from '../feedback'
 import type { PermissionCatalog, PermissionModule, PermissionTemplate, User } from '../types'
 
 const props = defineProps<{
@@ -24,6 +25,9 @@ const props = defineProps<{
   users: User[]
   catalog: PermissionCatalog | null
   categories: Array<{ code: string; name: string }>
+  mode?: 'user' | 'group'
+  allowGroups?: boolean
+  group?: PermissionGroup | null
 }>()
 
 const emit = defineEmits<{ 'update:modelValue': [value: boolean]; saved: [] }>()
@@ -34,6 +38,13 @@ const visible = computed({
 })
 
 const saving = ref(false)
+const groupName = ref('')
+const groupDescription = ref('')
+const editingGroupId = ref<number | null>(null)
+const isGroupMode = computed(() => props.mode === 'group')
+const savedGroups = ref<PermissionGroup[]>([])
+const selectedSavedGroupId = ref<number | null>(null)
+const groupAppliedToDraft = ref(false)
 const modules = ref<string[]>([])
 const storeModules = ref<string[]>([])
 /** 后台管理权限：空 = 一个后台页面都进不去（与业务模块的默认值语义不同） */
@@ -181,6 +192,21 @@ function sameSet(a: string[], b: string[]) {
 function reset() {
   bulkConfirmed.value = false
   interacted.value = false
+  selectedSavedGroupId.value = null
+  groupAppliedToDraft.value = false
+  if (isGroupMode.value) {
+    const group = props.group
+    editingGroupId.value = group?.id ?? null
+    groupName.value = group?.name ?? ''
+    groupDescription.value = group?.description ?? ''
+    modules.value = [...(group?.permissions.modules ?? [])]
+    storeModules.value = [...(group?.permissions.store_modules ?? [])]
+    adminModules.value = [...(group?.permissions.admin_modules ?? [])]
+    categoryScope.value = group?.permissions.categories.includes(allCategoriesMarker.value) ? 'all' : 'list'
+    selectedCategories.value = [...(group?.permissions.categories ?? []).filter((code) => code !== allCategoriesMarker.value)]
+    baselined.value = true
+    return
+  }
   if (!props.users.length || !props.catalog) {
     modules.value = []
     storeModules.value = []
@@ -222,12 +248,60 @@ function reset() {
 
 watch(
   () => props.modelValue,
-  (open) => { if (open) reset() },
+  (open) => {
+    if (!open) return
+    reset()
+    if (props.allowGroups && !isGroupMode.value) void loadSavedGroups()
+  },
 )
 
+async function loadSavedGroups() {
+  try {
+    savedGroups.value = await getPermissionGroups()
+  } catch (error) {
+    notifyError(error)
+  }
+}
+
+async function applySavedGroup(groupId: number | null) {
+  const group = savedGroups.value.find((item) => item.id === groupId)
+  if (!group) return
+  if (dirty.value && !await confirmAction(`载入「${group.name}」会替换当前未保存的权限草稿，继续吗？`, '载入权限组')) return
+  const snapshot = group.permissions
+  modules.value = orderedKeys(
+    moduleCatalog.value.map((item) => item.key),
+    snapshot.store_modules.length && !snapshot.modules.includes('store') ? [...snapshot.modules, 'store'] : snapshot.modules,
+  )
+  storeModules.value = orderedKeys(storeCatalog.value.map((item) => item.key), snapshot.store_modules)
+  adminModules.value = orderedKeys(adminCatalog.value.map((item) => item.key), snapshot.admin_modules)
+  categoryScope.value = snapshot.categories.includes(allCategoriesMarker.value) ? 'all' : 'list'
+  const selectedCodes = snapshot.categories.filter((code) => code !== allCategoriesMarker.value)
+  const knownCodes = new Set(props.categories.map((category) => category.code))
+  const invalidCodes = selectedCodes.filter((code) => !knownCodes.has(code))
+  selectedCategories.value = selectedCodes.filter((code) => knownCodes.has(code))
+  interacted.value = true
+  groupAppliedToDraft.value = true
+  if (invalidCodes.length) notifyWarning(`权限组包含当前不可用的品类，已跳过 ${invalidCodes.length} 项`)
+  notifySuccess(`已载入权限组「${group.name}」，保存前仍可继续调整`)
+}
+
 const baseline = computed(() => {
+  if (isGroupMode.value) {
+    const group = props.group
+    const groupCategories = group?.permissions.categories ?? []
+    return {
+      modules: [...(group?.permissions.modules ?? [])],
+      storeModules: [...(group?.permissions.store_modules ?? [])],
+      adminModules: [...(group?.permissions.admin_modules ?? [])],
+      scope: groupCategories.includes(allCategoriesMarker.value) ? 'all' as const : 'list' as const,
+      categories: groupCategories.filter((code) => code !== allCategoriesMarker.value),
+      storeEnabled: (group?.permissions.modules ?? []).includes('store'),
+      name: group?.name ?? '',
+      description: group?.description ?? '',
+    }
+  }
   const user = single.value
-  if (!user) return { modules: [] as string[], storeModules: [] as string[], adminModules: [] as string[], scope: 'list' as 'all' | 'list', categories: [] as string[], storeEnabled: false }
+  if (!user) return { modules: [] as string[], storeModules: [] as string[], adminModules: [] as string[], scope: 'list' as 'all' | 'list', categories: [] as string[], storeEnabled: false, name: '', description: '' }
   const startModules = user.modules_configured === false ? (user.effective_modules ?? []) : (user.modules ?? [])
   const startSubs = user.store_modules_configured === false ? (user.effective_store_modules ?? []) : (user.store_modules ?? [])
   const startAdmin = user.admin_modules_all
@@ -259,12 +333,17 @@ const removedCount = computed(() => {
 
 const dirty = computed(() => {
   if (!baselined.value) return false
+  if (isGroupMode.value) {
+    return modulesChanged.value || storeModulesChanged.value || adminModulesChanged.value || categoriesChanged.value
+      || groupName.value.trim() !== baseline.value.name || groupDescription.value.trim() !== baseline.value.description
+  }
   if (isBulk.value) return interacted.value
-  return modulesChanged.value || storeModulesChanged.value || adminModulesChanged.value || categoriesChanged.value
+  return modulesChanged.value || storeModulesChanged.value || adminModulesChanged.value || categoriesChanged.value || groupAppliedToDraft.value
 })
 
 const canSave = computed(() => {
   if (!props.catalog || saving.value) return false
+  if (isGroupMode.value) return dirty.value && !!groupName.value.trim()
   if (isBulk.value) return interacted.value && bulkConfirmed.value
   return dirty.value
 })
@@ -368,6 +447,35 @@ const diffText = computed(() => {
 
 async function save() {
   if (!props.catalog || !canSave.value) return
+  if (isGroupMode.value) {
+    if (!groupName.value.trim()) {
+      notifyError(new Error('权限组名称不能为空'))
+      return
+    }
+    saving.value = true
+    try {
+      const payload = {
+        name: groupName.value.trim(),
+        description: groupDescription.value.trim(),
+        permissions: {
+          modules: modules.value,
+          store_modules: storeModules.value,
+          categories: categoryScope.value === 'all' ? [allCategoriesMarker.value] : selectedCategories.value,
+          admin_modules: adminModules.value,
+        },
+      }
+      if (editingGroupId.value) await updatePermissionGroup(editingGroupId.value, payload)
+      else await createPermissionGroup(payload)
+      notifySuccess(editingGroupId.value ? '权限组已更新' : '权限组已创建')
+      emit('saved')
+      visible.value = false
+    } catch (error) {
+      notifyError(error)
+    } finally {
+      saving.value = false
+    }
+    return
+  }
   // 全关是合法的，但要说清楚后果：这个用户登录后一个功能都进不去
   if (!modules.value.length) {
     const ok = await confirmAction(
@@ -393,13 +501,20 @@ async function save() {
     } else {
       const user = single.value!
       const payload: Parameters<typeof updateAdminUser>[1] = {}
-      if (modulesChanged.value) payload.modules = modules.value
-      // 店铺关掉时不动二级：将来重新开通能恢复原来的勾选
-      if (storeEnabled.value && storeModulesChanged.value) payload.store_modules = storeModules.value
-      if (categoriesChanged.value) {
+      if (groupAppliedToDraft.value) {
+        payload.modules = modules.value
+        payload.store_modules = storeEnabled.value ? storeModules.value : []
         payload.categories = categoryScope.value === 'all' ? [allCategoriesMarker.value] : selectedCategories.value
+        payload.admin_modules = adminModules.value
+      } else {
+        if (modulesChanged.value) payload.modules = modules.value
+        // 店铺关掉时不动二级：将来重新开通能恢复原来的勾选
+        if (storeEnabled.value && storeModulesChanged.value) payload.store_modules = storeModules.value
+        if (categoriesChanged.value) {
+          payload.categories = categoryScope.value === 'all' ? [allCategoriesMarker.value] : selectedCategories.value
+        }
+        if (adminModulesChanged.value) payload.admin_modules = adminModules.value
       }
-      if (adminModulesChanged.value) payload.admin_modules = adminModules.value
       await updateAdminUser(user.id, payload)
       notifySuccess('权限已更新')
     }
@@ -439,8 +554,8 @@ function resetAll() {
     <div class="perm-sheet">
       <header class="perm-head">
         <div>
-          <h3>{{ isBulk ? '批量设置权限' : '权限设置' }}</h3>
-          <p>{{ subtitle }}</p>
+          <h3>{{ isGroupMode ? (editingGroupId ? '编辑权限组' : '新建权限组') : isBulk ? '批量设置权限' : '权限设置' }}</h3>
+          <p>{{ isGroupMode ? '设置可复用的权限快照；套用后仍可按用户微调' : subtitle }}</p>
         </div>
         <el-button text :icon="Close" aria-label="关闭" @click="close" />
       </header>
@@ -449,7 +564,16 @@ function resetAll() {
         <el-alert v-if="!catalog" class="perm-alert" type="error" :closable="false" show-icon title="权限清单没有加载成功，请关闭后重试" />
 
         <el-alert
-          v-if="isBulk"
+          v-if="isGroupMode"
+          class="perm-alert"
+          type="info"
+          :closable="false"
+          show-icon
+          title="仅保存可下放的后台权限"
+          description="用户管理、公司管理和系统设置属于管理员专属能力，不会进入权限组。"
+        />
+        <el-alert
+          v-else-if="isBulk"
           class="perm-alert"
           type="warning"
           :closable="false"
@@ -467,7 +591,36 @@ function resetAll() {
           description="下面按当前默认策略预填（除店铺外全开）。保存后会固定为勾选结果。"
         />
 
-        <section class="perm-block">
+        <section v-if="!isGroupMode && savedGroups.length" class="perm-block">
+          <div class="perm-block-head">
+            <div>
+              <h4>套用权限组</h4>
+              <p>载入为当前草稿；保存用户前还可以继续微调</p>
+            </div>
+          </div>
+          <div class="permission-group-apply">
+            <el-select v-model="selectedSavedGroupId" placeholder="选择权限组" clearable>
+              <el-option v-for="group in savedGroups" :key="group.id" :label="group.name" :value="group.id" />
+            </el-select>
+            <el-button type="primary" plain :disabled="!selectedSavedGroupId" @click="applySavedGroup(selectedSavedGroupId)">载入到草稿</el-button>
+          </div>
+          <p v-if="savedGroups.find((group) => group.id === selectedSavedGroupId)?.description" class="perm-hint">
+            {{ savedGroups.find((group) => group.id === selectedSavedGroupId)?.description }}
+          </p>
+        </section>
+
+        <section v-if="isGroupMode" class="perm-block group-meta">
+          <el-form label-position="top">
+            <el-form-item label="权限组名称">
+              <el-input v-model="groupName" maxlength="80" show-word-limit placeholder="例如：活动运营-法国店" @input="interacted = true" />
+            </el-form-item>
+            <el-form-item label="说明（可选）">
+              <el-input v-model="groupDescription" maxlength="240" show-word-limit placeholder="简单说明这套权限适用的岗位或场景" @input="interacted = true" />
+            </el-form-item>
+          </el-form>
+        </section>
+
+        <section v-if="!isGroupMode" class="perm-block">
           <div class="perm-block-head">
             <div>
               <h4>预设模板</h4>
@@ -493,7 +646,7 @@ function resetAll() {
           <div class="perm-block-head">
             <div>
               <h4>功能模块</h4>
-              <p>关掉的模块看不到入口，直接输地址也会被拦住</p>
+              <p>{{ isGroupMode ? '选择此权限组要包含的用户端功能' : '关掉的模块看不到入口，直接输地址也会被拦住' }}</p>
             </div>
             <div class="perm-quick">
               <button type="button" @click="selectAll">全开</button>
@@ -534,7 +687,7 @@ function resetAll() {
           <div class="perm-block-head">
             <div>
               <h4>品类范围</h4>
-              <p>决定订单 / 库存 / 报名活动里能看到哪些品类</p>
+              <p>{{ isGroupMode ? '指定此权限组包含的品类范围' : '决定订单 / 库存 / 报名活动里能看到哪些品类' }}</p>
             </div>
           </div>
 
@@ -568,7 +721,7 @@ function resetAll() {
           <div class="perm-block-head">
             <div>
               <h4>后台管理权限</h4>
-              <p>勾选后这个用户能进 <code>/admin</code> 的对应页面；不勾就是普通工作台用户</p>
+              <p>{{ isGroupMode ? '权限组中可保存可下放的后台页面权限' : '勾选后这个用户能进 <code>/admin</code> 的对应页面；不勾就是普通工作台用户' }}</p>
             </div>
           </div>
 
@@ -603,7 +756,7 @@ function resetAll() {
             </div>
           </div>
           <p class="perm-hint">
-            用户管理、系统设置含改权限与清空数据，只留给管理员；其余页面都可以按需下放。
+            {{ isGroupMode ? '用户管理、系统设置等管理员专属页面不会写入权限组。' : '用户管理、系统设置含改权限与清空数据，只留给管理员；其余页面都可以按需下放。' }}
           </p>
           <el-alert
             v-if="!adminModules.length"
@@ -656,7 +809,7 @@ function resetAll() {
         <span class="perm-diff" :class="{ active: dirty }">{{ diffText }}</span>
         <div class="perm-actions">
           <el-button :disabled="!dirty || saving" @click="resetAll">重置</el-button>
-          <el-button type="primary" :loading="saving" :disabled="!canSave" @click="save">保存</el-button>
+          <el-button type="primary" :loading="saving" :disabled="!canSave" @click="save">{{ isGroupMode ? (editingGroupId ? '保存权限组' : '创建权限组') : '保存' }}</el-button>
         </div>
       </footer>
     </div>
@@ -725,6 +878,10 @@ function resetAll() {
 .perm-sub-dialog .perm-sub-state { flex: 0 0 auto; font-size: 12px; color: var(--text-muted); }
 
 .perm-sheet { display: flex; flex-direction: column; height: 100%; min-height: 0; background: #fff; }
+.perm-drawer .group-meta .el-form-item { margin-bottom: 12px; }
+.perm-drawer .group-meta .el-form-item:last-child { margin-bottom: 0; }
+.permission-group-apply { display: flex; align-items: center; gap: 8px; }
+.permission-group-apply .el-select { flex: 1; min-width: 180px; }
 
 .perm-head {
   display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;

@@ -248,6 +248,21 @@ class ActivityProfitPreset(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
+class PermissionGroup(Base):
+    """全局共享的权限组快照；套用时复制到用户，不建立实时绑定。"""
+
+    __tablename__ = "permission_groups"
+    __table_args__ = (UniqueConstraint("name", name="uq_permission_groups_name"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(80), nullable=False)
+    description: Mapped[str] = mapped_column(String(240), default="", server_default="")
+    permissions_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}", server_default="{}")
+    created_by: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
 class Company(Base):
     """公司分组（数据域）。
 
@@ -2072,6 +2087,93 @@ def update_user_status(user_id: int, status: str, company_id: Optional[int] = No
         return {**user_dict(row), "company_name": company.name if company else ""}
 
 
+def _apply_permission_snapshot(row: User, snapshot: dict) -> None:
+    modules = snapshot["modules"]
+    normalized_modules = list(modules)
+    if snapshot["store_modules"] and "store" not in normalized_modules:
+        normalized_modules.append("store")
+    row.modules = _dump_json_list(normalized_modules or ["none"])
+    row.store_modules = _dump_json_list(snapshot["store_modules"] or ["none"])
+    row.store_access = "store" in normalized_modules
+    row.categories = _dump_json_list(snapshot["categories"])
+    row.admin_modules = _dump_json_list(snapshot["admin_modules"])
+
+
+def approve_user_with_permissions(
+    user_id: int,
+    *,
+    company_id: Optional[int],
+    modules: list,
+    store_modules: list,
+    categories: list,
+    admin_modules: list,
+) -> Optional[dict]:
+    """原子审核并落下权限组快照，避免账号先启用、后写权限的短暂窗口。"""
+    snapshot = {
+        "modules": modules,
+        "store_modules": store_modules,
+        "categories": categories,
+        "admin_modules": admin_modules,
+    }
+    with db_session() as session:
+        row = session.get(User, int(user_id))
+        if row is None:
+            return None
+        if row.role == "admin":
+            raise ValueError("不能用权限组审核管理员账号")
+        if row.status != "pending":
+            raise ValueError("权限组仅可用于待审核用户")
+        row.status = "approved"
+        row.approved_at = datetime.now(timezone.utc)
+        if company_id is not None:
+            company = session.get(Company, int(company_id))
+            if company is None or company.status != "active":
+                raise ValueError("指定的公司不存在或已停用")
+            row.company_id = int(company_id)
+        company = session.get(Company, int(row.company_id)) if row.company_id else None
+        if company is None or company.status != "active":
+            raise ValueError("用户归属公司不存在或已停用")
+        _apply_permission_snapshot(row, snapshot)
+        session.flush()
+        company = session.get(Company, row.company_id) if row.company_id else None
+        return {**user_dict(row), "company_name": company.name if company else ""}
+
+
+def bulk_approve_users_with_permissions(
+    user_ids: list[int],
+    *,
+    company_id: Optional[int],
+    snapshots_by_company: dict[int, dict],
+) -> list[dict]:
+    """原子批量审核并按归属公司套用已过滤的权限快照，仅接受待审核普通用户。"""
+    ids = list(dict.fromkeys(int(user_id) for user_id in user_ids))
+    with db_session() as session:
+        rows = session.scalars(select(User).where(User.id.in_(ids))).all() if ids else []
+        if len(rows) != len(ids):
+            raise ValueError("所选用户中包含不存在的账号")
+        if any(row.role == "admin" for row in rows):
+            raise ValueError("批量审核不能包含管理员账号")
+        if any(row.status != "pending" for row in rows):
+            raise ValueError("权限组仅可用于待审核用户")
+        now = datetime.now(timezone.utc)
+        for row in rows:
+            target_company_id = int(company_id) if company_id is not None else int(row.company_id or 0)
+            company = session.get(Company, target_company_id) if target_company_id else None
+            if company is None or company.status != "active":
+                raise ValueError("用户归属公司不存在或已停用")
+            snapshot = snapshots_by_company.get(target_company_id)
+            if snapshot is None:
+                raise ValueError("缺少用户归属公司的有效权限快照")
+            row.status = "approved"
+            row.approved_at = now
+            if company_id is not None:
+                row.company_id = int(company_id)
+            _apply_permission_snapshot(row, snapshot)
+        session.flush()
+        companies = {row.id: row.name for row in session.scalars(select(Company)).all()}
+        return [{**user_dict(row), "company_name": companies.get(row.company_id, "")} for row in rows]
+
+
 def update_user_credentials(
     user_id: int,
     username: Optional[str] = None,
@@ -3160,6 +3262,80 @@ def delete_activity_profit_preset(preset_id: int, user_id: int, company_id: Opti
         cid = _company_or_default(session, company_id)
         row = session.get(ActivityProfitPreset, int(preset_id))
         if row is None or row.user_id != int(user_id) or row.company_id != cid:
+            return False
+        session.delete(row)
+        return True
+
+
+# ==================== 全局共享权限组 ====================
+
+
+def _permission_group_dict(row: PermissionGroup) -> dict:
+    try:
+        permissions = json.loads(row.permissions_json or "{}")
+    except json.JSONDecodeError:
+        permissions = {}
+    return {
+        "id": row.id,
+        "name": row.name,
+        "description": row.description or "",
+        "permissions": permissions if isinstance(permissions, dict) else {},
+        "created_by": row.created_by,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+    }
+
+
+def list_permission_groups() -> list[dict]:
+    with db_session() as session:
+        rows = session.scalars(select(PermissionGroup).order_by(PermissionGroup.name, PermissionGroup.id)).all()
+        return [_permission_group_dict(row) for row in rows]
+
+
+def get_permission_group(group_id: int) -> Optional[dict]:
+    with db_session() as session:
+        row = session.get(PermissionGroup, int(group_id))
+        return _permission_group_dict(row) if row else None
+
+
+def create_permission_group(name: str, description: str, permissions: dict, created_by: Optional[int]) -> dict:
+    with db_session() as session:
+        duplicate = session.scalars(select(PermissionGroup).where(PermissionGroup.name == name)).first()
+        if duplicate is not None:
+            raise ValueError("已有同名权限组")
+        row = PermissionGroup(
+            name=name,
+            description=description,
+            permissions_json=json.dumps(permissions, ensure_ascii=False),
+            created_by=created_by,
+        )
+        session.add(row)
+        session.flush()
+        return _permission_group_dict(row)
+
+
+def update_permission_group(group_id: int, name: str, description: str, permissions: dict) -> Optional[dict]:
+    with db_session() as session:
+        row = session.get(PermissionGroup, int(group_id))
+        if row is None:
+            return None
+        duplicate = session.scalars(
+            select(PermissionGroup).where(PermissionGroup.name == name, PermissionGroup.id != int(group_id))
+        ).first()
+        if duplicate is not None:
+            raise ValueError("已有同名权限组")
+        row.name = name
+        row.description = description
+        row.permissions_json = json.dumps(permissions, ensure_ascii=False)
+        row.updated_at = datetime.now(timezone.utc)
+        session.flush()
+        return _permission_group_dict(row)
+
+
+def delete_permission_group(group_id: int) -> bool:
+    with db_session() as session:
+        row = session.get(PermissionGroup, int(group_id))
+        if row is None:
             return False
         session.delete(row)
         return True

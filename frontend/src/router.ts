@@ -1,5 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router'
-import { canVisit, canVisitAdmin, firstAllowedAdminPath, firstAllowedPath, permissionState, permissionsReady } from './permissions'
+import { canVisit, canVisitAdmin, firstAllowedAdminPath, firstAllowedPath, isAdminUser, permissionState, permissionsReady } from './permissions'
 
 const OrderWorkspace = () => import('./views/OrderWorkspace.vue')
 const InventoryManage = () => import('./views/InventoryManage.vue')
@@ -7,6 +7,7 @@ const BulkActivity = () => import('./views/BulkActivity.vue')
 const StoreConsole = () => import('./views/StoreConsole.vue')
 const TaskHistory = () => import('./views/TaskHistory.vue')
 const AdminUsers = () => import('./views/AdminUsers.vue')
+const AdminPermissionGroups = () => import('./views/AdminPermissionGroups.vue')
 const AdminCompanies = () => import('./views/AdminCompanies.vue')
 const AdminRegions = () => import('./views/AdminRegions.vue')
 const AdminCategories = () => import('./views/AdminCategories.vue')
@@ -58,6 +59,7 @@ export const router = createRouter({
     { path: '/admin', redirect: '/admin/monitoring' },
     { path: '/admin/companies', component: AdminCompanies, meta: { title: '公司管理' } },
     { path: '/admin/users', component: AdminUsers, meta: { title: '用户管理' } },
+    { path: '/admin/permission-groups', component: AdminPermissionGroups, meta: { title: '权限组', adminOnly: true } },
     { path: '/admin/regions', component: AdminRegions, meta: { title: '区域设置' } },
     { path: '/admin/categories', component: AdminCategories, meta: { title: '品类管理' } },
     { path: '/admin/settings', component: AdminSettings, meta: { title: '成本参数' } },
@@ -92,6 +94,7 @@ router.beforeEach(async (to) => {
   if (to.path === '/no-access') return true
   // 后台：按「后台管理权限」逐页判定，不再一律放行
   if (to.path.startsWith('/admin')) {
+    if ((to.meta.adminOnly || to.path.startsWith('/admin/permission-groups')) && !isAdminUser.value) return { path: '/no-access' }
     if (canVisitAdmin(to.path)) return true
     const adminFallback = firstAllowedAdminPath()
     if (adminFallback && adminFallback !== to.path) return { path: adminFallback }
