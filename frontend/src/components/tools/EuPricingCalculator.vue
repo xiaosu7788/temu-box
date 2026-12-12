@@ -13,6 +13,7 @@ import { notifyError, notifySuccess } from '../../feedback'
 
 const weight = ref<number>(4)
 const germanPrice = ref<number | undefined>()
+const copyColor = ref('black')
 const countrySearch = ref('')
 const priceStrip = ref<HTMLElement | null>(null)
 const countryCardRefs = new Map<string, HTMLElement>()
@@ -151,7 +152,7 @@ function resetCountryPrice(country: string) {
 const PRICE_COPY_COLUMNS = [
   { header: '德国站价格', country: '德国' },
   { header: '法国站价格', country: '法国' },
-  { header: '意大利价格', country: '意大利' },
+  { header: '意大利站价格', country: '意大利' },
   { header: '西班牙站价格', country: '西班牙' },
   { header: '波兰站价格', country: '波兰' },
   { header: '捷克站价格', country: '捷克共和国' },
@@ -161,7 +162,7 @@ const PRICE_COPY_COLUMNS = [
   { header: '荷兰站价格', country: '荷兰' },
   { header: '比利时站价格', country: '比利时' },
   { header: '丹麦站价格', country: '丹麦' },
-  { header: '罗马利亚站价格', country: '罗马尼亚' },
+  { header: '罗马尼亚站价格', country: '罗马尼亚' },
   { header: '奥地利站价格', country: '奥地利' },
   { header: '斯洛伐克站价格', country: '斯洛伐克' },
   { header: '爱尔兰站价格', country: '爱尔兰' },
@@ -173,17 +174,15 @@ const PRICE_COPY_COLUMNS = [
   { header: '立陶宛站价格', country: '立陶宛' },
   { header: '斯洛文尼亚站价格', country: '斯洛文尼亚' },
   { header: '爱沙尼亚站价格', country: '爱沙尼亚' },
-  { header: '卢森堡站价格', country: '卢森堡' },
+  { header: '卢森堡站价格', country: '卢森堡' }
 ] as const
 
 async function copyPriceRow() {
   const priceByCountry = new Map(priceTableRows.value.map((row) => [row.country, row.price]))
-  // TSV 两行：表头 + 数据行。前两列（颜色、存储容量）留空，供粘贴后填写/与商品表对齐。
-  // 价格输出为纯数字（RMB），Excel 粘贴后可直接参与计算；德国站列取输入值，其他列取当前表格价。
-  const headers = ['颜色', '存储容量', ...PRICE_COPY_COLUMNS.map((column) => column.header)]
+  // TSV 两行：表头 + 数据行。颜色从复制按钮旁输入；其余价格为纯数字 RMB。
+  const headers = ['颜色', ...PRICE_COPY_COLUMNS.map((column) => column.header)]
   const values = [
-    '',
-    '',
+    copyColor.value.trim(),
     ...PRICE_COPY_COLUMNS.map(({ country }) => {
       const value = priceByCountry.get(country)
       return value === undefined || value === null ? '' : Number(value).toFixed(2)
@@ -327,6 +326,7 @@ onMounted(load)
             <span v-if="countrySearchMessage" class="eu-country-search__message">{{ countrySearchMessage }}</span>
           </div>
           <div class="eu-price-sheet__actions">
+            <el-input v-model="copyColor" class="eu-copy-color" size="small" placeholder="颜色" aria-label="复制行颜色" />
             <span v-if="germanPrice !== undefined && germanPrice !== null" class="eu-price-sheet__base">德国站 {{ fmt(germanPrice) }} RMB</span>
             <el-button size="small" :icon="CopyDocument" @click="copyPriceRow">复制价格行</el-button>
           </div>
@@ -455,6 +455,7 @@ onMounted(load)
 .eu-price-sheet__head p { margin: 4px 0 0; color: var(--text-muted); font-size: 12px; line-height: 1.55; }
 .eu-price-sheet__base { flex: 0 0 auto; padding: 4px 8px; color: var(--primary); background: #f2f7ff; border-radius: 6px; font-size: 12px; font-weight: 600; }
 .eu-price-sheet__actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+.eu-copy-color { width: 112px; }
 .eu-price-strip { display: flex; gap: 8px; overflow-x: auto; overflow-y: hidden; padding: 2px 1px 10px; scroll-snap-type: x proximity; overscroll-behavior-inline: contain; }
 .eu-price-card { flex: 0 0 148px; min-width: 148px; min-height: 116px; display: flex; flex-direction: column; align-items: center; gap: 7px; padding: 11px 10px; border: 1px solid var(--border); border-radius: 8px; background: #fff; scroll-snap-align: start; }
 .eu-price-card:first-child { background: #f7f9fc; }
