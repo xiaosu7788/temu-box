@@ -21,6 +21,8 @@ const defaultUpliftLimit = ref(1)
 const useCustomSkuRules = ref(false)
 const useCustomIdProfitRules = ref(false)
 const idProfitRules = ref<ActivityIdProfitRule[]>([])
+/** 弹窗里的临时规则草稿；点「确认并应用」才提交到本次任务 */
+const idProfitDraftRules = ref<ActivityIdProfitRule[]>([])
 const defaultIdProfitRules = ref<ActivityIdProfitRule[]>([])
 const idProfitDialogVisible = ref(false)
 const idDialogOpenedBySwitch = ref(false)
@@ -195,6 +197,7 @@ function resetSkuRules() {
 
 function resetIdProfitRules() {
   idProfitRules.value = []
+  idProfitDraftRules.value = []
   useCustomIdProfitRules.value = false
   idProfitDialogVisible.value = false
   idRuleDraftIds.value = ''
@@ -202,7 +205,7 @@ function resetIdProfitRules() {
 }
 
 function removeIdProfitRule(index: number) {
-  idProfitRules.value.splice(index, 1)
+  idProfitDraftRules.value.splice(index, 1)
 }
 
 // ==================== ID 利润预设 ====================
@@ -231,20 +234,19 @@ async function applyProfitPreset(presetId: number | null) {
   const preset = profitPresets.value.find((item) => item.id === presetId)
   if (!preset) return
   if (
-    idProfitRules.value.length
+    idProfitDraftRules.value.length
     && !await confirmAction(
-      `套用预设「${preset.name}」会覆盖当前 ${idProfitRules.value.length} 条条件，确定吗？`,
+      `套用预设「${preset.name}」会替换当前 ${idProfitDraftRules.value.length} 条草稿条件，确定吗？`,
       '套用预设',
     )
   ) return
-  idProfitRules.value = preset.rules.map((rule) => ({ ...rule }))
-  useCustomIdProfitRules.value = true
-  notifySuccess(`已套用预设「${preset.name}」（${preset.rules.length} 条）`)
+  idProfitDraftRules.value = preset.rules.map((rule) => ({ ...rule }))
+  notifySuccess(`已载入预设「${preset.name}」（${preset.rules.length} 条）；点「确认并应用」后生效`)
 }
 
 async function saveProfitPreset(mode: 'new' | 'update' = 'new') {
-  if (!idProfitRules.value.length) {
-    notifyWarning('当前没有可保存的条件，先添加几条再保存')
+  if (!idProfitDraftRules.value.length) {
+    notifyWarning('当前没有可保存的草稿条件，先添加几条再保存')
     return
   }
   const target = mode === 'update' ? selectedPreset.value : null
@@ -266,19 +268,19 @@ async function saveProfitPreset(mode: 'new' | 'update' = 'new') {
   presetSaving.value = true
   try {
     if (target) {
-      if (!await confirmAction(`用当前 ${idProfitRules.value.length} 条条件更新预设「${target.name}」？`, '更新预设')) return
-      await updateActivityProfitPreset(target.id, input, idProfitRules.value)
+      if (!await confirmAction(`用当前 ${idProfitDraftRules.value.length} 条草稿条件更新预设「${target.name}」？`, '更新预设')) return
+      await updateActivityProfitPreset(target.id, input, idProfitDraftRules.value)
       notifySuccess(`已更新预设「${input}」`)
       selectedPresetId.value = target.id
     } else {
       const existing = profitPresets.value.find((item) => item.name === input)
       if (existing) {
         if (!await confirmAction(`已有同名预设「${input}」，用当前条件覆盖它吗？`, '覆盖预设')) return
-        await updateActivityProfitPreset(existing.id, input, idProfitRules.value)
+        await updateActivityProfitPreset(existing.id, input, idProfitDraftRules.value)
         notifySuccess(`已覆盖预设「${input}」`)
         selectedPresetId.value = existing.id
       } else {
-        const saved = await createActivityProfitPreset(input, idProfitRules.value)
+        const saved = await createActivityProfitPreset(input, idProfitDraftRules.value)
         notifySuccess(`已保存预设「${saved.name}」`)
         selectedPresetId.value = saved.id
       }
@@ -310,6 +312,7 @@ async function removeProfitPreset() {
 
 function openIdProfitDialog(fromSwitch = false) {
   idDialogOpenedBySwitch.value = fromSwitch
+  idProfitDraftRules.value = idProfitRules.value.map((rule) => ({ ...rule }))
   idRuleDraftType.value = 'SPU'
   idRuleDraftIds.value = ''
   idRuleDraftProfit.value = 0
@@ -325,7 +328,7 @@ function handleIdProfitToggle(enabled: boolean) {
   }
 }
 
-function confirmIdProfitRules() {
+function addIdProfitDraftRules() {
   const ids = [...new Set(idRuleDraftIds.value.split(/[\s,，;；]+/).map((item) => item.trim()).filter(Boolean))]
   if (!ids.length) {
     notifyError('请至少输入一个商品 ID')
@@ -335,21 +338,39 @@ function confirmIdProfitRules() {
     notifyError('请输入有效的利润调整值')
     return
   }
-  const normalized = new Map(idProfitRules.value.map((rule) => [`${rule.id_type}:${rule.id.trim().toLowerCase()}`, rule]))
+  const normalized = new Map(idProfitDraftRules.value.map((rule) => [`${rule.id_type}:${rule.id.trim().toLowerCase()}`, rule]))
   ids.forEach((id) => {
     const rule = { id_type: idRuleDraftType.value, id, profit: Number(idRuleDraftProfit.value.toFixed(2)) }
     normalized.set(`${rule.id_type}:${id.toLowerCase()}`, rule)
   })
-  idProfitRules.value = [...normalized.values()]
+  idProfitDraftRules.value = [...normalized.values()]
+  idRuleDraftIds.value = ''
+  idRuleDraftProfit.value = 0
+  notifySuccess(`已添加 ${ids.length} 条 ${idRuleDraftType.value} 利润条件到草稿；可继续添加`)
+}
+
+function applyIdProfitDraftRules() {
+  if (!idProfitDraftRules.value.length) {
+    notifyWarning('请先添加至少一条 ID 利润条件')
+    return
+  }
+  idProfitRules.value = idProfitDraftRules.value.map((rule) => ({ ...rule }))
   useCustomIdProfitRules.value = true
   idDialogOpenedBySwitch.value = false
   idProfitDialogVisible.value = false
   skuPreview.value = null
-  notifySuccess(`已添加 ${ids.length} 条 ${idRuleDraftType.value} 利润条件`)
+  notifySuccess(`已应用 ${idProfitRules.value.length} 条 ID 利润条件`)
+}
+
+function cancelIdProfitDialog() {
+  idProfitDialogVisible.value = false
 }
 
 function closeIdProfitDialog() {
+  // 弹窗里的列表是草稿；取消/点右上角关闭时不提交草稿。
+  // 如果这是从总开关第一次打开且当前还没有已应用规则，则退回关闭态。
   if (idDialogOpenedBySwitch.value && !idProfitRules.value.length) useCustomIdProfitRules.value = false
+  idProfitDraftRules.value = idProfitRules.value.map((rule) => ({ ...rule }))
   idDialogOpenedBySwitch.value = false
 }
 
@@ -732,6 +753,7 @@ onBeforeUnmount(stopPolling)
             class="activity-preset-select"
             placeholder="选择已保存的预设"
             clearable
+            size="small"
             :disabled="!profitPresets.length"
           >
             <el-option
@@ -741,10 +763,10 @@ onBeforeUnmount(stopPolling)
               :value="preset.id"
             />
           </el-select>
-          <el-button type="primary" :disabled="!selectedPresetId" @click="applyProfitPreset(selectedPresetId)">套用</el-button>
-          <el-button :icon="EditPen" :loading="presetSaving" :disabled="!selectedPresetId" @click="saveProfitPreset('update')">更新所选预设</el-button>
-          <el-button :icon="Plus" :loading="presetSaving" @click="saveProfitPreset('new')">保存为新预设</el-button>
-          <el-button :icon="Delete" type="danger" plain :loading="presetSaving" :disabled="!selectedPresetId" @click="removeProfitPreset">删除预设</el-button>
+          <el-button size="small" type="primary" :disabled="!selectedPresetId" @click="applyProfitPreset(selectedPresetId)">套用</el-button>
+          <el-button size="small" :icon="EditPen" :loading="presetSaving" :disabled="!selectedPresetId" @click="saveProfitPreset('update')">更新</el-button>
+          <el-button size="small" :icon="Plus" :loading="presetSaving" @click="saveProfitPreset('new')">保存为新预设</el-button>
+          <el-button size="small" :icon="Delete" type="danger" plain :loading="presetSaving" :disabled="!selectedPresetId" @click="removeProfitPreset">删除</el-button>
         </div>
       </div>
 
@@ -758,21 +780,24 @@ onBeforeUnmount(stopPolling)
           <label><span>利润调整</span><el-input-number v-model="idRuleDraftProfit" :min="-100000" :max="100000" :precision="2" controls-position="right" /></label>
         </div>
         <label class="activity-id-profit-textarea"><span>商品 ID（支持换行、空格、逗号或分号分隔）</span><el-input v-model="idRuleDraftIds" type="textarea" :rows="4" placeholder="例如：\n1169783790\n4248497589\n5878227564" /></label>
-        <el-button type="primary" :icon="Plus" @click="confirmIdProfitRules">添加到条件列表</el-button>
+        <el-button type="primary" :icon="Plus" @click="addIdProfitDraftRules">添加到条件列表</el-button>
       </div>
       <div class="activity-id-profit-current">
-        <div class="activity-id-profit-heading-row"><div><strong>已设置条件（{{ idProfitRules.length }}）</strong><span>同一类型和 ID 重复添加时将更新原条件</span></div></div>
-        <div v-if="idProfitRules.length" class="activity-id-profit-list">
-          <div v-for="(rule, index) in idProfitRules" :key="`${rule.id_type}-${rule.id}-${index}`" class="activity-id-profit-row">
+        <div class="activity-id-profit-heading-row"><div><strong>当前草稿条件（{{ idProfitDraftRules.length }}）</strong><span>添加后留在此处，可继续追加；同一类型和 ID 重复时会更新原条件</span></div></div>
+        <div v-if="idProfitDraftRules.length" class="activity-id-profit-list">
+          <div v-for="(rule, index) in idProfitDraftRules" :key="`${rule.id_type}-${rule.id}-${index}`" class="activity-id-profit-row">
             <el-tag size="small" effect="plain">{{ rule.id_type }} ID</el-tag>
             <span class="activity-id-profit-value">{{ rule.id }}</span>
             <span class="activity-id-profit-label">利润 {{ rule.profit >= 0 ? '+' : '' }}{{ rule.profit.toFixed(2) }}</span>
             <el-button link type="danger" :icon="Delete" aria-label="删除 ID 利润条件" @click="removeIdProfitRule(index)" />
           </div>
         </div>
-        <el-empty v-else :image-size="42" description="暂无本次任务 ID 利润条件" />
+        <el-empty v-else :image-size="42" description="暂无 ID 条件；添加后会保留在此处，点确认时才应用到本次任务" />
       </div>
-      <template #footer><el-button @click="idProfitDialogVisible = false">关闭</el-button></template>
+      <template #footer>
+        <el-button @click="cancelIdProfitDialog">取消</el-button>
+        <el-button type="primary" :disabled="!idProfitDraftRules.length" @click="applyIdProfitDraftRules">确认并应用 {{ idProfitDraftRules.length }} 条条件</el-button>
+      </template>
     </el-dialog>
 
     <div class="activity-preview-actions">
