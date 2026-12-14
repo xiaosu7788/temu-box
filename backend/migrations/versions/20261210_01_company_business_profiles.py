@@ -29,9 +29,20 @@ def _ensure_company_columns(connection) -> None:
     if "inventory_profile" not in columns:
         op.add_column("companies", sa.Column("inventory_profile", sa.String(32), nullable=True))
     if "business_profile" not in columns:
-        op.add_column("companies", sa.Column("business_profile", sa.String(20), nullable=False, server_default="set_based"))
+        op.add_column("companies", sa.Column("business_profile", sa.String(20), nullable=False, server_default=""))
     if "business_set_types" not in columns:
-        op.add_column("companies", sa.Column("business_set_types", sa.Text(), nullable=False, server_default="[4,5,6,8,10,12]"))
+        op.add_column("companies", sa.Column("business_set_types", sa.Text(), nullable=False, server_default="[]"))
+
+
+def _archive_company_business_profiles(connection) -> None:
+    columns = _columns(connection, "companies")
+    if not {"business_profile", "business_set_types"}.issubset(columns):
+        return
+    archive = "legacy_company_business_profiles_20261214"
+    if not _has_table(connection, archive):
+        connection.execute(sa.text(
+            f"CREATE TABLE {archive} AS SELECT id,code,business_profile,business_set_types FROM companies"
+        ))
 
 
 def _check_conflicts(connection) -> None:
@@ -44,7 +55,7 @@ def _check_conflicts(connection) -> None:
             f"SELECT c.company_id, h.sku, (COUNT(DISTINCT h.{value_column}) + "
             f"MAX(CASE WHEN h.{value_column} IS NULL THEN 1 ELSE 0 END)) AS variants "
             f"FROM {table} h JOIN categories c ON c.id=h.category_id "
-            f"WHERE c.is_default IS TRUE "
+            "WHERE c.is_default IS TRUE AND c.company_id=(SELECT id FROM companies WHERE code='default') "
             f"GROUP BY c.company_id, h.sku HAVING (COUNT(DISTINCT h.{value_column}) + "
             f"MAX(CASE WHEN h.{value_column} IS NULL THEN 1 ELSE 0 END)) > 1 "
             "ORDER BY c.company_id, h.sku LIMIT 20"
@@ -79,10 +90,17 @@ def _check_conflicts(connection) -> None:
 
 def _company_profile_source(connection) -> None:
     if not _has_table(connection, "categories"):
-        # 首次迁移时，升级锚点默认公司继续采用既有 A 解析器；其他新公司保持未启用。
+        # 淼龙继续采用既有完整档案与 A 解析器；其他公司的业务规则保持待定。
+        connection.execute(sa.text(
+            "UPDATE companies SET business_profile='set_based',business_set_types='[4,5,6,8,10,12]' "
+            "WHERE code='default' AND (business_profile IS NULL OR business_profile='')"
+        ))
+        connection.execute(sa.text(
+            "UPDATE companies SET business_profile='',business_set_types='[]' WHERE code<>'default'"
+        ))
         connection.execute(sa.text(
             "UPDATE companies SET inventory_profile='A' "
-            "WHERE inventory_profile IS NULL AND (code='default' OR is_default IS TRUE)"
+            "WHERE inventory_profile IS NULL AND code='default'"
         ))
         if _has_table(connection, "inventory_items") and "category" in _columns(connection, "inventory_items"):
             connection.execute(sa.text(
@@ -91,12 +109,13 @@ def _company_profile_source(connection) -> None:
                 "(SELECT 1 FROM inventory_items i WHERE i.company_id=companies.id)"
             ))
         return
-    # 以每家公司的默认业务档案初始化公司业务结构及其库存 profile。
+    # 业务档案只迁移淼龙的默认规则，其他公司的旧档案保留在 legacy 表待后续确认。
     connection.execute(sa.text(
         "UPDATE companies SET "
-        "business_profile=COALESCE((SELECT template_type FROM categories c WHERE c.company_id=companies.id AND c.is_default IS TRUE "
-        "ORDER BY c.sort_order, c.id LIMIT 1),'set_based'), "
-        "business_set_types=CASE WHEN COALESCE((SELECT template_type FROM categories c WHERE c.company_id=companies.id AND c.is_default IS TRUE "
+        "business_profile=CASE WHEN companies.code='default' THEN COALESCE((SELECT template_type FROM categories c WHERE c.company_id=companies.id AND c.is_default IS TRUE "
+        "ORDER BY c.sort_order, c.id LIMIT 1),'set_based') ELSE '' END, "
+        "business_set_types=CASE WHEN companies.code<>'default' THEN '[]' "
+        "WHEN COALESCE((SELECT template_type FROM categories c WHERE c.company_id=companies.id AND c.is_default IS TRUE "
         "ORDER BY c.sort_order, c.id LIMIT 1),'set_based')='custom_set' "
         "THEN COALESCE((SELECT NULLIF(set_types,'') FROM categories c WHERE c.company_id=companies.id AND c.is_default IS TRUE "
         "ORDER BY c.sort_order, c.id LIMIT 1),'[]') "
@@ -139,7 +158,8 @@ def _collapse_region_configs(connection) -> None:
             "SELECT id,company_id,region_id,module,strategy,config_json,version,updated_by,updated_at FROM ("
             "SELECT rc.*, ROW_NUMBER() OVER (PARTITION BY rc.company_id,rc.region_id,rc.module "
             "ORDER BY c.sort_order,c.id) AS rn "
-            "FROM region_configs rc JOIN categories c ON c.id=rc.category_id WHERE c.is_default IS TRUE"
+            "FROM region_configs rc JOIN categories c ON c.id=rc.category_id "
+            "WHERE c.is_default IS TRUE AND c.company_id=(SELECT id FROM companies WHERE code='default')"
             ") ranked WHERE rn=1"
         ))
     else:
@@ -177,7 +197,7 @@ def _collapse_headcost_table(connection, table: str, value_column: str) -> None:
     query = sa.text(
         f"SELECT c.company_id,h.sku,h.{value_column},h.updated_at FROM {table} h "
         "JOIN categories c ON c.id=h.category_id "
-        "WHERE c.is_default IS TRUE "
+        "WHERE c.is_default IS TRUE AND c.company_id=(SELECT id FROM companies WHERE code='default') "
         "ORDER BY c.company_id,c.sort_order,c.id"
     )
     selected: dict[tuple[int, str], tuple] = {}
@@ -270,10 +290,15 @@ def _normalize_inventory_versions(connection) -> None:
 
 def _migrate_settings_and_snapshots(connection) -> None:
     if _has_table(connection, "app_settings") and _has_table(connection, "categories"):
+        archive = "legacy_activity_skc_rules_20261214"
+        if not _has_table(connection, archive):
+            connection.execute(sa.text(
+                f"CREATE TABLE {archive} AS SELECT * FROM app_settings WHERE key LIKE 'activity_skc_rules:%'"
+            ))
         rows = connection.execute(sa.text(
             "SELECT c.company_id,c.code,s.value,s.updated_at FROM categories c "
             "JOIN app_settings s ON s.company_id=c.company_id AND s.key=('activity_skc_rules:' || c.code) "
-            "WHERE c.is_default IS TRUE"
+            "WHERE c.is_default IS TRUE AND c.company_id=(SELECT id FROM companies WHERE code='default')"
         )).all()
         for row in rows:
             connection.execute(sa.text(
@@ -330,6 +355,7 @@ def upgrade() -> None:
     ):
         if _has_table(connection, source) and not _has_table(connection, archive):
             connection.execute(sa.text(f"CREATE TABLE {archive} AS SELECT * FROM {source}"))
+    _archive_company_business_profiles(connection)
     _ensure_company_columns(connection)
     _company_profile_source(connection)
     _check_conflicts(connection)

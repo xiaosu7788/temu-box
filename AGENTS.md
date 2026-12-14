@@ -71,7 +71,7 @@ npx vue-tsc -b --force
   `sqlite:///data/temubox.db`）、`AUTH_SECRET`、`ADMIN_USERNAME/ADMIN_PASSWORD`、`API_PORT`(8089)。
 - 关键路径：`data/inventories/库存统计表.xlsx`、`data/price_cache.json`、`data/half_headcost_skus.json`、
   `data/tasks/`、`data/activities/`、`data/logs/`。
-- 公司业务档案（套装结构与 SKC 规则范围）存 `companies.business_profile/business_set_types`；区域成本参数存
+- 淼龙的业务档案（套装结构与 SKC 规则范围）存 `companies.business_profile/business_set_types`；其他公司为空表示规则待定；区域成本参数存
   `region_configs(company_id, region_id, module)`；公司级 SKC 默认规则存 `app_settings` 的 `activity_skc_rules`。
 - `.env`、`data/*.db`、`data/*.xlsx`、`data/pending_inventory_catalog*.json` 等均已被 `.gitignore` 排除，
   提交时不得包含。
@@ -117,8 +117,8 @@ npx vue-tsc -b --force
 - 订单成本（`services/orders.py`）：货值 + 头程 + 操作费 + 续件费 + 尾程 - 运费补贴；头程减半名单命中时头程
   按 50%。**克重计算头程名单命中时，头程改用「克重 × 0.017」**（`services/weight_headcost.py`），不再按成本
   参数里的头程取值；两份名单同时命中时先取克重头程、再按减半规则 × 50%。
-- 公司业务档案（`services/business_profiles.py`）：公司统一决定订单/活动套装结构；区域成本设置按
-  `(company_id, region_id, module)` 保存；公司级 SKC 规则存 `activity_skc_rules`。
+- 公司业务档案（`services/business_profiles.py`）：当前仅淼龙的订单/活动套装结构已确定；其他公司规则待定时，不创建区域成本参数或处理活动，迁移旧值留档；区域成本设置按
+  `(company_id, region_id, module)` 保存；淼龙的 SKC 规则存 `activity_skc_rules`。
 - 库存（`services/inventory.py`）：Excel 上传 → 服务端公司级解析 profile（A/B 保留为内部格式实现）→ 缓存 → SKU 查询；
   profile 不经公司管理 API、库存状态 API 或用户界面暴露；头程减半/克重名单按公司默认业务档案迁移，冲突值须先解决。
 - 任务（`services/taskpool.py` + `services/tasks.py` / `activity_tasks.py`）：提交入队 → 后台线程执行 →

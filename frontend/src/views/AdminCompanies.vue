@@ -226,8 +226,8 @@ onMounted(load)
         type="info"
         :closable="false"
         show-icon
-        title="业务数据按公司统一管理"
-        description="订单、活动、成本参数、头程名单和库存数据均归属公司；切换公司后只编辑当前公司的数据。壹珅库存流程保持待启用状态。"
+        title="淼龙业务档案已明确"
+        description="其他公司的订单与活动处理规则尚待确定，确认前不会套用淼龙档案。"
         style="margin-bottom: 16px"
       />
 
@@ -236,6 +236,7 @@ onMounted(load)
           <template #default="scope">
             <span>{{ scope.row.name }}</span>
             <el-tag v-if="scope.row.is_default" size="small" type="primary" style="margin-left: 8px">默认</el-tag>
+            <el-tag v-if="!scope.row.is_anchor" size="small" type="info" style="margin-left: 8px">业务规则待定</el-tag>
           </template>
         </el-table-column>
         <el-table-column prop="code" label="代号" width="140">
@@ -256,21 +257,21 @@ onMounted(load)
             <span :class="{ 'table-muted': !scope.row.note }">{{ scope.row.note || '—' }}</span>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="240" align="right">
+        <el-table-column label="操作" width="320" align="right">
           <template #default="scope">
             <div class="admin-row-actions">
-              <el-button link type="primary" :icon="Edit" @click="openBusinessProfile(scope.row)">业务档案</el-button>
+              <el-button v-if="scope.row.is_anchor" link type="primary" :icon="Edit" @click="openBusinessProfile(scope.row)">业务档案</el-button>
               <el-button link type="primary" :icon="Edit" @click="openEdit(scope.row)">编辑</el-button>
               <el-tooltip
-                :disabled="!scope.row.is_default"
-                content="已经是默认公司"
+                :disabled="scope.row.is_default || Boolean(scope.row.business_profile)"
+                :content="scope.row.is_default ? '已经是默认公司' : '业务处理规则尚未确定，暂不能设为默认公司'"
                 placement="top"
               >
                 <span>
                   <el-button
                     link
                     type="primary"
-                    :disabled="scope.row.is_default || scope.row.status !== 'active'"
+                    :disabled="scope.row.is_default || scope.row.status !== 'active' || !scope.row.business_profile"
                     @click="setDefault(scope.row)"
                   >设为默认</el-button>
                 </span>
@@ -314,10 +315,10 @@ onMounted(load)
       </el-table>
 
       <p class="company-hint">
-        <strong>默认</strong>：新注册的账号自动归到这家公司，随时可以点「设为默认」换到别家。<br />
+        <strong>默认</strong>：新注册的账号自动归到这家公司；业务规则待定的公司暂不能设为默认。<br />
         <strong>有业务数据的公司不能停用或删除</strong>：那样会让已有的库存、任务失去归属。
         把数据清空（或迁到别家）后即可操作。<br />
-        订单与活动业务结构按公司保存，成本参数按公司和区域保存；尚未接入库存的公司保持库存功能关闭。
+        淼龙的订单与活动业务结构由业务档案决定；其他公司的档案入口保持关闭，相关处理需待规则确定后启用。
         换绑用户请到 <router-link to="/admin/users">用户管理</router-link>。
       </p>
     </section>

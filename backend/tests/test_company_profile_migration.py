@@ -38,15 +38,31 @@ def _seed_pre_profile_data(database_url: str, *, conflicting_half: bool = False,
     with engine.begin() as connection:
         # 升级锚点对应淼龙；新增的壹珅公司不预置库存 profile。
         connection.execute(sa.text("UPDATE companies SET name='淼龙' WHERE code='default'"))
+        connection.execute(sa.text("UPDATE companies SET is_default=0 WHERE code='default'"))
         # 升级锚点的默认 A 档案、一个非默认 B 分支，以及第二家公司无类别数据。
         company_columns = {column["name"] for column in sa.inspect(connection).get_columns("companies")}
         if "is_default" in company_columns:
             connection.execute(sa.text(
                 "INSERT INTO companies (code,name,status,note,is_default) "
-                "VALUES ('yskj','壹珅','active','',0)"
+                "VALUES ('yskj','壹珅','active','',1)"
             ))
         else:
             connection.execute(sa.text("INSERT INTO companies (code,name,status,note) VALUES ('yskj','壹珅','active','')"))
+        yskj_id = connection.execute(sa.text("SELECT id FROM companies WHERE code='yskj'")).scalar_one()
+        connection.execute(sa.text(
+            "INSERT INTO categories (code,name,template_type,set_types,enabled,is_default,sort_order,inventory_category,company_id) "
+            "VALUES ('YSKJ','壹珅待定档案','no_set','[]',1,1,0,'B',:company_id)"
+        ), {"company_id": yskj_id})
+        yskj_category_id = connection.execute(sa.text(
+            "SELECT id FROM categories WHERE company_id=:company_id AND code='YSKJ'"
+        ), {"company_id": yskj_id}).scalar_one()
+        connection.execute(sa.text(
+            "INSERT INTO regions (company_id,code,name,currency,enabled,is_default,sort_order,created_at,updated_at) "
+            "VALUES (:company_id,'YS','壹珅区域','CNY',1,1,10,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
+        ), {"company_id": yskj_id})
+        yskj_region_id = connection.execute(sa.text(
+            "SELECT id FROM regions WHERE company_id=:company_id AND code='YS'"
+        ), {"company_id": yskj_id}).scalar_one()
         connection.execute(sa.text(
             "INSERT INTO categories (code,name,template_type,set_types,enabled,is_default,sort_order,inventory_category,company_id) "
             "VALUES ('B','淼龙旧B分支','no_set','[]',1,0,20,'B',1)"
@@ -66,6 +82,10 @@ def _seed_pre_profile_data(database_url: str, *, conflicting_half: bool = False,
             "INSERT INTO region_configs (region_id,category_id,module,strategy,config_json,version,updated_by,company_id) "
             "VALUES (:region,:category,'order','standard_order_v1',:config,8,NULL,1)"
         ), {"region": region_id, "category": category_b, "config": '{"operation_fee":99}'})
+        connection.execute(sa.text(
+            "INSERT INTO region_configs (region_id,category_id,module,strategy,config_json,version,updated_by,company_id) "
+            "VALUES (:region,:category,'order','standard_order_v1',:config,9,NULL,:company_id)"
+        ), {"region": yskj_region_id, "category": yskj_category_id, "config": '{"operation_fee":77}', "company_id": yskj_id})
 
         half_profile_b_value = "4件套" if conflicting_half else "单品"
         connection.execute(sa.text(
@@ -84,6 +104,14 @@ def _seed_pre_profile_data(database_url: str, *, conflicting_half: bool = False,
             "(:c,'NONDEFAULT-WEIGHT','A',900,CURRENT_TIMESTAMP)"
         ), {"a": category_a, "b": category_b, "c": category_ids["C"], "b_value": weight_profile_b_value})
         connection.execute(sa.text(
+            "INSERT INTO half_headcost_skus (category_id,sku,inventory_category,set_type,updated_at) "
+            "VALUES (:category,'YSKJ-HALF','B','6件套',CURRENT_TIMESTAMP)"
+        ), {"category": yskj_category_id})
+        connection.execute(sa.text(
+            "INSERT INTO weight_headcost_skus (category_id,sku,inventory_category,weight_g,updated_at) "
+            "VALUES (:category,'YSKJ-WEIGHT','B',321,CURRENT_TIMESTAMP)"
+        ), {"category": yskj_category_id})
+        connection.execute(sa.text(
             "INSERT INTO inventory_items (company_id,sku,category,price,set_type,source_sheet,manual_combo) "
             "VALUES (1,'PROFILE-SKU','A',10,'单品','旧A表',0),(1,'PROFILE-SKU','B',20,'4件套','旧B表',0)"
         ))
@@ -94,8 +122,9 @@ def _seed_pre_profile_data(database_url: str, *, conflicting_half: bool = False,
         connection.execute(sa.text(
             "INSERT INTO app_settings (company_id,key,value,updated_at) VALUES "
             "(1,'activity_skc_rules:A','{\"single_rules\":[{\"mode\":\"last_segment\",\"delimiter\":\"-\"}]}',CURRENT_TIMESTAMP),"
-            "(1,'activity_skc_rules:B','{\"single_rules\":[{\"mode\":\"after_marker\",\"marker\":\"B\"}]}',CURRENT_TIMESTAMP)"
-        ))
+            "(1,'activity_skc_rules:B','{\"single_rules\":[{\"mode\":\"after_marker\",\"marker\":\"B\"}]}',CURRENT_TIMESTAMP),"
+            "(:company_id,'activity_skc_rules:YSKJ','{\"single_rules\":[{\"mode\":\"after_marker\",\"marker\":\"Y\"}]}',CURRENT_TIMESTAMP)"
+        ), {"company_id": yskj_id})
         connection.execute(sa.text(
             "INSERT INTO permission_groups (name,description,permissions_json) "
             "VALUES ('legacy-category-snapshot','','{\"modules\":[\"orders\"],\"categories\":[\"A\"]}')"
@@ -116,14 +145,19 @@ def test_upgrade_collapses_selected_company_defaults_and_keeps_other_company_bla
 
     engine = sa.create_engine(alembic_env["DATABASE_URL"])
     with engine.connect() as connection:
+        yskj_id = connection.execute(sa.text("SELECT id FROM companies WHERE code='yskj'")).scalar_one()
         companies = {row[0]: (row[1], row[2]) for row in connection.execute(sa.text("SELECT code,name,inventory_profile FROM companies")).all()}
         assert companies["default"] == ("淼龙", "A")
-        assert companies["yskj"] == ("壹珅", None)
+        assert companies["yskj"] == ("壹珅", "B")
+        profiles = dict(connection.execute(sa.text("SELECT code,business_profile FROM companies")).all())
+        assert profiles["default"] == "set_based"
+        assert profiles["yskj"] == ""
 
         configs = {row[2]: row for row in connection.execute(sa.text("SELECT company_id,region_id,module,version,config_json FROM region_configs")).all()}
         assert configs["order"][:4] == (1, 1, "order", 3)
         assert json.loads(configs["order"].config_json)["operation_fee"] == 11
         assert configs["activity"][0:4] == (1, 1, "activity", 1)
+        assert connection.execute(sa.text("SELECT COUNT(*) FROM region_configs WHERE company_id=:company_id"), {"company_id": yskj_id}).scalar_one() == 0
 
         assert connection.execute(sa.text("SELECT company_id,sku,set_type FROM half_headcost_skus ORDER BY sku")).all() == [
             (1, "SHARED-HALF", "单品")
@@ -131,6 +165,8 @@ def test_upgrade_collapses_selected_company_defaults_and_keeps_other_company_bla
         assert connection.execute(sa.text("SELECT company_id,sku,weight_g FROM weight_headcost_skus ORDER BY sku")).all() == [
             (1, "SHARED-WEIGHT", 100.0)
         ]
+        assert connection.execute(sa.text("SELECT sku FROM legacy_half_headcost_skus_20261210 WHERE sku='YSKJ-HALF'")).scalar_one() == "YSKJ-HALF"
+        assert connection.execute(sa.text("SELECT sku FROM legacy_weight_headcost_skus_20261210 WHERE sku='YSKJ-WEIGHT'")).scalar_one() == "YSKJ-WEIGHT"
         assert connection.execute(sa.text("SELECT sku FROM half_headcost_skus WHERE sku LIKE 'NONDEFAULT-%'")).all() == []
         assert connection.execute(sa.text("SELECT sku FROM weight_headcost_skus WHERE sku LIKE 'NONDEFAULT-%'")).all() == []
         assert connection.execute(sa.text("SELECT company_id,sku,price FROM inventory_items")).all() == [(1, "PROFILE-SKU", 10.0)]
@@ -142,6 +178,8 @@ def test_upgrade_collapses_selected_company_defaults_and_keeps_other_company_bla
 
         rules = connection.execute(sa.text("SELECT value FROM app_settings WHERE company_id=1 AND key='activity_skc_rules'")).scalar_one()
         assert json.loads(rules)["single_rules"][0]["delimiter"] == "-"
+        assert connection.execute(sa.text("SELECT COUNT(*) FROM app_settings WHERE company_id=:company_id AND key='activity_skc_rules'"), {"company_id": yskj_id}).scalar_one() == 0
+        assert connection.execute(sa.text("SELECT COUNT(*) FROM legacy_activity_skc_rules_20261214 WHERE company_id=:company_id"), {"company_id": yskj_id}).scalar_one() == 1
         group = json.loads(connection.execute(sa.text("SELECT permissions_json FROM permission_groups WHERE name='legacy-category-snapshot'")).scalar_one())
         assert "categories" not in group
         assert "category_id" not in {column["name"] for column in sa.inspect(connection).get_columns("region_configs")}

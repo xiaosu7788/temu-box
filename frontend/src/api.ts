@@ -1171,7 +1171,7 @@ export interface Company {
   code: string
   name: string
   status: 'active' | 'disabled'
-  business_profile: 'set_based' | 'no_set' | 'custom_set'
+  business_profile: 'set_based' | 'no_set' | 'custom_set' | null
   business_set_types: number[]
   /** 新账号默认归属的公司（同一时间只有一家） */
   is_default: boolean

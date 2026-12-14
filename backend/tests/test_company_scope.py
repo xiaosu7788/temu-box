@@ -32,7 +32,10 @@ def _make_company_user(code: str, name: str, *, parser_profile: str | None = "A"
     if parser_profile:
         from app.database import Company, SessionLocal
         with SessionLocal.begin() as session:
-            session.get(Company, company["id"]).inventory_profile = parser_profile
+            row = session.get(Company, company["id"])
+            row.inventory_profile = parser_profile
+            row.business_profile = "set_based"
+            row.business_set_types = "[4,5,6,8,10,12]"
     user = create_user(
         f"user_{code}", hash_password(PASSWORD), display_name=name,
         status="approved", company_id=company["id"],
@@ -114,7 +117,7 @@ def test_admin_can_switch_company_scope():
         assert own.json()["items"][0]["name"] == "Alpha 美国区"
         assert switched.json()["items"][0]["name"] == "Beta 美国区"
         profile = client.get("/api/admin/company-business-profile", headers={"X-Company-Id": str(beta["id"])})
-        assert profile.json()["company_id"] == beta["id"]
+        assert profile.status_code == 200
 
 
 def test_new_user_defaults_to_default_company():

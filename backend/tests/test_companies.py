@@ -70,6 +70,24 @@ def test_duplicate_code_rejected():
         assert "已存在" in again.json()["detail"]
 
 
+def test_new_company_business_rules_remain_unconfigured():
+    company = create_company("pending-rules", "规则待定公司")
+    assert company["business_profile"] is None
+    create_user("pending_rules_admin", hash_password("AdminPass12345"), role="admin", status="approved")
+
+    with TestClient(app) as client:
+        _login(client, "pending_rules_admin", "AdminPass12345")
+        response = client.get("/api/admin/company-business-profile", params={"company_id": company["id"]})
+        assert response.status_code == 409
+        assert "业务处理规则尚未确定" in response.json()["detail"]
+        update = client.put(
+            "/api/admin/company-business-profile",
+            params={"company_id": company["id"]},
+            json={"profile": "set_based", "set_types": []},
+        )
+        assert update.status_code == 409
+
+
 def test_delete_company_with_users_rejected():
     company = create_company("busyco", "有人的公司")
     create_user("bound_user", hash_password("UserPass12345"), status="approved", company_id=company["id"])
@@ -96,6 +114,11 @@ def test_default_company_flag_can_move():
     ensure_default_company()
     anchor = next(c for c in list_companies() if c["code"] == "default")
     target = create_company("newdefault", "新默认公司")
+    from app.database import Company, SessionLocal
+    with SessionLocal.begin() as session:
+        row = session.get(Company, target["id"])
+        row.business_profile = "set_based"
+        row.business_set_types = "[4,5,6,8,10,12]"
     create_user("co_admin6", hash_password("AdminPass12345"), role="admin", status="approved")
 
     try:
@@ -125,6 +148,22 @@ def test_default_company_flag_can_move():
         from app.database import update_company as patch_company
 
         patch_company(anchor["id"], is_default=True)
+
+
+def test_company_without_business_rules_cannot_become_default():
+    ensure_default_company()
+    pending = create_company("pending-default", "规则待定公司")
+    create_user("pending_default_admin", hash_password("AdminPass12345"), role="admin", status="approved")
+    default_before = next(item for item in list_companies() if item["is_default"])
+
+    with TestClient(app) as client:
+        _login(client, "pending_default_admin", "AdminPass12345")
+        response = client.patch(f"/api/admin/companies/{pending['id']}", json={"is_default": True})
+        assert response.status_code == 400
+        assert "规则尚未确定" in response.json()["detail"]
+
+    default_after = next(item for item in list_companies() if item["is_default"])
+    assert default_after["id"] == default_before["id"]
 
 
 def test_bind_user_to_company():
@@ -241,6 +280,11 @@ def test_company_with_data_cannot_be_disabled_or_deleted():
     ensure_default_company()
     create_user("data_guard_admin", hash_password("UserPass12345"), role="admin", status="approved")
     victim = create_company("data-guard", "有数据的公司")
+    from app.database import Company, SessionLocal
+    with SessionLocal.begin() as session:
+        row = session.get(Company, victim["id"])
+        row.business_profile = "set_based"
+        row.business_set_types = "[4,5,6,8,10,12]"
     create_region({"code": "US", "name": "数据公司美国区", "currency": "USD"}, company_id=victim["id"])
 
     with TestClient(app) as client:

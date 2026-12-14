@@ -19,6 +19,10 @@ MAX_SET_PIECES = 30
 MAX_CUSTOM_TIERS = 12
 
 
+class BusinessProfileNotConfigured(Exception):
+    """公司的业务规则尚未确定，不能套用其他公司的档案。"""
+
+
 def normalize_set_types(value) -> list[int]:
     if value is None or (isinstance(value, str) and not value.strip()):
         raise ValueError("自定义套装型必须配置至少一个套装档位")
@@ -97,6 +101,8 @@ def company_business_profile(company_id: Optional[int] = None) -> dict:
         row = session.get(Company, cid)
         if row is None:
             raise ValueError("公司不存在")
+        if not row.business_profile:
+            raise BusinessProfileNotConfigured(f"「{row.name}」的业务处理规则尚未确定")
         try:
             set_types = json.loads(row.business_set_types or "[]")
         except (TypeError, json.JSONDecodeError):

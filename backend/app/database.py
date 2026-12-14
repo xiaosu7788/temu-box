@@ -234,9 +234,9 @@ class Company(Base):
     is_default: Mapped[bool] = mapped_column(Boolean, default=False, server_default=sa_false(), nullable=False)
     # 公司库存解析档案；NULL = 尚未启用（如壹珅的新库存逻辑）。
     inventory_profile: Mapped[Optional[str]] = mapped_column(String(32), nullable=True, default=None, server_default=None)
-    # 业务档案统一由公司维护，不再按业务品类分叉。
-    business_profile: Mapped[str] = mapped_column(String(20), nullable=False, default="set_based", server_default="set_based")
-    business_set_types: Mapped[str] = mapped_column(Text, nullable=False, default="[4,5,6,8,10,12]", server_default="[4,5,6,8,10,12]")
+    # 当前仅升级锚点公司（淼龙）已确定业务档案；空字符串表示规则待定。
+    business_profile: Mapped[str] = mapped_column(String(20), nullable=False, default="", server_default="")
+    business_set_types: Mapped[str] = mapped_column(Text, nullable=False, default="[]", server_default="[]")
     note: Mapped[str] = mapped_column(Text, default="", server_default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
@@ -495,6 +495,22 @@ def _merge_dict(default: dict, value: dict) -> dict:
     return merged
 
 
+def _unset_non_anchor_business_profiles(connection) -> None:
+    inspector = sa_inspect(connection)
+    if not inspector.has_table("companies"):
+        return
+    archive = "legacy_company_business_profiles_20261214"
+    if inspector.has_table(archive):
+        return
+    connection.execute(text(
+        f"CREATE TABLE {archive} AS SELECT id,business_profile,business_set_types "
+        "FROM companies WHERE code <> :anchor"
+    ), {"anchor": DEFAULT_COMPANY_CODE})
+    connection.execute(text(
+        "UPDATE companies SET business_profile='',business_set_types='[]' WHERE code <> :anchor"
+    ), {"anchor": DEFAULT_COMPANY_CODE})
+
+
 def _ensure_category_schema() -> None:
     """本地 SQLite 旧库迁移：保留库存 parser profile，移除业务品类维度。"""
     with engine.begin() as connection:
@@ -504,21 +520,24 @@ def _ensure_category_schema() -> None:
         company_columns = {column["name"] for column in inspector.get_columns("companies")}
         for name, ddl in (
             ("inventory_profile", "VARCHAR(32)"),
-            ("business_profile", "VARCHAR(20) NOT NULL DEFAULT 'set_based'"),
-            ("business_set_types", "TEXT NOT NULL DEFAULT '[4,5,6,8,10,12]'"),
+            ("business_profile", "VARCHAR(20) NOT NULL DEFAULT ''"),
+            ("business_set_types", "TEXT NOT NULL DEFAULT '[]'"),
         ):
             if name not in company_columns:
                 connection.execute(text(f"ALTER TABLE companies ADD COLUMN {name} {ddl}"))
+        _unset_non_anchor_business_profiles(connection)
         if not inspector.has_table("categories"):
             return
         # 旧表档案留存，避免本地测试/升级迁移折叠时丢掉非默认业务配置。
         if not inspector.has_table("legacy_business_categories_20261210"):
             connection.execute(text("CREATE TABLE legacy_business_categories_20261210 AS SELECT * FROM categories"))
-        # 每家公司按默认业务档案迁移模板与库存解析 profile。
+        # 淼龙迁移已确定的业务档案；其他公司规则待定，旧配置由完整快照保留。
         connection.execute(text(
-            "UPDATE companies SET business_profile=COALESCE((SELECT template_type FROM categories c "
-            "WHERE c.company_id=companies.id AND c.is_default=1 ORDER BY c.sort_order,c.id LIMIT 1),'set_based'), "
-            "business_set_types=CASE WHEN COALESCE((SELECT template_type FROM categories c "
+            "UPDATE companies SET business_profile=CASE WHEN companies.code='default' THEN COALESCE((SELECT template_type FROM categories c "
+            "WHERE c.company_id=companies.id AND c.is_default=1 ORDER BY c.sort_order,c.id LIMIT 1),'set_based') "
+            "ELSE '' END, "
+            "business_set_types=CASE WHEN companies.code<>'default' THEN '[]' "
+            "WHEN COALESCE((SELECT template_type FROM categories c "
             "WHERE c.company_id=companies.id AND c.is_default=1 ORDER BY c.sort_order,c.id LIMIT 1),'set_based')='custom_set' "
             "THEN COALESCE((SELECT NULLIF(set_types,'') FROM categories c WHERE c.company_id=companies.id AND c.is_default=1 "
             "ORDER BY c.sort_order,c.id LIMIT 1),'[]') "
@@ -539,7 +558,8 @@ def _ensure_category_schema() -> None:
                 "INSERT OR REPLACE INTO region_configs (company_id,region_id,module,strategy,config_json,version,updated_by,updated_at) "
                 "SELECT rc.company_id,rc.region_id,rc.module,rc.strategy,rc.config_json,rc.version,rc.updated_by,rc.updated_at "
                 "FROM region_configs_legacy_business_category rc JOIN categories c ON c.id=rc.category_id "
-                "WHERE c.is_default=1 ORDER BY c.company_id,c.sort_order,c.id"
+                "WHERE c.is_default=1 AND c.company_id=(SELECT id FROM companies WHERE code='default') "
+                "ORDER BY c.company_id,c.sort_order,c.id"
             ))
             connection.execute(text("DROP TABLE region_configs_legacy_business_category"))
         for table, model, value_column in (("half_headcost_skus", HalfHeadcostSku, "set_type"), ("weight_headcost_skus", WeightHeadcostSku, "weight_g")):
@@ -555,7 +575,7 @@ def _ensure_category_schema() -> None:
                 f"SELECT c.company_id,h.sku,(COUNT(DISTINCT h.{value_column}) + "
                 f"MAX(CASE WHEN h.{value_column} IS NULL THEN 1 ELSE 0 END)) AS variants "
                 f"FROM {table} h JOIN categories c ON c.id=h.category_id "
-                "WHERE c.is_default=1 GROUP BY c.company_id,h.sku "
+                "WHERE c.is_default=1 AND c.company_id=(SELECT id FROM companies WHERE code='default') GROUP BY c.company_id,h.sku "
                 f"HAVING (COUNT(DISTINCT h.{value_column}) + "
                 f"MAX(CASE WHEN h.{value_column} IS NULL THEN 1 ELSE 0 END)) > 1 LIMIT 20"
             )).all()
@@ -568,7 +588,8 @@ def _ensure_category_schema() -> None:
             connection.execute(text(
                 f"INSERT OR REPLACE INTO {table} (company_id,sku,{value_column},updated_at) "
                 f"SELECT c.company_id,h.sku,h.{value_column},h.updated_at FROM {legacy} h "
-                "JOIN categories c ON c.id=h.category_id WHERE c.is_default=1"
+                "JOIN categories c ON c.id=h.category_id WHERE c.is_default=1 "
+                "AND c.company_id=(SELECT id FROM companies WHERE code='default')"
             ))
             connection.execute(text(f"DROP TABLE {legacy}"))
         if inspector.has_table("users") and not inspector.has_table("legacy_users_category_scope_20261210"):
@@ -583,11 +604,16 @@ def _ensure_category_schema() -> None:
                 if name in columns:
                     connection.execute(text(f"ALTER TABLE activity_jobs DROP COLUMN {name}"))
         if inspector.has_table("app_settings"):
+            if not inspector.has_table("legacy_activity_skc_rules_20261214"):
+                connection.execute(text(
+                    "CREATE TABLE legacy_activity_skc_rules_20261214 AS "
+                    "SELECT * FROM app_settings WHERE key LIKE 'activity_skc_rules:%'"
+                ))
             connection.execute(text(
                 "INSERT OR REPLACE INTO app_settings(company_id,key,value,updated_at) "
                 "SELECT c.company_id,'activity_skc_rules',s.value,s.updated_at FROM categories c "
                 "JOIN app_settings s ON s.company_id=c.company_id AND s.key=('activity_skc_rules:' || c.code) "
-                "WHERE c.is_default=1"
+                "WHERE c.is_default=1 AND c.company_id=(SELECT id FROM companies WHERE code='default')"
             ))
             connection.execute(text("DELETE FROM app_settings WHERE key LIKE 'activity_skc_rules:%'"))
         if inspector.has_table("permission_groups") and not inspector.has_table("legacy_permission_groups_categories_20261210"):
@@ -602,6 +628,7 @@ def _ensure_category_schema() -> None:
                     permissions.pop("categories", None)
                     connection.execute(text("UPDATE permission_groups SET permissions_json=:value WHERE id=:id"), {"value": json.dumps(permissions, ensure_ascii=False), "id": row_id})
         connection.execute(text("DROP TABLE categories"))
+        _unset_non_anchor_business_profiles(connection)
 
 
 def _ensure_user_schema() -> None:
@@ -937,29 +964,23 @@ def init_database() -> None:
             rules = activity_settings.get("default_skc_rules", DEFAULT_SETTINGS["activity"]["default_skc_rules"])
             session.add(AppSetting(company_id=cid, key="activity_skc_rules", value=json.dumps(rules, ensure_ascii=False)))
         profile = session.get(Company, cid)
-        business_profile = getattr(profile, "business_profile", "set_based") if profile else "set_based"
-        try:
-            set_types = json.loads(getattr(profile, "business_set_types", "[4,5,6,8,10,12]") or "[]") if profile else [4, 5, 6, 8, 10, 12]
-        except (TypeError, json.JSONDecodeError):
-            set_types = [4, 5, 6, 8, 10, 12]
-        from app.services.business_profiles import business_profile_defaults
-        defaults = business_profile_defaults(business_profile, set_types)
-        if session.scalar(select(Region.id).where(Region.company_id == cid).limit(1)) is None:
-            persisted = deepcopy(DEFAULT_SETTINGS)
-            for row in session.scalars(select(AppSetting).where(AppSetting.company_id == cid)).all():
-                try:
-                    value = json.loads(row.value)
-                    if isinstance(value, dict) and row.key in persisted:
-                        persisted[row.key] = _merge_dict(persisted[row.key], value)
-                except json.JSONDecodeError:
-                    pass
-            region = Region(company_id=cid, code="US", name="美国区", currency="CNY", enabled=True, is_default=True, sort_order=10)
-            session.add(region)
-            session.flush()
-            session.add_all([
-                RegionConfig(company_id=cid, region_id=region.id, module="order", strategy="standard_order_v1", config_json=json.dumps(persisted["order"], ensure_ascii=False), version=1),
-                RegionConfig(company_id=cid, region_id=region.id, module="activity", strategy="standard_activity_v1", config_json=json.dumps(persisted["activity"], ensure_ascii=False), version=1),
-            ])
+        if profile and profile.code == DEFAULT_COMPANY_CODE and profile.business_profile:
+            if session.scalar(select(Region.id).where(Region.company_id == cid).limit(1)) is None:
+                persisted = deepcopy(DEFAULT_SETTINGS)
+                for row in session.scalars(select(AppSetting).where(AppSetting.company_id == cid)).all():
+                    try:
+                        value = json.loads(row.value)
+                        if isinstance(value, dict) and row.key in persisted:
+                            persisted[row.key] = _merge_dict(persisted[row.key], value)
+                    except json.JSONDecodeError:
+                        pass
+                region = Region(company_id=cid, code="US", name="美国区", currency="CNY", enabled=True, is_default=True, sort_order=10)
+                session.add(region)
+                session.flush()
+                session.add_all([
+                    RegionConfig(company_id=cid, region_id=region.id, module="order", strategy="standard_order_v1", config_json=json.dumps(persisted["order"], ensure_ascii=False), version=1),
+                    RegionConfig(company_id=cid, region_id=region.id, module="activity", strategy="standard_activity_v1", config_json=json.dumps(persisted["activity"], ensure_ascii=False), version=1),
+                ])
 
 
 @contextmanager
@@ -1607,8 +1628,8 @@ def company_dict(row: Optional[Company]) -> Optional[dict]:
         "name": row.name,
         "status": row.status,
         "is_default": bool(getattr(row, "is_default", False)),
-        "business_profile": getattr(row, "business_profile", "set_based"),
-        "business_set_types": _json_value(getattr(row, "business_set_types", "[4,5,6,8,10,12]"), [4, 5, 6, 8, 10, 12]) if isinstance(getattr(row, "business_set_types", None), str) else getattr(row, "business_set_types", [4, 5, 6, 8, 10, 12]),
+        "business_profile": getattr(row, "business_profile", "set_based") or None,
+        "business_set_types": _json_value(getattr(row, "business_set_types", "[]"), []) if isinstance(getattr(row, "business_set_types", None), str) else getattr(row, "business_set_types", []),
         "is_anchor": row.code == DEFAULT_COMPANY_CODE,
         "note": row.note or "",
         "created_at": row.created_at.isoformat() if row.created_at else None,
@@ -1797,7 +1818,7 @@ def ensure_default_company() -> int:
     with db_session() as session:
         company = session.scalars(select(Company).where(Company.code == DEFAULT_COMPANY_CODE)).first()
         if company is None:
-            company = Company(code=DEFAULT_COMPANY_CODE, name=DEFAULT_COMPANY_NAME, note="升级时自动创建", is_default=True, inventory_profile="A")
+            company = Company(code=DEFAULT_COMPANY_CODE, name=DEFAULT_COMPANY_NAME, note="升级时自动创建", is_default=True, inventory_profile="A", business_profile="set_based", business_set_types="[4,5,6,8,10,12]")
             session.add(company)
             session.flush()
         elif not session.scalars(select(Company).where(Company.is_default.is_(True))).first():
@@ -1806,6 +1827,9 @@ def ensure_default_company() -> int:
         if company.inventory_profile is None:
             # 唯一升级锚点承载历史 A 格式库存；新建的其他公司仍可保持空档案。
             company.inventory_profile = "A"
+        if not company.business_profile:
+            company.business_profile = "set_based"
+            company.business_set_types = "[4,5,6,8,10,12]"
         session.query(User).filter(User.company_id.is_(None)).update(
             {User.company_id: company.id}, synchronize_session=False
         )
@@ -1843,12 +1867,14 @@ def get_company_inventory_profile(company_id: Optional[int]) -> Optional[str]:
 
 
 def get_company_business_profile(company_id: Optional[int] = None) -> dict:
-    from app.services.business_profiles import BUSINESS_PROFILES, normalize_business_profile, resolve_tiers
+    from app.services.business_profiles import BUSINESS_PROFILES, BusinessProfileNotConfigured, normalize_business_profile, resolve_tiers
     with db_session() as session:
         cid = _company_or_default(session, company_id)
         company = session.get(Company, cid)
         if company is None:
             raise ValueError("公司不存在")
+        if not company.business_profile:
+            raise BusinessProfileNotConfigured(f"「{company.name}」的业务处理规则尚未确定")
         try:
             raw_set_types = json.loads(company.business_set_types or "[]")
         except (TypeError, json.JSONDecodeError):
@@ -1859,12 +1885,14 @@ def get_company_business_profile(company_id: Optional[int] = None) -> dict:
 
 
 def update_company_business_profile(company_id: int, profile: str, set_types=None) -> dict:
-    from app.services.business_profiles import normalize_business_profile
+    from app.services.business_profiles import BusinessProfileNotConfigured, normalize_business_profile
     normalized, keys = normalize_business_profile(profile, set_types)
     with db_session() as session:
         company = session.get(Company, int(company_id))
         if company is None:
             raise ValueError("公司不存在")
+        if company.code != DEFAULT_COMPANY_CODE:
+            raise BusinessProfileNotConfigured(f"「{company.name}」的业务处理规则尚未确定")
         company.business_profile = normalized
         company.business_set_types = json.dumps(keys, ensure_ascii=False)
         company.updated_at = datetime.now(timezone.utc)
@@ -1879,7 +1907,7 @@ def create_company(code: str, name: str, note: str = "") -> dict:
     with db_session() as session:
         if session.scalars(select(Company).where(Company.code == code)).first():
             raise ValueError(f"公司代号 {code} 已存在")
-        row = Company(code=code, name=name, note=note or "", inventory_profile=None)
+        row = Company(code=code, name=name, note=note or "", inventory_profile=None, business_profile="", business_set_types="[]")
         session.add(row)
         session.flush()
         return {**company_dict(row), "user_count": 0}
@@ -1919,6 +1947,8 @@ def update_company(
         if is_default:
             if row.status != "active":
                 raise ValueError("停用的公司不能设为默认公司")
+            if not row.business_profile:
+                raise ValueError("业务处理规则尚未确定的公司不能设为新注册账号默认归属")
             for other in session.scalars(select(Company).where(Company.is_default.is_(True))).all():
                 other.is_default = False
             row.is_default = True

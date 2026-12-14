@@ -80,7 +80,7 @@ from app.services import pricing as pricing_service
 from app.services import tools as tool_service
 from app.tool_catalog import TOOLS as TOOL_CATALOG, tool_module_key
 from app.services.store_session import StoreError
-from app.services.business_profiles import BUSINESS_PROFILES, business_profile_defaults
+from app.services.business_profiles import BUSINESS_PROFILES, BusinessProfileNotConfigured, business_profile_defaults
 from app.services.cleanup import cleanup_scheduler, purge_all, run_once as run_cleanup_once
 from app.services.half_headcost import delete_entry, entry_exists, load_entries, merge_upload, save_entry
 from app.services.weight_headcost import delete_entry as delete_weight_entry, entry_exists as weight_entry_exists, headcost_for_weight, load_entries as load_weight_entries, merge_upload as merge_weight_upload, save_entry as save_weight_entry
@@ -113,6 +113,13 @@ app = FastAPI(
     docs_url="/api/docs",
     openapi_url="/api/openapi.json",
 )
+
+
+@app.exception_handler(BusinessProfileNotConfigured)
+async def business_profile_not_configured(request: Request, exc: BusinessProfileNotConfigured):
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
