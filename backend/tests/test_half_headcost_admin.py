@@ -69,12 +69,13 @@ def test_admin_can_create_and_update_half_headcost_but_user_cannot():
 
 
 def test_half_headcost_endpoints_use_company_scope_only():
-    from app.database import create_company, create_user
+    from app.database import create_company, create_user, ensure_default_company
     from app.services.auth import hash_password
 
-    alpha = create_company("halfcost-alpha", "头程公司A")
+    # 头程名单是淼龙（升级锚点公司）专属业务，其他公司不能套用。
+    anchor_id = ensure_default_company()
     beta = create_company("halfcost-beta", "头程公司B")
-    create_user("halfcost_scope_admin", hash_password("halfcostscope123"), role="admin", status="approved", company_id=alpha["id"])
+    create_user("halfcost_scope_admin", hash_password("halfcostscope123"), role="admin", status="approved", company_id=anchor_id)
 
     with TestClient(app) as client:
         assert client.post("/api/auth/login", json={"username": "halfcost_scope_admin", "password": "halfcostscope123"}).status_code == 200
@@ -84,8 +85,8 @@ def test_half_headcost_endpoints_use_company_scope_only():
         assert own.status_code == 200
         assert own.json()["items"] == [{"sku": "MB131-HALF-B", "set_type": "单品"}]
         other = client.get("/api/half-headcost", headers={"X-Company-Id": str(beta["id"])}, params={"query": "MB131-HALF-B"})
-        assert other.status_code == 200
-        assert other.json()["items"] == []
+        assert other.status_code == 409
+        assert "未启用头程名单业务" in other.json()["detail"]
 
 
 def test_extracted_skus_are_uppercased():

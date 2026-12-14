@@ -16,9 +16,11 @@ const router = useRouter()
 
 type InventoryTab = 'inventory' | 'half-headcost' | 'weight-headcost'
 
+const status = ref<InventoryStatus | null>(null)
 /** 头程名单拆成了独立权限：没授权时既不显示标签页，也不发起请求 */
-const canHalf = computed(() => hasModule('inventory_half'))
-const canWeight = computed(() => hasModule('inventory_weight'))
+const canHeadcost = computed(() => status.value?.headcost_enabled === true)
+const canHalf = computed(() => canHeadcost.value && hasModule('inventory_half'))
+const canWeight = computed(() => canHeadcost.value && hasModule('inventory_weight'))
 
 function allowedTabs(): InventoryTab[] {
   const tabs: InventoryTab[] = ['inventory']
@@ -35,7 +37,6 @@ function normalizeTab(value: unknown): InventoryTab {
 }
 
 const activeTab = ref<InventoryTab>(normalizeTab(route.query.tab))
-const status = ref<InventoryStatus | null>(null)
 const items = ref<SkuResult[]>([])
 const total = ref(0)
 const page = ref(1)
@@ -128,6 +129,7 @@ onMounted(async () => {
     notifyError(error)
   }
   await refresh()
+  activeTab.value = normalizeTab(route.query.tab)
   if (status.value?.exists && inventoryEnabled.value) await loadItems()
 })
 </script>

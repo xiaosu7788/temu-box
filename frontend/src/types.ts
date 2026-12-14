@@ -7,6 +7,8 @@ export interface InventoryStatus {
   modified_at: string | null
   /** 公司未配置库存解析逻辑时为 false；解析器标识不向前端公开。 */
   inventory_enabled?: boolean
+  /** 头程减半名单与克重计算头程仅适用于淼龙。 */
+  headcost_enabled?: boolean
 }
 
 export interface InventoryDiffItem {

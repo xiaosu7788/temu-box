@@ -126,25 +126,50 @@ def test_new_user_defaults_to_default_company():
 
 
 def test_headcost_lists_are_company_scoped():
-    from app.services.half_headcost import save_entry as save_half_entry
-    from app.services.weight_headcost import save_entry as save_weight_entry
+    from app.database import ensure_default_company
+    from app.services.half_headcost import delete_entry as delete_half_entry, save_entry as save_half_entry
+    from app.services.weight_headcost import delete_entry as delete_weight_entry, save_entry as save_weight_entry
 
-    alpha, _ = _make_company_user("head-alpha", "HeadAlpha")
-    beta, _ = _make_company_user("head-beta", "HeadBeta")
-    save_half_entry("ALPHA-HALF", "单品", alpha["id"])
+    # 只有淼龙锚点公司启用这两类头程名单。
+    alpha_id = ensure_default_company()
+    beta, beta_user = _make_company_user("head-beta", "HeadBeta")
+    save_half_entry("ALPHA-HALF", "单品", alpha_id)
     save_half_entry("BETA-HALF", "单品", beta["id"])
-    save_weight_entry("ALPHA-WEIGHT", 100, alpha["id"])
+    save_weight_entry("ALPHA-WEIGHT", 100, alpha_id)
     save_weight_entry("BETA-WEIGHT", 200, beta["id"])
-    create_user("head_alpha_admin", hash_password("AdminPass12345"), role="admin", status="approved", company_id=alpha["id"])
+    create_user("head_alpha_admin", hash_password("AdminPass12345"), role="admin", status="approved", company_id=alpha_id)
 
-    with TestClient(app) as client:
-        _login(client, "head_alpha_admin", "AdminPass12345")
-        half = client.get("/api/half-headcost", params={"page_size": 200})
-        weight = client.get("/api/weight-headcost", params={"page_size": 200})
-        assert "ALPHA-HALF" in half.text and "BETA-HALF" not in half.text
-        assert "ALPHA-WEIGHT" in weight.text and "BETA-WEIGHT" not in weight.text
-        switched = client.get("/api/half-headcost", headers={"X-Company-Id": str(beta["id"])}, params={"page_size": 200})
-        assert "BETA-HALF" in switched.text and "ALPHA-HALF" not in switched.text
+    try:
+        with TestClient(app) as client:
+            _login(client, "head_alpha_admin", "AdminPass12345")
+            assert client.get("/api/admin/inventory").json()["headcost_enabled"] is True
+            half = client.get("/api/half-headcost", params={"page_size": 200})
+            weight = client.get("/api/weight-headcost", params={"page_size": 200})
+            assert "ALPHA-HALF" in half.text and "BETA-HALF" not in half.text
+            assert "ALPHA-WEIGHT" in weight.text and "BETA-WEIGHT" not in weight.text
+            other_inventory = client.get("/api/admin/inventory", headers={"X-Company-Id": str(beta["id"])})
+            assert other_inventory.status_code == 200
+            assert other_inventory.json()["headcost_enabled"] is False
+            blocked_create = client.post(
+                "/api/admin/half-headcost",
+                headers={"X-Company-Id": str(beta["id"])},
+                json={"sku": "BETA-HALF-NEW", "set_type": "单品"},
+            )
+            assert blocked_create.status_code == 409
+            switched = client.get("/api/half-headcost", headers={"X-Company-Id": str(beta["id"])}, params={"page_size": 200})
+            assert switched.status_code == 409
+            assert "未启用头程名单业务" in switched.json()["detail"]
+            switched_weight = client.get("/api/weight-headcost", headers={"X-Company-Id": str(beta["id"])}, params={"page_size": 200})
+            assert switched_weight.status_code == 409
+            _login(client, beta_user["username"])
+            user_inventory = client.get("/api/inventory")
+            assert user_inventory.status_code == 200
+            assert user_inventory.json()["headcost_enabled"] is False
+    finally:
+        delete_half_entry("ALPHA-HALF", alpha_id)
+        delete_weight_entry("ALPHA-WEIGHT", alpha_id)
+        delete_half_entry("BETA-HALF", beta["id"])
+        delete_weight_entry("BETA-WEIGHT", beta["id"])
 
 
 def test_company_helpers_return_business_profile():

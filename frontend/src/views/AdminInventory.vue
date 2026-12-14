@@ -14,12 +14,13 @@ import CopyableText from '../components/CopyableText.vue'
 type InventoryTab = 'inventory' | 'half-headcost' | 'weight-headcost'
 
 const activeTab = ref<InventoryTab>('inventory')
+const status = ref<InventoryStatus | null>(null)
 /** 头程名单是独立后台权限：没授权时不显示标签页，也不发起请求 */
-const canHalf = computed(() => canAdminModule('half_headcost'))
-const canWeight = computed(() => canAdminModule('weight_headcost'))
+const canHeadcost = computed(() => status.value?.headcost_enabled === true)
+const canHalf = computed(() => canHeadcost.value && canAdminModule('half_headcost'))
+const canWeight = computed(() => canHeadcost.value && canAdminModule('weight_headcost'))
 const halfHeadcostRef = ref<{ reload: () => Promise<void> } | null>(null)
 const weightHeadcostRef = ref<{ reload: () => Promise<void> } | null>(null)
-const status = ref<InventoryStatus | null>(null)
 const inventorySummary = computed(() => [
   { label: 'SKU', value: status.value?.sku_count || 0 },
   { label: '文件', value: status.value?.exists ? '正常' : '缺失' },

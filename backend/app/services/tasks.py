@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Dict, Optional
 
 from app.config import TASK_HISTORY_LIMIT, TASKS_DIR
-from app.database import delete_task_record, load_task_records, save_task_record, get_company_inventory_profile
+from app.database import company_headcost_enabled, delete_task_record, load_task_records, save_task_record, get_company_inventory_profile
 from app.services import system
 from app.services.regions import region_snapshot
 from app.services.half_headcost import load_entries, merge_upload
@@ -151,12 +151,13 @@ class TaskManager:
             self._log(task_id, f"正在加载公司库存数据", 15)
             catalog = load_price_catalog(category=bound, log=lambda message: self._log(task_id, message, 35), company_id=company_id)
             task = self._tasks[task_id]
+            headcost_enabled = company_headcost_enabled(company_id)
             half_path = self.file_path(task_id, "half_headcost")
-            if task["files"].get("half_headcost") and half_path.exists():
+            if headcost_enabled and task["files"].get("half_headcost") and half_path.exists():
                 result = merge_upload(half_path, company_id)
                 self._log(task_id, f"头程减半名单已合并：新增 {result['added']} 个，当前 {result['total']} 个", 45)
-            half_entries = load_entries(company_id)
-            weight_entries = load_weight_entries(company_id)
+            half_entries = load_entries(company_id) if headcost_enabled else {}
+            weight_entries = load_weight_entries(company_id) if headcost_enabled else {}
             if weight_entries:
                 self._log(task_id, f"克重计算头程名单已加载：{len(weight_entries)} 个编号", 50)
             settings = snapshot.get("settings") or region_snapshot(task.get("region_code"), company_id=company_id)["settings"]

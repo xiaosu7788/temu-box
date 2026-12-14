@@ -67,6 +67,7 @@ from app.database import (
     bulk_delete_users,
     bulk_update_users,
     count_half_entries,
+    company_headcost_enabled,
     save_activity_skc_rules,
     get_company_business_profile,
     get_company_inventory_profile,
@@ -314,12 +315,14 @@ def me(user: dict = Depends(current_user)):
 
 @app.get("/api/status")
 def status(user: dict = Depends(current_user), company: Optional[int] = Depends(company_scope)):
-    half_count = count_half_entries(company_id=company)
+    headcost_enabled = company_headcost_enabled(company)
+    half_count = count_half_entries(company_id=company) if headcost_enabled else 0
     inventory_profile = company_inventory_profile(company)
     return {
         "version": app.version,
         "inventory_enabled": bool(inventory_profile),
         "inventory": inventory_status(category=inventory_profile or "A", company_id=company) if inventory_profile else {"exists": False, "sku_count": 0, "message": "该公司库存逻辑尚未启用"},
+        "headcost_enabled": headcost_enabled,
         "half_headcost_count": half_count,
         "tasks": task_manager.list(8, user["id"], company),
         # 用户端顶栏是否显示「所属公司」标签：系统设置里的开关
@@ -337,6 +340,11 @@ def require_inventory_profile(company_id: Optional[int]) -> str:
     if not profile:
         raise HTTPException(status_code=409, detail="当前公司库存流程尚未启用")
     return profile
+
+
+def require_headcost_business(company_id: Optional[int]) -> None:
+    if not company_headcost_enabled(company_id):
+        raise HTTPException(status_code=409, detail="当前公司未启用头程名单业务")
 
 
 # ==================== 店铺管理（每个用户登录自己的店铺） ====================
@@ -1370,8 +1378,8 @@ def get_public_settings(region_code: Optional[str] = Query(None, max_length=16),
 def get_inventory_status(_user: dict = Depends(current_user), company: Optional[int] = Depends(company_scope)):
     profile = company_inventory_profile(company)
     if not profile:
-        return {"exists": False, "inventory_enabled": False, "sku_count": 0, "message": "该公司库存逻辑尚未启用"}
-    return {**inventory_status(profile, company), "inventory_enabled": True}
+        return {"exists": False, "inventory_enabled": False, "headcost_enabled": False, "sku_count": 0, "message": "该公司库存逻辑尚未启用"}
+    return {**inventory_status(profile, company), "inventory_enabled": True, "headcost_enabled": company_headcost_enabled(company)}
 
 
 @app.get("/api/inventory/items")
@@ -1745,8 +1753,8 @@ async def rebuild_inventory(request: Request, _admin: dict = Depends(admin_acces
 def admin_inventory_status(_admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     profile = company_inventory_profile(company)
     if not profile:
-        return {"exists": False, "inventory_enabled": False, "sku_count": 0, "message": "该公司库存逻辑尚未启用"}
-    return {**inventory_status(profile, company), "inventory_enabled": True}
+        return {"exists": False, "inventory_enabled": False, "headcost_enabled": False, "sku_count": 0, "message": "该公司库存逻辑尚未启用"}
+    return {**inventory_status(profile, company), "inventory_enabled": True, "headcost_enabled": company_headcost_enabled(company)}
 
 
 @app.get("/api/admin/inventory/items")
@@ -1851,6 +1859,7 @@ def list_half_headcost(
     _user: dict = Depends(current_user),
     company: Optional[int] = Depends(company_scope),
 ):
+    require_headcost_business(company)
     entries = load_entries(company)
     keyword = query.strip().upper()
     items = [{"sku": sku, "set_type": value} for sku, value in sorted(entries.items()) if not keyword or keyword in sku.upper()]
@@ -1865,6 +1874,7 @@ async def import_half_headcost(
     _admin: dict = Depends(admin_access),
     company: Optional[int] = Depends(company_scope),
 ):
+    require_headcost_business(company)
     validate_excel(file)
     content = await file.read(MAX_UPLOAD_BYTES + 1)
     await file.close()
@@ -1880,6 +1890,7 @@ async def import_half_headcost(
 
 @app.delete("/api/half-headcost/{sku}")
 def remove_half_headcost(sku: str, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
+    require_headcost_business(company)
     normalized = sku.strip().upper()
     if not delete_entry(normalized, company):
         raise HTTPException(status_code=404, detail="SKU 不在头程减半名单中")
@@ -1890,6 +1901,7 @@ def remove_half_headcost(sku: str, request: Request, _admin: dict = Depends(admi
 
 @app.post("/api/admin/half-headcost", status_code=201)
 def admin_create_half_headcost(payload: HalfHeadcostCreateRequest, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
+    require_headcost_business(company)
     normalized = payload.sku.strip().upper()
     if not normalized:
         raise HTTPException(status_code=400, detail="SKU 不能为空")
@@ -1906,6 +1918,7 @@ def admin_create_half_headcost(payload: HalfHeadcostCreateRequest, request: Requ
 
 @app.put("/api/admin/half-headcost/{sku}")
 def admin_update_half_headcost(sku: str, payload: HalfHeadcostUpdateRequest, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
+    require_headcost_business(company)
     normalized = sku.strip().upper()
     if not normalized or company is None:
         raise HTTPException(status_code=400, detail="SKU 或公司无效")
@@ -1928,6 +1941,7 @@ def list_weight_headcost(
     _user: dict = Depends(current_user),
     company: Optional[int] = Depends(company_scope),
 ):
+    require_headcost_business(company)
     entries = load_weight_entries(company)
     keyword = query.strip().upper()
     items = [_weight_item(sku, weight) for sku, weight in sorted(entries.items()) if not keyword or keyword in sku.upper()]
@@ -1942,6 +1956,7 @@ async def import_weight_headcost(
     _admin: dict = Depends(admin_access),
     company: Optional[int] = Depends(company_scope),
 ):
+    require_headcost_business(company)
     validate_excel(file)
     content = await file.read(MAX_UPLOAD_BYTES + 1)
     await file.close()
@@ -1957,6 +1972,7 @@ async def import_weight_headcost(
 
 @app.delete("/api/weight-headcost/{sku}")
 def remove_weight_headcost(sku: str, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
+    require_headcost_business(company)
     normalized = sku.strip().upper()
     if not delete_weight_entry(normalized, company):
         raise HTTPException(status_code=404, detail="编号不在克重计算头程名单中")
@@ -1966,6 +1982,7 @@ def remove_weight_headcost(sku: str, request: Request, _admin: dict = Depends(ad
 
 @app.post("/api/admin/weight-headcost", status_code=201)
 def admin_create_weight_headcost(payload: WeightHeadcostCreateRequest, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
+    require_headcost_business(company)
     normalized = payload.sku.strip().upper()
     if not normalized or company is None:
         raise HTTPException(status_code=400, detail="编号或公司无效")
@@ -1980,6 +1997,7 @@ def admin_create_weight_headcost(payload: WeightHeadcostCreateRequest, request: 
 
 @app.put("/api/admin/weight-headcost/{sku}")
 def admin_update_weight_headcost(sku: str, payload: WeightHeadcostUpdateRequest, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
+    require_headcost_business(company)
     normalized = sku.strip().upper()
     if not normalized or company is None:
         raise HTTPException(status_code=400, detail="编号或公司无效")
@@ -2008,6 +2026,7 @@ async def create_task(
     validate_excel(sales)
     validate_excel(delivery)
     if half_headcost:
+        require_headcost_business(company)
         validate_excel(half_headcost)
     try:
         # 快照按当前公司取：任务执行时用这份快照，不会因为管理员切了公司而算错成本

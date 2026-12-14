@@ -1866,6 +1866,19 @@ def get_company_inventory_profile(company_id: Optional[int]) -> Optional[str]:
         return company.inventory_profile if company else None
 
 
+def company_headcost_enabled(company_id: Optional[int]) -> bool:
+    """头程名单业务只对升级锚点公司（淼龙）开放。
+
+    业务档案和库存解析档案都可能在后续扩展到其他公司，不能用它们推断
+    头程名单是否适用。锚点公司的代号是迁移时固定的公司身份标识。
+    """
+    if company_id is None:
+        return False
+    with SessionLocal() as session:
+        company = session.get(Company, int(company_id))
+        return bool(company and company.code == DEFAULT_COMPANY_CODE)
+
+
 def get_company_business_profile(company_id: Optional[int] = None) -> dict:
     from app.services.business_profiles import BUSINESS_PROFILES, BusinessProfileNotConfigured, normalize_business_profile, resolve_tiers
     with db_session() as session:

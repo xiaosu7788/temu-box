@@ -803,6 +803,7 @@ export async function getStatus() {
   const { data } = await http.get<{
     version: string
     inventory: InventoryStatus
+    headcost_enabled?: boolean
     half_headcost_count: number
     tasks: TaskItem[]
     /** 用户端顶栏是否显示所属公司（系统设置开关） */
