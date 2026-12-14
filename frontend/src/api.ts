@@ -63,6 +63,124 @@ export async function getMe() {
   return data
 }
 
+export interface ImageChannel {
+  id: string
+  name: string
+  provider: 'fake' | 'openai-compatible'
+  base_url: string
+  model: string
+  enabled: boolean
+  priority: number
+  health_status: string
+  consecutive_failures: number
+  last_error: string
+  has_api_key: boolean
+}
+
+export interface ImageJobAsset {
+  id: string
+  url: string
+  mime: string
+  bytes: number
+  width: number | null
+  height: number | null
+  sort_order: number
+  actual_params?: Record<string, unknown>
+  revised_prompt?: string | null
+}
+
+export interface ImageJob {
+  id: string
+  status: string
+  stage: string
+  prompt: string
+  negative_prompt: string
+  params: Record<string, unknown>
+  provider: string
+  channel_id: string | null
+  model: string
+  requested_images: number
+  progress: number | null
+  error_code: string | null
+  error_message: string | null
+  retry_of_id: string | null
+  created_at: string
+  updated_at: string
+  started_at: string | null
+  finished_at: string | null
+  assets: ImageJobAsset[]
+}
+
+export async function getImageAvailability() {
+  const { data } = await http.get('/image/availability')
+  return data
+}
+
+export async function uploadImageReference(file: File) {
+  const form = new FormData()
+  form.append('file', file)
+  const { data } = await uploadHttp.post('/image-uploads', form)
+  return data
+}
+
+export async function getImageJobs(params: { query?: string; status?: string; limit?: number } = {}) {
+  const { data } = await http.get<{ items: ImageJob[]; total: number; synced_at: string }>('/image-jobs', { params })
+  return data
+}
+
+export async function createImageJob(payload: Record<string, unknown>, idempotencyKey?: string) {
+  const { data } = await http.post<{ job: ImageJob }>('/image-jobs', payload, idempotencyKey ? { headers: { 'Idempotency-Key': idempotencyKey } } : undefined)
+  return data.job
+}
+
+export async function cancelImageJob(id: string) {
+  const { data } = await http.post<{ job: ImageJob }>(`/image-jobs/${encodeURIComponent(id)}/cancel`)
+  return data.job
+}
+
+export async function retryImageJob(id: string) {
+  const { data } = await http.post<{ job: ImageJob }>(`/image-jobs/${encodeURIComponent(id)}/retry`)
+  return data.job
+}
+
+export async function deleteImageJob(id: string) {
+  await http.delete(`/image-jobs/${encodeURIComponent(id)}`)
+}
+
+export async function getAdminImageSummary() {
+  const { data } = await http.get('/admin/image/summary')
+  return data as { total: number; counts: Record<string, number>; channels: ImageChannel[]; availability: Record<string, unknown> }
+}
+
+export async function getAdminImageJobs(params: { query?: string; status?: string; limit?: number } = {}) {
+  const { data } = await http.get<{ items: ImageJob[]; total: number }>('/admin/image/jobs', { params })
+  return data
+}
+
+export async function getAdminImageAssets(limit = 200) {
+  const { data } = await http.get('/admin/image/assets', { params: { limit } })
+  return data as { items: Array<{ id: string; job_id: string; owner_id: number; storage_key: string; mime: string; bytes: number; width: number | null; height: number | null; exists: boolean; created_at: string | null }>; total: number; total_bytes: number }
+}
+
+export async function createAdminImageChannel(payload: Record<string, unknown>) {
+  const { data } = await http.post<ImageChannel>('/admin/image/channels', payload)
+  return data
+}
+
+export async function updateAdminImageChannel(id: string, payload: Record<string, unknown>) {
+  const { data } = await http.put<ImageChannel>(`/admin/image/channels/${encodeURIComponent(id)}`, payload)
+  return data
+}
+
+export async function toggleAdminImageChannel(id: string, enabled: boolean) {
+  const { data } = await http.patch<ImageChannel>(`/admin/image/channels/${encodeURIComponent(id)}/enabled`, { enabled })
+  return data
+}
+
+export async function deleteAdminImageChannel(id: string) {
+  await http.delete(`/admin/image/channels/${encodeURIComponent(id)}`)
+}
+
 // ==================== 店铺管理（每用户登录自己的店铺） ====================
 
 export async function getStoreSession() {

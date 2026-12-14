@@ -198,6 +198,90 @@ class ActivityProfitPreset(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
+class ImageChannel(Base):
+    """生图上游渠道配置；API Key 只保存密文，列表接口不返回原值。"""
+
+    __tablename__ = "image_channels"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(120))
+    provider: Mapped[str] = mapped_column(String(32), default="fake", server_default="fake")
+    base_url: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
+    model: Mapped[str] = mapped_column(String(200), default="temu-box-demo", server_default="temu-box-demo")
+    api_key_ciphertext: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default=sa_true(), nullable=False)
+    priority: Mapped[int] = mapped_column(Integer, default=100, server_default="100")
+    health_status: Mapped[str] = mapped_column(String(20), default="healthy", server_default="healthy")
+    consecutive_failures: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    last_error: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    last_probe_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_probe_ok: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
+    last_probe_message: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class ImageJob(Base):
+    """用户可见的生图任务；实际执行由 image_studio 的后台线程完成。"""
+
+    __tablename__ = "image_jobs"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    request_key: Mapped[str] = mapped_column(String(160), default="", server_default="", index=True)
+    status: Mapped[str] = mapped_column(String(24), default="queued", server_default="queued", index=True)
+    prompt: Mapped[str] = mapped_column(Text)
+    negative_prompt: Mapped[str] = mapped_column(Text, default="", server_default="")
+    params_json: Mapped[str] = mapped_column(Text, default="{}", server_default="{}")
+    provider: Mapped[str] = mapped_column(String(32), default="fake", server_default="fake")
+    channel_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    model: Mapped[str] = mapped_column(String(200), default="temu-box-demo", server_default="temu-box-demo")
+    requested_images: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    progress: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    error_code: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    error_message: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    retry_of_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
+
+
+class ImageAsset(Base):
+    """已转存到本地数据目录的生图结果。"""
+
+    __tablename__ = "image_assets"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    job_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    storage_key: Mapped[str] = mapped_column(String(1024), unique=True)
+    mime: Mapped[str] = mapped_column(String(64), default="image/png", server_default="image/png")
+    bytes: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    width: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    height: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    actual_params_json: Mapped[str] = mapped_column(Text, default="{}", server_default="{}")
+    revised_prompt: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
+
+
+class ImageUpload(Base):
+    """用户上传的参考图 / 遮罩临时对象。"""
+
+    __tablename__ = "image_uploads"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    storage_key: Mapped[str] = mapped_column(String(1024), unique=True)
+    mime: Mapped[str] = mapped_column(String(64))
+    bytes: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    filename: Mapped[str] = mapped_column(String(255), default="reference.png", server_default="reference.png")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
+
+
 class PermissionGroup(Base):
     """全局共享的权限组快照；套用时复制到用户，不建立实时绑定。"""
 

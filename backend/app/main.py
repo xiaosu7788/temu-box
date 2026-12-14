@@ -26,6 +26,7 @@ from app.config import (
     MAX_UPLOAD_BYTES,
     SESSION_COOKIE_NAME,
     SESSION_MAX_AGE,
+    IMAGE_UPLOADS_DIR,
     ensure_directories,
 )
 from app.database import (
@@ -77,6 +78,7 @@ from app.database import (
 from app.schemas import ActivitySkuRulesPayload, AdminUserBulkDeleteRequest, AdminUserBulkUpdateRequest, AdminUserUpdateRequest, CompanyBusinessProfileRequest, CompanyCreateRequest, CompanyUpdateRequest, HalfHeadcostCreateRequest, HalfHeadcostUpdateRequest, InventoryApplyRequest, InventoryItemCreateRequest, InventoryItemUpdateRequest, LoginRequest, RegionCreateRequest, RegionUpdateRequest, RegisterRequest, SettingsPayload, SkuQueryRequest, StoreKefuActionRequest, StoreKefuBatchRequest, StoreKefuQueryBatchRequest, StoreKefuQueryRequest, StoreLoginRequest, SystemSettingsPayload, PermissionGroupCreateRequest, PermissionGroupUpdateRequest, UserApproveRequest, WeightHeadcostCreateRequest, WeightHeadcostUpdateRequest
 from app.services.auth import admin_access, admin_user, company_scope, current_user, hash_password, login_user, make_session, public_user, store_user, validate_username
 from app.services import audit, permissions, credential_cipher, product_create, product_templates, store_accounts, store_goods, store_kefu, store_kefu_actions, store_kefu_batch, store_kefu_retry, store_session, system, updater
+from app.services import image_studio
 from app.services import pricing as pricing_service
 from app.services import tools as tool_service
 from app.tool_catalog import TOOLS as TOOL_CATALOG, tool_module_key
@@ -158,6 +160,8 @@ def _module_rule(path: str, method: str) -> Optional[tuple[str, Optional[str]]]:
                 return ("store", "create")
             return ("store", "goods")
         return ("store", None)
+    if path.startswith(("/api/image/", "/api/image-jobs", "/api/image-uploads", "/api/images/")):
+        return ("image", None)
     if path.startswith("/api/inventory"):
         return ("inventory", None)
     if path.startswith("/api/tools"):
@@ -228,6 +232,7 @@ def bootstrap_admin() -> None:
     # 线程只能 start 一次：多个 TestClient / 多次 startup 时保持幂等
     if not store_kefu_retry.scheduler.is_alive():
         store_kefu_retry.scheduler.start()
+    image_studio.resume_queued_jobs()
 
 
 def validate_excel(upload: UploadFile) -> None:
@@ -2887,6 +2892,170 @@ def admin_reset_tool(tool_code: str, request: Request, _admin: dict = Depends(ad
     if changed:
         audit.record(_admin, "tool.config.reset", "tool", tool_code, "恢复工具默认参数", request)
     return {"message": "已恢复默认参数" if changed else "当前就是默认参数", "reset": changed}
+
+
+# ==================== 生图工作台 ====================
+
+def _image_error(exc: image_studio.ImageStudioError) -> HTTPException:
+    return HTTPException(status_code=409, detail={"code": exc.code, "message": str(exc)})
+
+
+@app.get("/api/image/availability")
+def image_availability(_user: dict = Depends(current_user)):
+    return image_studio.availability()
+
+
+@app.post("/api/image-uploads", status_code=201)
+async def image_upload_reference(
+    file: UploadFile = File(...),
+    user: dict = Depends(current_user),
+):
+    content = await file.read(20 * 1024 * 1024 + 1)
+    await file.close()
+    if len(content) > 20 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="参考图不能超过 20 MB")
+    try:
+        return image_studio.upload_reference(user["id"], content, file.filename or "reference.png", file.content_type or "")
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+
+
+@app.get("/api/image-uploads/{upload_id}")
+def image_upload_file(upload_id: str, user: dict = Depends(current_user)):
+    item = image_studio.get_upload(upload_id, user["id"])
+    if not item:
+        raise HTTPException(status_code=404, detail="参考图不存在")
+    return FileResponse(item["path"], media_type=item["mime"], filename=item["filename"])
+
+
+@app.get("/api/image-jobs")
+def image_jobs(
+    query: str = Query("", max_length=120),
+    status: str = Query("", max_length=24),
+    limit: int = Query(40, ge=1, le=100),
+    user: dict = Depends(current_user),
+):
+    return image_studio.list_jobs(user["id"], query, status, limit)
+
+
+@app.post("/api/image-jobs", status_code=202)
+def create_image_job(request: Request, payload: dict, user: dict = Depends(current_user)):
+    try:
+        request_key = request.headers.get("Idempotency-Key", "")[:160]
+        return {"job": image_studio.create_job(user["id"], payload, request_key=request_key)}
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+
+
+@app.get("/api/image-jobs/{job_id}")
+def image_job_detail(job_id: str, user: dict = Depends(current_user)):
+    result = image_studio.get_job(job_id, user["id"])
+    if not result:
+        raise HTTPException(status_code=404, detail="生图任务不存在")
+    return {"job": result}
+
+
+@app.post("/api/image-jobs/{job_id}/cancel")
+def cancel_image_job(job_id: str, user: dict = Depends(current_user)):
+    try:
+        return {"job": image_studio.cancel_job(job_id, user["id"])}
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+
+
+@app.post("/api/image-jobs/{job_id}/retry", status_code=202)
+def retry_image_job(job_id: str, user: dict = Depends(current_user)):
+    try:
+        return {"job": image_studio.retry_job(job_id, user["id"])}
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+
+
+@app.delete("/api/image-jobs/{job_id}")
+def delete_image_job(job_id: str, user: dict = Depends(current_user)):
+    if not image_studio.delete_job(job_id, user["id"]):
+        raise HTTPException(status_code=404, detail="生图任务不存在")
+    return {"message": "生图任务已删除", "id": job_id}
+
+
+@app.get("/api/images/{asset_id}")
+def image_asset_file(asset_id: str, user: dict = Depends(current_user)):
+    item = image_studio.get_asset(asset_id, user["id"])
+    if not item:
+        raise HTTPException(status_code=404, detail="生图结果不存在")
+    return FileResponse(item["path"], media_type=item["mime"], filename=item["filename"])
+
+
+@app.get("/api/admin/image/summary")
+def admin_image_summary(_admin: dict = Depends(admin_access)):
+    jobs = image_studio.list_jobs(limit=200)
+    counts: dict[str, int] = {}
+    for item in jobs["items"]:
+        counts[item["status"]] = counts.get(item["status"], 0) + 1
+    return {"total": jobs["total"], "counts": counts, "channels": image_studio.list_channels(), "availability": image_studio.availability()}
+
+
+@app.get("/api/admin/image/jobs")
+def admin_image_jobs(
+    query: str = Query("", max_length=120),
+    status: str = Query("", max_length=24),
+    limit: int = Query(100, ge=1, le=200),
+    _admin: dict = Depends(admin_access),
+):
+    return image_studio.list_jobs(None, query, status, limit)
+
+
+@app.get("/api/admin/image/assets")
+def admin_image_assets(limit: int = Query(200, ge=1, le=1000), _admin: dict = Depends(admin_access)):
+    return image_studio.list_assets(limit)
+
+
+@app.post("/api/admin/image/channels", status_code=201)
+def admin_create_image_channel(payload: dict, request: Request, admin: dict = Depends(admin_access)):
+    try:
+        result = image_studio.save_channel(payload)
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    audit.record(admin, "image.channel.create", "image_channel", result["id"], f"新增生图渠道「{result['name']}」", request)
+    return result
+
+
+@app.put("/api/admin/image/channels/{channel_id}")
+def admin_update_image_channel(channel_id: str, payload: dict, request: Request, admin: dict = Depends(admin_access)):
+    try:
+        result = image_studio.save_channel(payload, channel_id)
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    audit.record(admin, "image.channel.update", "image_channel", channel_id, f"更新生图渠道「{result['name']}」", request)
+    return result
+
+
+@app.patch("/api/admin/image/channels/{channel_id}/enabled")
+def admin_toggle_image_channel(channel_id: str, payload: dict, request: Request, admin: dict = Depends(admin_access)):
+    try:
+        result = image_studio.set_channel_enabled(channel_id, bool(payload.get("enabled")))
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    audit.record(admin, "image.channel.toggle", "image_channel", channel_id, f"{'启用' if result['enabled'] else '停用'}生图渠道", request)
+    return result
+
+
+@app.delete("/api/admin/image/channels/{channel_id}")
+def admin_delete_image_channel(channel_id: str, request: Request, admin: dict = Depends(admin_access)):
+    if not image_studio.delete_channel(channel_id):
+        raise HTTPException(status_code=404, detail="生图渠道不存在")
+    audit.record(admin, "image.channel.delete", "image_channel", channel_id, "删除生图渠道", request)
+    return {"message": "生图渠道已删除"}
+
+
+@app.post("/api/admin/image/jobs/{job_id}/cancel")
+def admin_cancel_image_job(job_id: str, request: Request, admin: dict = Depends(admin_access)):
+    try:
+        result = image_studio.cancel_job(job_id)
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    audit.record(admin, "image.cancel", "image_job", job_id, "后台取消生图任务", request)
+    return {"job": result}
 
 
 @app.get("/api/admin/audit-logs")

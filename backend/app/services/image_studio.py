@@ -1,0 +1,514 @@
+"""生图工作台的本地任务、渠道和结果存储。
+
+页面与后台共用这一层，避免把任务状态、归属校验和文件路径散落到路由里。
+默认 fake 渠道用于本地闭环，openai-compatible 渠道只在管理员明确配置后启用。
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import json
+import logging
+import os
+import threading
+import urllib.error
+import urllib.request
+import uuid
+import zlib
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+from openpyxl import load_workbook  # noqa: F401  # 保持后端依赖按现有项目方式加载
+
+from app.config import IMAGE_RESULTS_DIR, IMAGE_UPLOADS_DIR
+from app.database import ImageAsset, ImageChannel, ImageJob, ImageUpload, SessionLocal
+from app.services import credential_cipher
+
+logger = logging.getLogger("temubox.image_studio")
+
+IMAGE_PROMPT_MAX = 8000
+IMAGE_REFERENCE_MAX = 8
+IMAGE_COUNT_MAX = 4
+IMAGE_BATCH_MAX = 10
+IMAGE_TIMEOUT_SECONDS = 20 * 60
+IMAGE_ALLOWED_MIME = {"image/png", "image/jpeg", "image/webp"}
+IMAGE_FORMAT_MIME = {"png": "image/png", "jpeg": "image/jpeg", "webp": "image/webp"}
+_JOB_LOCK = threading.Lock()
+_RUNNING: set[str] = set()
+
+
+class ImageStudioError(ValueError):
+    def __init__(self, message: str, code: str = "IMAGE_INVALID") -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _json(value, fallback):
+    try:
+        parsed = json.loads(value) if isinstance(value, str) else value
+    except (TypeError, ValueError):
+        return fallback
+    return parsed
+
+
+def _safe_text(value: object, max_length: int) -> str:
+    return str(value or "").strip()[:max_length]
+
+
+def _normalize_size(value: object) -> str:
+    raw = _safe_text(value, 32).lower() or "1:1"
+    if raw in {"auto", "1:1", "3:2", "2:3", "16:9", "9:16", "4:3", "3:4"}:
+        return raw
+    if "x" in raw:
+        left, right = raw.split("x", 1)
+        if left.isdigit() and right.isdigit() and 256 <= int(left) <= 4096 and 256 <= int(right) <= 4096:
+            return f"{int(left)}x{int(right)}"
+    raise ImageStudioError("图片尺寸格式无效，请使用 1:1、16:9 或 1024x1024。", "IMAGE_SIZE_INVALID")
+
+
+def normalize_request(payload: dict, policy: Optional[dict] = None) -> dict:
+    if not isinstance(payload, dict):
+        raise ImageStudioError("请求参数无效。")
+    policy = policy or {}
+    prompt = _safe_text(payload.get("prompt"), IMAGE_PROMPT_MAX)
+    if not prompt:
+        raise ImageStudioError("请输入提示词。", "IMAGE_PROMPT_REQUIRED")
+    if len(prompt) > int(policy.get("prompt_max_length", IMAGE_PROMPT_MAX)):
+        raise ImageStudioError("提示词超过长度限制。", "IMAGE_PROMPT_TOO_LONG")
+    count = payload.get("count", 1)
+    try:
+        count = int(count)
+    except (TypeError, ValueError):
+        raise ImageStudioError("生成数量无效。", "IMAGE_COUNT_INVALID") from None
+    max_count = min(IMAGE_COUNT_MAX, int(policy.get("max_images_per_job", IMAGE_COUNT_MAX)))
+    if count < 1 or count > max_count:
+        raise ImageStudioError(f"单次生成数量必须在 1–{max_count} 张之间。", "IMAGE_COUNT_INVALID")
+    raw_refs = payload.get("references") or payload.get("reference_upload_ids") or []
+    if not isinstance(raw_refs, list):
+        raw_refs = []
+    references = [str(item).strip() for item in raw_refs if str(item).strip()]
+    if len(references) > min(IMAGE_REFERENCE_MAX, int(policy.get("reference_max_count", IMAGE_REFERENCE_MAX))):
+        raise ImageStudioError("参考图数量超过限制。", "IMAGE_REFERENCE_LIMIT")
+    quality = _safe_text(payload.get("quality"), 16) or "auto"
+    if quality not in {"auto", "low", "medium", "high"}:
+        raise ImageStudioError("画质参数无效。", "IMAGE_QUALITY_INVALID")
+    output_format = _safe_text(payload.get("output_format"), 8) or "png"
+    if output_format not in IMAGE_FORMAT_MIME:
+        raise ImageStudioError("输出格式仅支持 png、jpeg、webp。", "IMAGE_FORMAT_INVALID")
+    return {
+        "prompt": prompt,
+        "negative_prompt": _safe_text(payload.get("negative_prompt"), 4000),
+        "model": _safe_text(payload.get("model"), 200),
+        "size": _normalize_size(payload.get("size")),
+        "quality": quality,
+        "output_format": output_format,
+        "count": count,
+        "references": references,
+        "mask_upload_id": _safe_text(payload.get("mask_upload_id"), 64) or None,
+    }
+
+
+def _dimensions(size: str) -> tuple[int, int]:
+    if "x" in size:
+        width, height = (int(item) for item in size.split("x", 1))
+        return min(width, 1024), min(height, 1024)
+    if size in {"9:16", "2:3", "3:4"}:
+        return 512, 768
+    if size in {"16:9", "3:2", "4:3"}:
+        return 768, 512
+    return 512, 512
+
+
+def _png_chunk(name: bytes, payload: bytes) -> bytes:
+    crc = zlib.crc32(name + payload) & 0xFFFFFFFF
+    return len(payload).to_bytes(4, "big") + name + payload + crc.to_bytes(4, "big")
+
+
+def _fake_png(width: int, height: int, prompt: str, index: int) -> bytes:
+    seed = int(hashlib.sha256(f"{prompt}:{index}".encode()).hexdigest()[:8], 16)
+    base = ((seed >> 16) & 0xFF, (seed >> 8) & 0xFF, seed & 0xFF)
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)
+        for x in range(width):
+            wave = int(28 * ((x / max(width, 1)) + (y / max(height, 1))))
+            raw.extend((min(255, base[0] + wave), min(255, base[1] + wave // 2), min(255, base[2] + wave // 3)))
+    header = b"\x89PNG\r\n\x1a\n"
+    ihdr = width.to_bytes(4, "big") + height.to_bytes(4, "big") + bytes((8, 2, 0, 0, 0))
+    return header + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", zlib.compress(bytes(raw))) + _png_chunk(b"IEND", b"")
+
+
+def _read_png_size(data: bytes) -> tuple[int | None, int | None]:
+    if len(data) >= 24 and data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+    return None, None
+
+
+def _channel_dict(row: ImageChannel, include_secret: bool = False) -> dict:
+    result = {
+        "id": row.id,
+        "name": row.name,
+        "provider": row.provider,
+        "base_url": row.base_url or "",
+        "model": row.model,
+        "enabled": bool(row.enabled),
+        "priority": row.priority,
+        "health_status": row.health_status,
+        "consecutive_failures": row.consecutive_failures,
+        "last_error": row.last_error or "",
+        "last_probe_at": row.last_probe_at.isoformat() if row.last_probe_at else None,
+        "last_probe_ok": row.last_probe_ok,
+        "last_probe_message": row.last_probe_message or "",
+        "has_api_key": bool(row.api_key_ciphertext),
+    }
+    if include_secret and row.api_key_ciphertext:
+        try:
+            result["api_key"] = credential_cipher.decrypt(row.api_key_ciphertext)
+        except credential_cipher.CredentialError:
+            result["api_key"] = ""
+    return result
+
+
+def list_channels() -> list[dict]:
+    with SessionLocal() as session:
+        rows = session.query(ImageChannel).order_by(ImageChannel.priority, ImageChannel.created_at).all()
+        return [_channel_dict(row) for row in rows]
+
+
+def availability() -> dict:
+    channels = list_channels()
+    enabled = [row for row in channels if row["enabled"] and row["health_status"] != "disabled"]
+    if not enabled:
+        return {"configured": False, "reason": "管理员尚未配置生图渠道。", "channels": channels}
+    primary = enabled[0]
+    return {
+        "configured": True,
+        "provider": primary["provider"],
+        "model": primary["model"],
+        "models": [primary["model"]],
+        "channels": channels,
+        "policy": {"daily_jobs": 20, "max_active_jobs": 2, "max_images_per_job": IMAGE_COUNT_MAX, "prompt_max_length": IMAGE_PROMPT_MAX, "reference_max_count": IMAGE_REFERENCE_MAX},
+    }
+
+
+def save_channel(payload: dict, channel_id: Optional[str] = None) -> dict:
+    name = _safe_text(payload.get("name"), 120)
+    provider = _safe_text(payload.get("provider"), 32) or "fake"
+    if not name or provider not in {"fake", "openai-compatible"}:
+        raise ImageStudioError("渠道名称或类型无效。")
+    base_url = _safe_text(payload.get("base_url"), 1024)
+    if provider == "openai-compatible" and not base_url.startswith(("http://", "https://")):
+        raise ImageStudioError("OpenAI-compatible 渠道必须配置 http(s) Base URL。")
+    model = _safe_text(payload.get("model"), 200) or "temu-box-demo"
+    with SessionLocal.begin() as session:
+        row = session.get(ImageChannel, channel_id) if channel_id else None
+        if row is None:
+            row = ImageChannel(id=uuid.uuid4().hex, name=name, provider=provider, base_url=base_url or None, model=model)
+            session.add(row)
+        else:
+            row.name, row.provider, row.base_url, row.model = name, provider, base_url or None, model
+        row.enabled = bool(payload.get("enabled", True))
+        row.priority = max(0, min(10000, int(payload.get("priority", row.priority or 100))))
+        if payload.get("api_key"):
+            if not credential_cipher.enabled():
+                raise ImageStudioError("未配置 CREDENTIAL_KEY，无法保存渠道密钥。", "IMAGE_KEY_UNAVAILABLE")
+            row.api_key_ciphertext = credential_cipher.encrypt(str(payload["api_key"]))
+        row.updated_at = now()
+        session.flush()
+        return _channel_dict(row)
+
+
+def delete_channel(channel_id: str) -> bool:
+    with SessionLocal.begin() as session:
+        row = session.get(ImageChannel, channel_id)
+        if not row:
+            return False
+        session.delete(row)
+        return True
+
+
+def set_channel_enabled(channel_id: str, enabled: bool) -> dict:
+    with SessionLocal.begin() as session:
+        row = session.get(ImageChannel, channel_id)
+        if not row:
+            raise ImageStudioError("生图渠道不存在。", "IMAGE_CHANNEL_NOT_FOUND")
+        row.enabled = bool(enabled)
+        row.updated_at = now()
+        return _channel_dict(row)
+
+
+def _choose_channel(session) -> ImageChannel:
+    row = session.query(ImageChannel).filter(ImageChannel.enabled.is_(True), ImageChannel.health_status != "disabled").order_by(ImageChannel.priority, ImageChannel.created_at).first()
+    if not row:
+        raise ImageStudioError("管理员尚未配置生图渠道。", "IMAGE_CHANNEL_UNAVAILABLE")
+    return row
+
+
+def _job_dict(session, row: ImageJob) -> dict:
+    assets = session.query(ImageAsset).filter(ImageAsset.job_id == row.id, ImageAsset.deleted_at.is_(None)).order_by(ImageAsset.sort_order).all()
+    return {
+        "id": row.id,
+        "status": row.status,
+        "stage": row.status,
+        "prompt": row.prompt,
+        "negative_prompt": row.negative_prompt or "",
+        "params": _json(row.params_json, {}),
+        "provider": row.provider,
+        "channel_id": row.channel_id,
+        "model": row.model,
+        "requested_images": row.requested_images,
+        "progress": row.progress,
+        "error_code": row.error_code,
+        "error_message": row.error_message,
+        "retry_of_id": row.retry_of_id,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+        "started_at": row.started_at.isoformat() if row.started_at else None,
+        "finished_at": row.finished_at.isoformat() if row.finished_at else None,
+        "assets": [
+            {"id": asset.id, "url": f"/api/images/{asset.id}", "mime": asset.mime, "bytes": asset.bytes, "width": asset.width, "height": asset.height, "sort_order": asset.sort_order, "actual_params": _json(asset.actual_params_json, {}), "revised_prompt": asset.revised_prompt}
+            for asset in assets
+        ],
+    }
+
+
+def get_job(job_id: str, owner_id: Optional[int] = None) -> Optional[dict]:
+    with SessionLocal() as session:
+        row = session.get(ImageJob, job_id)
+        if not row or row.deleted_at or owner_id is not None and row.owner_id != int(owner_id):
+            return None
+        return _job_dict(session, row)
+
+
+def list_jobs(owner_id: Optional[int] = None, query: str = "", status: str = "", limit: int = 40) -> dict:
+    with SessionLocal() as session:
+        statement = session.query(ImageJob).filter(ImageJob.deleted_at.is_(None))
+        if owner_id is not None:
+            statement = statement.filter(ImageJob.owner_id == int(owner_id))
+        if status:
+            statement = statement.filter(ImageJob.status == status)
+        if query:
+            like = f"%{query.strip()}%"
+            statement = statement.filter(ImageJob.prompt.like(like) | ImageJob.id.like(like) | ImageJob.model.like(like))
+        rows = statement.order_by(ImageJob.created_at.desc()).limit(max(1, min(limit, 200))).all()
+        return {"items": [_job_dict(session, row) for row in rows], "total": len(rows), "synced_at": now().isoformat()}
+
+
+def create_job(owner_id: int, payload: dict, request_key: str = "", retry_of_id: Optional[str] = None) -> dict:
+    normalized = normalize_request(payload)
+    with SessionLocal.begin() as session:
+        if request_key:
+            existing = session.query(ImageJob).filter(ImageJob.owner_id == owner_id, ImageJob.request_key == request_key, ImageJob.deleted_at.is_(None)).first()
+            if existing:
+                return _job_dict(session, existing)
+        channel = _choose_channel(session)
+        job = ImageJob(
+            id=uuid.uuid4().hex,
+            owner_id=int(owner_id),
+            request_key=request_key[:160],
+            prompt=normalized["prompt"],
+            negative_prompt=normalized["negative_prompt"],
+            params_json=json.dumps(normalized, ensure_ascii=False),
+            provider=channel.provider,
+            channel_id=channel.id,
+            model=normalized["model"] or channel.model,
+            requested_images=normalized["count"],
+            progress=0,
+            retry_of_id=retry_of_id,
+        )
+        session.add(job)
+        session.flush()
+        result = _job_dict(session, job)
+    _spawn(job.id)
+    return result
+
+
+def _spawn(job_id: str) -> None:
+    with _JOB_LOCK:
+        if job_id in _RUNNING:
+            return
+        _RUNNING.add(job_id)
+    thread = threading.Thread(target=_run_job, args=(job_id,), daemon=True, name=f"image-job-{job_id[:8]}")
+    thread.start()
+
+
+def _run_job(job_id: str) -> None:
+    try:
+        with SessionLocal.begin() as session:
+            row = session.get(ImageJob, job_id)
+            if not row or row.deleted_at or row.status == "cancelled":
+                return
+            row.status, row.progress, row.started_at, row.updated_at = "running", 10, now(), now()
+            channel = session.get(ImageChannel, row.channel_id) if row.channel_id else None
+            params = _json(row.params_json, {})
+        if channel is None:
+            raise ImageStudioError("生图渠道不存在。", "IMAGE_CHANNEL_NOT_FOUND")
+        if channel.provider == "fake":
+            outputs = [("image/png", _fake_png(*_dimensions(params.get("size", "1:1")), row_prompt := params.get("prompt", ""), index)) for index in range(int(params.get("count", 1)))]
+        else:
+            outputs = _openai_outputs(channel, params)
+        with SessionLocal.begin() as session:
+            row = session.get(ImageJob, job_id)
+            if not row or row.deleted_at or row.status == "cancelled":
+                return
+            for index, (mime, content) in enumerate(outputs):
+                asset_id = uuid.uuid4().hex
+                path = IMAGE_RESULTS_DIR / f"{asset_id}.{mime.split('/')[-1].replace('jpeg', 'jpg')}"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+                width, height = _read_png_size(content)
+                session.add(ImageAsset(id=asset_id, owner_id=row.owner_id, job_id=row.id, storage_key=str(path), mime=mime, bytes=len(content), width=width, height=height, actual_params_json=json.dumps(params, ensure_ascii=False), sort_order=index))
+            row.status, row.progress, row.finished_at, row.updated_at = "succeeded", 100, now(), now()
+    except Exception as exc:  # noqa: BLE001 - task failures are persisted for the user
+        logger.exception("image job failed: %s", job_id)
+        with SessionLocal.begin() as session:
+            row = session.get(ImageJob, job_id)
+            if row and not row.deleted_at and row.status != "cancelled":
+                row.status, row.progress, row.error_code, row.error_message, row.finished_at, row.updated_at = "failed", 100, getattr(exc, "code", "IMAGE_FAILED"), str(exc)[:500], now(), now()
+    finally:
+        with _JOB_LOCK:
+            _RUNNING.discard(job_id)
+
+
+def _openai_outputs(channel: ImageChannel, params: dict) -> list[tuple[str, bytes]]:
+    if not channel.base_url:
+        raise ImageStudioError("渠道未配置 Base URL。", "IMAGE_CHANNEL_INVALID")
+    key = ""
+    if channel.api_key_ciphertext:
+        key = credential_cipher.decrypt(channel.api_key_ciphertext)
+    endpoint = channel.base_url.rstrip("/") + "/images/generations"
+    body = json.dumps({"model": channel.model, "prompt": params["prompt"], "n": params["count"], "size": params["size"], "quality": params["quality"], "output_format": params["output_format"]}).encode()
+    request = urllib.request.Request(endpoint, data=body, headers={"Content-Type": "application/json", **({"Authorization": f"Bearer {key}"} if key else {})}, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            payload = json.loads(response.read(20 * 1024 * 1024).decode("utf-8"))
+    except (OSError, ValueError, urllib.error.URLError) as exc:
+        raise ImageStudioError("上游生图请求失败。", "IMAGE_UPSTREAM_FAILED") from exc
+    outputs: list[tuple[str, bytes]] = []
+    for item in payload.get("data", []) if isinstance(payload, dict) else []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("b64_json"):
+            outputs.append((IMAGE_FORMAT_MIME.get(params["output_format"], "image/png"), base64.b64decode(item["b64_json"])))
+        elif item.get("url"):
+            try:
+                with urllib.request.urlopen(str(item["url"]), timeout=60) as response:
+                    data = response.read(20 * 1024 * 1024)
+                outputs.append((response.headers.get_content_type() if response.headers.get_content_type() in IMAGE_ALLOWED_MIME else "image/png", data))
+            except OSError as exc:
+                raise ImageStudioError("上游图片下载失败。", "IMAGE_RESULT_FETCH_FAILED") from exc
+    if not outputs:
+        raise ImageStudioError("上游没有返回图片。", "IMAGE_UPSTREAM_EMPTY")
+    return outputs
+
+
+def cancel_job(job_id: str, owner_id: Optional[int] = None) -> dict:
+    with SessionLocal.begin() as session:
+        row = session.get(ImageJob, job_id)
+        if not row or row.deleted_at or owner_id is not None and row.owner_id != int(owner_id):
+            raise ImageStudioError("生图任务不存在。", "IMAGE_JOB_NOT_FOUND")
+        if row.status in {"queued", "running"}:
+            row.status, row.progress, row.updated_at, row.finished_at = "cancelled", 100, now(), now()
+        return _job_dict(session, row)
+
+
+def retry_job(job_id: str, owner_id: Optional[int] = None) -> dict:
+    with SessionLocal() as session:
+        row = session.get(ImageJob, job_id)
+        if not row or row.deleted_at or owner_id is not None and row.owner_id != int(owner_id):
+            raise ImageStudioError("生图任务不存在。", "IMAGE_JOB_NOT_FOUND")
+        if row.status not in {"failed", "cancelled", "timed_out"}:
+            raise ImageStudioError("当前任务状态不能重试。", "IMAGE_RETRY_INVALID")
+        payload = _json(row.params_json, {})
+    return create_job(int(row.owner_id), payload, retry_of_id=row.id)
+
+
+def delete_job(job_id: str, owner_id: Optional[int] = None) -> bool:
+    with SessionLocal.begin() as session:
+        row = session.get(ImageJob, job_id)
+        if not row or row.deleted_at or owner_id is not None and row.owner_id != int(owner_id):
+            return False
+        row.deleted_at, row.updated_at = now(), now()
+        assets = session.query(ImageAsset).filter(ImageAsset.job_id == row.id).all()
+        for asset in assets:
+            asset.deleted_at = now()
+            try:
+                Path(asset.storage_key).unlink(missing_ok=True)
+            except OSError:
+                logger.warning("无法删除生图结果：%s", asset.storage_key)
+        return True
+
+
+def upload_reference(owner_id: int, content: bytes, filename: str, mime: str) -> dict:
+    if mime not in IMAGE_ALLOWED_MIME or len(content) > 20 * 1024 * 1024:
+        raise ImageStudioError("参考图格式或大小不受支持。", "IMAGE_UPLOAD_INVALID")
+    upload_id = uuid.uuid4().hex
+    suffix = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}[mime]
+    path = IMAGE_UPLOADS_DIR / f"{upload_id}.{suffix}"
+    path.write_bytes(content)
+    with SessionLocal.begin() as session:
+        session.add(ImageUpload(id=upload_id, owner_id=int(owner_id), storage_key=str(path), mime=mime, bytes=len(content), filename=_safe_text(filename, 255) or f"reference.{suffix}"))
+    return {"id": upload_id, "url": f"/api/image-uploads/{upload_id}", "mime": mime, "bytes": len(content), "filename": filename}
+
+
+def get_upload(upload_id: str, owner_id: Optional[int] = None) -> Optional[dict]:
+    with SessionLocal() as session:
+        row = session.get(ImageUpload, upload_id)
+        if not row or owner_id is not None and row.owner_id != int(owner_id):
+            return None
+        return {"path": row.storage_key, "mime": row.mime, "filename": row.filename}
+
+
+def get_asset(asset_id: str, owner_id: Optional[int] = None) -> Optional[dict]:
+    with SessionLocal() as session:
+        row = session.get(ImageAsset, asset_id)
+        if not row or row.deleted_at or owner_id is not None and row.owner_id != int(owner_id):
+            return None
+        return {"path": row.storage_key, "mime": row.mime, "filename": Path(row.storage_key).name}
+
+
+def list_assets(limit: int = 200) -> dict:
+    with SessionLocal() as session:
+        rows = session.query(ImageAsset).filter(ImageAsset.deleted_at.is_(None)).order_by(ImageAsset.created_at.desc()).limit(max(1, min(limit, 1000))).all()
+        items = []
+        total_bytes = 0
+        for row in rows:
+            path = Path(row.storage_key)
+            exists = path.exists()
+            total_bytes += int(row.bytes or 0)
+            items.append({
+                "id": row.id,
+                "job_id": row.job_id,
+                "owner_id": row.owner_id,
+                "storage_key": row.storage_key,
+                "mime": row.mime,
+                "bytes": row.bytes,
+                "width": row.width,
+                "height": row.height,
+                "exists": exists,
+                "created_at": row.created_at.isoformat() if row.created_at else None,
+            })
+        return {"items": items, "total": len(items), "total_bytes": total_bytes}
+
+
+def resume_queued_jobs() -> None:
+    """服务重启后继续执行未完成任务。"""
+    job_ids: list[str] = []
+    with SessionLocal.begin() as session:
+        rows = session.query(ImageJob).filter(ImageJob.deleted_at.is_(None), ImageJob.status.in_(("queued", "running"))).all()
+        for row in rows:
+            if row.status == "running" and row.started_at and (now() - row.started_at).total_seconds() > IMAGE_TIMEOUT_SECONDS:
+                row.status, row.progress, row.error_code, row.error_message, row.finished_at, row.updated_at = "timed_out", 100, "IMAGE_TIMEOUT", "生图任务执行超时。", now(), now()
+            elif row.status == "running":
+                row.status = "queued"
+                row.updated_at = now()
+            if row.status == "queued":
+                job_ids.append(row.id)
+    for job_id in job_ids:
+        _spawn(job_id)

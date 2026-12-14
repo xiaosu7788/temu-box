@@ -66,6 +66,13 @@ MODULES = [
         "desc": "泛欧定价计算器等小工具",
     },
     {
+        "key": "image",
+        "label": "生图工作台",
+        "path": "/image",
+        "group": "业务",
+        "desc": "提示词生图、参考图编辑与结果管理",
+    },
+    {
         "key": "store",
         "label": "店铺管理",
         "path": "/store",
@@ -154,6 +161,13 @@ ADMIN_MODULES = [
         "path": "/admin/inventory",
         "group": "业务配置",
         "desc": "库存统计表上传、SKU 价格",
+    },
+    {
+        "key": "image",
+        "label": "生图运维",
+        "path": "/admin/image",
+        "group": "业务配置",
+        "desc": "生图任务、渠道与结果管理",
     },
     {
         "key": "half_headcost",
@@ -247,7 +261,7 @@ ADMIN_ONLY_KEYS = ("users", "system", "companies")
 GRANTABLE_ADMIN_KEYS = [k for k in ADMIN_MODULE_KEYS if k not in ADMIN_ONLY_KEYS]
 
 # 未配置权限时的默认生效值（历史行为，别改）。
-DEFAULT_USER_MODULES = [k for k in MODULE_KEYS if k != "store"]
+DEFAULT_USER_MODULES = [k for k in MODULE_KEYS if k not in {"store", "image"}]
 
 # 权限模板：前端「一键套用」，后端也用它做默认值与校验。
 def _with_submodules(keys: list[str]) -> list[str]:
@@ -386,6 +400,11 @@ def has_store_module(user: dict, key: str) -> bool:
 # 后台接口路径 → 所需后台模块。按顺序匹配，靠前的更具体。
 # 未列出的路径一律返回 None，调用方必须拒绝（宁可 403 也不要默认放行）。
 ADMIN_PATH_MODULES = (
+    ("/api/admin/image", "image"),
+    ("/api/image-jobs", "image"),
+    ("/api/image-channels", "image"),
+    ("/api/image-uploads", "image"),
+    ("/api/images", "image"),
     ("/api/admin/inventory", "inventory"),
     # 头程名单拆成独立后台权限：只给「库存管理」不再自动包含这两份数据
     ("/api/admin/half-headcost", "half_headcost"),
