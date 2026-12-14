@@ -108,7 +108,7 @@ def test_normalize_config_rejects_bad_values():
 
 
 def _make_user(username: str, password: str, modules=None, admin_modules=None):
-    user = create_user(username, hash_password(password), status="approved", categories=["*"])
+    user = create_user(username, hash_password(password), status="approved")
     update_user_credentials(
         user["id"],
         modules=permissions.modules_for_storage(modules or []),

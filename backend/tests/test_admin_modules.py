@@ -49,7 +49,7 @@ def test_resolve_admin_module_by_path():
     assert permissions.resolve_admin_module("/api/admin/weight-headcost") == "weight_headcost"
     assert permissions.resolve_admin_module("/api/half-headcost") == "half_headcost"
     assert permissions.resolve_admin_module("/api/weight-headcost/SKU1") == "weight_headcost"
-    assert permissions.resolve_admin_module("/api/admin/categories/A") == "categories"
+    assert permissions.resolve_admin_module("/api/admin/categories/A") is None
     assert permissions.resolve_admin_module("/api/admin/settings") == "settings"
     assert permissions.resolve_admin_module("/api/admin/system-settings") == "system"
     assert permissions.resolve_admin_module("/api/admin/users/3") == "users"
@@ -99,7 +99,7 @@ def test_grant_inventory_admin_module_end_to_end():
     with TestClient(app) as client:
         create_user("adm_root", hash_password("root-pass-12345"), role="admin", status="approved")
         target = create_user(
-            "adm_ops", hash_password("ops-pass-12345"), role="user", status="approved", categories=["*"]
+            "adm_ops", hash_password("ops-pass-12345"), role="user", status="approved"
         )
 
         _login(client, "adm_root", "root-pass-12345")
@@ -158,75 +158,27 @@ def test_bulk_grant_admin_modules():
         _login(client, "adm_root4", "root-pass-12345")
         response = client.patch(
             "/api/admin/users/bulk",
-            json={"user_ids": [a["id"], b["id"]], "admin_modules": ["categories", "regions"]},
+            json={"user_ids": [a["id"], b["id"]], "admin_modules": ["inventory", "regions"]},
         )
         assert response.status_code == 200, response.text
         for item in response.json()["items"]:
-            assert item["effective_admin_modules"] == ["categories", "regions"]
+            assert item["effective_admin_modules"] == ["inventory", "regions"]
 
 
-# ==================== 后台权限 × 品类范围 ====================
-def test_inventory_admin_scoped_to_granted_categories():
-    """只给「品类 A」+后台库存权限：能管库存类目 A，碰不到 B。
+# ==================== 库存档案按公司固定 ====================
+def test_inventory_profile_stays_internal_and_missing_company_profile_disables_inventory():
+    from app.database import create_company, get_company_inventory_profile
 
-    品类通过 `Category.inventory_category` 映射到库存类目（默认同名）。
-    """
+    company = create_company("company-inventory-profile", "库存档案公司")
+    assert get_company_inventory_profile(company["id"]) is None
     with TestClient(app) as client:
-        create_user("scope_root", hash_password("root-pass-12345"), role="admin", status="approved")
-        target = create_user(
-            "scope_ops", hash_password("ops-pass-12345"), role="user", status="approved", categories=["A"]
-        )
-
-        _login(client, "scope_root", "root-pass-12345")
-        client.patch(f"/api/admin/users/{target['id']}", json={"admin_modules": ["inventory"]})
-
-        _login(client, "scope_ops", "ops-pass-12345")
-        # 授权范围内：放行
-        assert client.get("/api/admin/inventory?inventory_category=A").status_code == 200
-        # 越界：后台模块有权限、品类没有 → 403 且提示库存类目
-        denied = client.get("/api/admin/inventory?inventory_category=B")
-        assert denied.status_code == 403
-        assert "B" in denied.json()["detail"]
-
-
-def test_inventory_admin_cannot_touch_other_category_items():
-    """新增/删除库存明细也要受库存类目约束。"""
-    with TestClient(app) as client:
-        create_user("scope_root2", hash_password("root-pass-12345"), role="admin", status="approved")
-        target = create_user(
-            "scope_ops2", hash_password("ops-pass-12345"), role="user", status="approved", categories=["A"]
-        )
-
-        _login(client, "scope_root2", "root-pass-12345")
-        client.patch(f"/api/admin/users/{target['id']}", json={"admin_modules": ["inventory"]})
-
-        _login(client, "scope_ops2", "ops-pass-12345")
-        response = client.post(
-            "/api/admin/inventory/items",
-            json={"sku": "SCOPE-TEST-1", "price": 10, "set_type": "单品", "inventory_category": "B"},
-        )
-        assert response.status_code == 403
-        assert "B" in response.json()["detail"]
-
-
-def test_inventory_category_config_requires_unrestricted_scope():
-    """库存类目定义是全局配置：限品类的用户不能增删。"""
-    with TestClient(app) as client:
-        create_user("scope_root3", hash_password("root-pass-12345"), role="admin", status="approved")
-        target = create_user(
-            "scope_ops3", hash_password("ops-pass-12345"), role="user", status="approved", categories=["A"]
-        )
-
-        _login(client, "scope_root3", "root-pass-12345")
-        client.patch(f"/api/admin/users/{target['id']}", json={"admin_modules": ["inventory"]})
-
-        _login(client, "scope_ops3", "ops-pass-12345")
-        created = client.post(
-            "/api/admin/inventory/categories",
-            json={"key": "ZZ", "label": "ZZ 类目", "price_max": 100},
-        )
-        assert created.status_code == 403
-        assert "全局配置" in created.json()["detail"]
+        create_user("inventory_profile_admin", hash_password("root-pass-12345"), role="admin", status="approved", company_id=company["id"])
+        _login(client, "inventory_profile_admin", "root-pass-12345")
+        status = client.get("/api/admin/inventory", params={"inventory_category": "B"})
+        assert status.status_code == 200
+        assert status.json()["inventory_enabled"] is False
+        blocked = client.post("/api/admin/inventory/items", json={"sku": "PROFILE-NONE", "price": 10, "set_type": "单品"})
+        assert blocked.status_code == 409
 
 
 def test_admin_inventory_upload_path_is_reachable_for_grantee():
@@ -262,7 +214,7 @@ def _make_user(username, password, modules, admin_modules=None):
     """建一个已审核账号并写入模块授权（create_user 不接受权限字段）。"""
     from app.database import update_user_credentials
 
-    user = create_user(username, hash_password(password), status="approved", categories=["*"])
+    user = create_user(username, hash_password(password), status="approved")
     update_user_credentials(
         user["id"],
         modules=permissions.modules_for_storage(modules),
@@ -323,7 +275,7 @@ def test_backfill_adds_inventory_submodules_for_existing_grants():
     """拆权后老配置要自动补齐，否则升级瞬间老用户丢掉两个标签页。"""
     from app.database import backfill_inventory_submodules, get_user, update_user_credentials
 
-    user = create_user("backfill_user", hash_password("UserPass12345"), status="approved", categories=["*"])
+    user = create_user("backfill_user", hash_password("UserPass12345"), status="approved")
     update_user_credentials(user["id"], modules=["orders", "inventory"], admin_modules=["inventory"])
     backfill_inventory_submodules()
     row = get_user(user["id"])
@@ -335,17 +287,7 @@ def test_backfill_adds_inventory_submodules_for_existing_grants():
     assert again["modules"].count("inventory_half") == 1
 
     # 显式全关 / 未配置都不动
-    untouched = create_user("backfill_none", hash_password("UserPass12345"), status="approved", categories=["*"])
+    untouched = create_user("backfill_none", hash_password("UserPass12345"), status="approved")
     update_user_credentials(untouched["id"], modules=permissions.modules_for_storage([]))
     backfill_inventory_submodules()
     assert get_user(untouched["id"])["modules"] == ["none"]
-
-
-def test_all_categories_marker_does_not_block_inventory():
-    """勾了「全部品类」的普通用户，库存类目应视为不限（曾经被当成无权限 403）。"""
-    from app.main import allowed_inventory_categories, guard_inventory_category
-
-    user = {"role": "user", "categories": ["*"]}
-    assert allowed_inventory_categories(user) is None
-    assert guard_inventory_category(user, "A") == "A"
-    assert guard_inventory_category(user, "B") == "B"

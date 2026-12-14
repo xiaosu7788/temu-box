@@ -6,7 +6,7 @@ import { notifyError, notifyWarning } from '../feedback'
 import type { ProductCategoryNode, ProductCategoryPath } from '../types'
 
 /**
- * Temu 平台类目选择器（区别于项目内的业务品类 CategoryPicker）。
+ * Temu 平台商品类目选择器。
  *
  * 两种方式并存：
  *  - 逐级展开（categoryChildren）：从一级点到最后一级；

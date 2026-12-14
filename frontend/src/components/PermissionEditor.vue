@@ -10,13 +10,12 @@
  * 语义（和 BACKEND permissions.py 对齐）：
  * - 模块勾选为空 = 显式关掉全部，不会退回默认；
  * - 只给店铺一级、不动二级 = 沿用老行为（四个二级全开）；
- * - 品类「全部」写通配符，包含以后新建的品类；空 = 没有任何品类。
  */
 import { computed, ref, watch } from 'vue'
 import { Close } from '@element-plus/icons-vue'
 import { bulkUpdateAdminUsers, createPermissionGroup, getPermissionGroups, updateAdminUser, updatePermissionGroup } from '../api'
 import type { PermissionGroup } from '../api'
-import { confirmAction, notifyError, notifySuccess, notifyWarning } from '../feedback'
+import { confirmAction, notifyError, notifySuccess } from '../feedback'
 import type { PermissionCatalog, PermissionModule, PermissionTemplate, User } from '../types'
 
 const props = defineProps<{
@@ -24,7 +23,6 @@ const props = defineProps<{
   /** 单选编辑时长度 1；批量时多个（保存会覆盖这些用户的权限） */
   users: User[]
   catalog: PermissionCatalog | null
-  categories: Array<{ code: string; name: string }>
   mode?: 'user' | 'group'
   allowGroups?: boolean
   group?: PermissionGroup | null
@@ -49,8 +47,6 @@ const modules = ref<string[]>([])
 const storeModules = ref<string[]>([])
 /** 后台管理权限：空 = 一个后台页面都进不去（与业务模块的默认值语义不同） */
 const adminModules = ref<string[]>([])
-const categoryScope = ref<'all' | 'list'>('list')
-const selectedCategories = ref<string[]>([])
 const bulkConfirmed = ref(false)
 const baselined = ref(false)
 /** 批量模式下手动动过没有：允许「全部关掉」这种有效操作，但不能打开就保存 */
@@ -78,7 +74,6 @@ const adminGroups = computed<Array<{ name: string; items: PermissionModule[] }>>
   return groups
 })
 const templates = computed(() => props.catalog?.templates ?? [])
-const allCategoriesMarker = computed(() => props.catalog?.all_categories ?? '*')
 const storeEnabled = computed(() => modules.value.includes('store'))
 
 // ==================== 细分权限 ====================
@@ -202,8 +197,6 @@ function reset() {
     modules.value = [...(group?.permissions.modules ?? [])]
     storeModules.value = [...(group?.permissions.store_modules ?? [])]
     adminModules.value = [...(group?.permissions.admin_modules ?? [])]
-    categoryScope.value = group?.permissions.categories.includes(allCategoriesMarker.value) ? 'all' : 'list'
-    selectedCategories.value = [...(group?.permissions.categories ?? []).filter((code) => code !== allCategoriesMarker.value)]
     baselined.value = true
     return
   }
@@ -211,8 +204,6 @@ function reset() {
     modules.value = []
     storeModules.value = []
     adminModules.value = []
-    categoryScope.value = 'list'
-    selectedCategories.value = []
     baselined.value = !props.catalog
     return
   }
@@ -221,8 +212,6 @@ function reset() {
     modules.value = []
     storeModules.value = []
     adminModules.value = []
-    categoryScope.value = 'list'
-    selectedCategories.value = []
     baselined.value = true
     return
   }
@@ -241,8 +230,6 @@ function reset() {
       ? adminCatalog.value.filter((m) => !adminOnlyKeys.value.has(m.key)).map((m) => m.key)
       : (user.admin_modules ?? []),
   )
-  categoryScope.value = user.categories_all ? 'all' : 'list'
-  selectedCategories.value = [...(user.categories ?? [])]
   baselined.value = true
 }
 
@@ -274,34 +261,25 @@ async function applySavedGroup(groupId: number | null) {
   )
   storeModules.value = orderedKeys(storeCatalog.value.map((item) => item.key), snapshot.store_modules)
   adminModules.value = orderedKeys(adminCatalog.value.map((item) => item.key), snapshot.admin_modules)
-  categoryScope.value = snapshot.categories.includes(allCategoriesMarker.value) ? 'all' : 'list'
-  const selectedCodes = snapshot.categories.filter((code) => code !== allCategoriesMarker.value)
-  const knownCodes = new Set(props.categories.map((category) => category.code))
-  const invalidCodes = selectedCodes.filter((code) => !knownCodes.has(code))
-  selectedCategories.value = selectedCodes.filter((code) => knownCodes.has(code))
   interacted.value = true
   groupAppliedToDraft.value = true
-  if (invalidCodes.length) notifyWarning(`权限组包含当前不可用的品类，已跳过 ${invalidCodes.length} 项`)
   notifySuccess(`已载入权限组「${group.name}」，保存前仍可继续调整`)
 }
 
 const baseline = computed(() => {
   if (isGroupMode.value) {
     const group = props.group
-    const groupCategories = group?.permissions.categories ?? []
     return {
       modules: [...(group?.permissions.modules ?? [])],
       storeModules: [...(group?.permissions.store_modules ?? [])],
       adminModules: [...(group?.permissions.admin_modules ?? [])],
-      scope: groupCategories.includes(allCategoriesMarker.value) ? 'all' as const : 'list' as const,
-      categories: groupCategories.filter((code) => code !== allCategoriesMarker.value),
       storeEnabled: (group?.permissions.modules ?? []).includes('store'),
       name: group?.name ?? '',
       description: group?.description ?? '',
     }
   }
   const user = single.value
-  if (!user) return { modules: [] as string[], storeModules: [] as string[], adminModules: [] as string[], scope: 'list' as 'all' | 'list', categories: [] as string[], storeEnabled: false, name: '', description: '' }
+  if (!user) return { modules: [] as string[], storeModules: [] as string[], adminModules: [] as string[], storeEnabled: false, name: '', description: '' }
   const startModules = user.modules_configured === false ? (user.effective_modules ?? []) : (user.modules ?? [])
   const startSubs = user.store_modules_configured === false ? (user.effective_store_modules ?? []) : (user.store_modules ?? [])
   const startAdmin = user.admin_modules_all
@@ -311,8 +289,6 @@ const baseline = computed(() => {
     modules: orderedKeys(moduleCatalog.value.map((m) => m.key), startModules),
     storeModules: orderedKeys(storeCatalog.value.map((m) => m.key), startSubs),
     adminModules: orderedKeys(adminCatalog.value.map((m) => m.key), startAdmin),
-    scope: user.categories_all ? ('all' as const) : ('list' as const),
-    categories: [...(user.categories ?? [])],
     storeEnabled: startModules.includes('store'),
   }
 })
@@ -320,7 +296,6 @@ const baseline = computed(() => {
 const modulesChanged = computed(() => !sameSet(modules.value, baseline.value.modules))
 const storeModulesChanged = computed(() => !sameSet(storeModules.value, baseline.value.storeModules))
 const adminModulesChanged = computed(() => !sameSet(adminModules.value, baseline.value.adminModules))
-const categoriesChanged = computed(() => categoryScope.value !== baseline.value.scope || !sameSet(selectedCategories.value, baseline.value.categories))
 
 const addedCount = computed(() => {
   const before = new Set(baseline.value.modules)
@@ -334,11 +309,11 @@ const removedCount = computed(() => {
 const dirty = computed(() => {
   if (!baselined.value) return false
   if (isGroupMode.value) {
-    return modulesChanged.value || storeModulesChanged.value || adminModulesChanged.value || categoriesChanged.value
+    return modulesChanged.value || storeModulesChanged.value || adminModulesChanged.value
       || groupName.value.trim() !== baseline.value.name || groupDescription.value.trim() !== baseline.value.description
   }
   if (isBulk.value) return interacted.value
-  return modulesChanged.value || storeModulesChanged.value || adminModulesChanged.value || categoriesChanged.value || groupAppliedToDraft.value
+  return modulesChanged.value || storeModulesChanged.value || adminModulesChanged.value || groupAppliedToDraft.value
 })
 
 const canSave = computed(() => {
@@ -405,26 +380,12 @@ function clearAll() {
   adminModules.value = []
 }
 
-function toggleCategory(code: string) {
-  interacted.value = true
-  const next = new Set(selectedCategories.value)
-  if (next.has(code)) next.delete(code)
-  else next.add(code)
-  selectedCategories.value = props.categories.map((c) => c.code).filter((value) => next.has(value))
-}
-
 const previewModules = computed(() =>
   moduleCatalog.value.filter(
     (m) => !m.parent && modules.value.includes(m.key) && (m.key !== 'store' || storeModules.value.length),
   ),
 )
 const previewEmptyStore = computed(() => storeEnabled.value && storeModules.value.length === 0)
-const previewCategoryText = computed(() => {
-  if (categoryScope.value === 'all') return '全部品类（含以后新增）'
-  if (!selectedCategories.value.length) return '未配置 → 品类相关页面都是空的'
-  const names = props.categories.filter((c) => selectedCategories.value.includes(c.code)).map((c) => c.name || c.code)
-  return names.length ? names.join('、') : selectedCategories.value.join('、')
-})
 const previewAdminText = computed(() => {
   const tops = adminCatalog.value.filter((m) => !m.parent)
   if (isBulk.value) {
@@ -440,7 +401,6 @@ const diffText = computed(() => {
   const parts: string[] = []
   if (addedCount.value) parts.push(`+${addedCount.value}`)
   if (removedCount.value) parts.push(`−${removedCount.value}`)
-  if (categoriesChanged.value) parts.push('品类有改动')
   if (adminModulesChanged.value) parts.push('后台权限有改动')
   return parts.length ? `未保存：${parts.join(' ')}` : '未保存'
 })
@@ -460,7 +420,6 @@ async function save() {
         permissions: {
           modules: modules.value,
           store_modules: storeModules.value,
-          categories: categoryScope.value === 'all' ? [allCategoriesMarker.value] : selectedCategories.value,
           admin_modules: adminModules.value,
         },
       }
@@ -493,7 +452,6 @@ async function save() {
         user_ids: props.users.map((user) => user.id),
         modules: modules.value,
         store_modules: storeEnabled.value ? storeModules.value : [],
-        categories: categoryScope.value === 'all' ? [allCategoriesMarker.value] : selectedCategories.value,
         admin_modules: adminModules.value,
       })
       const revoked = result.store_sessions_revoked || 0
@@ -504,15 +462,11 @@ async function save() {
       if (groupAppliedToDraft.value) {
         payload.modules = modules.value
         payload.store_modules = storeEnabled.value ? storeModules.value : []
-        payload.categories = categoryScope.value === 'all' ? [allCategoriesMarker.value] : selectedCategories.value
         payload.admin_modules = adminModules.value
       } else {
         if (modulesChanged.value) payload.modules = modules.value
         // 店铺关掉时不动二级：将来重新开通能恢复原来的勾选
         if (storeEnabled.value && storeModulesChanged.value) payload.store_modules = storeModules.value
-        if (categoriesChanged.value) {
-          payload.categories = categoryScope.value === 'all' ? [allCategoriesMarker.value] : selectedCategories.value
-        }
         if (adminModulesChanged.value) payload.admin_modules = adminModules.value
       }
       await updateAdminUser(user.id, payload)
@@ -579,7 +533,7 @@ function resetAll() {
           :closable="false"
           show-icon
           title="批量设置会覆盖所选用户原有的权限"
-          description="保存后这些用户的模块、店铺二级和品类范围完全相同。想保留个人差异，请逐个点「权限」编辑。"
+          description="保存后这些用户的模块与店铺二级权限完全相同。想保留个人差异，请逐个点「权限」编辑。"
         />
         <el-alert
           v-else-if="showUnconfiguredHint"
@@ -686,40 +640,6 @@ function resetAll() {
         <section class="perm-block">
           <div class="perm-block-head">
             <div>
-              <h4>品类范围</h4>
-              <p>{{ isGroupMode ? '指定此权限组包含的品类范围' : '决定订单 / 库存 / 报名活动里能看到哪些品类' }}</p>
-            </div>
-          </div>
-
-          <el-radio-group v-model="categoryScope" class="scope-group" @change="interacted = true">
-            <el-radio-button value="all">全部品类</el-radio-button>
-            <el-radio-button value="list">指定品类</el-radio-button>
-          </el-radio-group>
-
-          <p v-if="categoryScope === 'all'" class="perm-hint">包含以后新建的品类，不用回来补勾。</p>
-          <template v-else>
-            <div v-if="categories.length" class="category-chips">
-              <button
-                v-for="category in categories"
-                :key="category.code"
-                type="button"
-                class="perm-chip"
-                :class="{ on: selectedCategories.includes(category.code) }"
-                @click="toggleCategory(category.code)"
-              >
-                {{ category.name || category.code }}
-              </button>
-            </div>
-            <el-alert v-else class="perm-alert" type="info" :closable="false" show-icon title="还没有品类，先去「品类管理」新建" />
-            <p v-if="!selectedCategories.length" class="perm-hint perm-hint--warn">
-              一个品类都没选：订单计算、库存、报名活动、头程名单都会是空的。
-            </p>
-          </template>
-        </section>
-
-        <section class="perm-block">
-          <div class="perm-block-head">
-            <div>
               <h4>后台管理权限</h4>
               <p>{{ isGroupMode ? '权限组中可保存可下放的后台页面权限' : '勾选后这个用户能进 <code>/admin</code> 的对应页面；不勾就是普通工作台用户' }}</p>
             </div>
@@ -788,10 +708,6 @@ function resetAll() {
             <div class="preview-line">
               <span class="preview-label">后台权限</span>
               <span class="preview-value">{{ previewAdminText }}</span>
-            </div>
-            <div class="preview-line">
-              <span class="preview-label">品类范围</span>
-              <span class="preview-value">{{ previewCategoryText }}</span>
             </div>
             <p v-if="previewEmptyStore" class="perm-hint perm-hint--warn">
               店铺管理开着但二级一个都没勾：入口不会出现，等于没开。
@@ -944,8 +860,7 @@ function resetAll() {
 .admin-chip-group__label { flex: 0 0 60px; padding-top: 5px; font-size: 12px; color: var(--text-muted); }
 .admin-chip-group .module-chips { flex: 1 1 auto; }
 
-.scope-group { align-self: flex-start; }
-.category-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+
 
 .perm-hint { margin: 0; font-size: 12px; color: var(--text-muted); }
 .perm-hint--warn { color: #b54708; }

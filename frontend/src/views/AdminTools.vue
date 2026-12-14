@@ -53,7 +53,7 @@ async function load() {
   try {
     const data = await getAdminTools()
     tools.value = data.items
-    categories.value = data.categories
+    categories.value = [...new Set(data.items.map((tool) => tool.category))].sort()
   } catch (error) {
     notifyError(error)
   } finally {

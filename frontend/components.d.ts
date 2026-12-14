@@ -15,7 +15,6 @@ declare module 'vue' {
     AdminLayout: typeof import('./src/components/AdminLayout.vue')['default']
     AdminPageHeader: typeof import('./src/components/AdminPageHeader.vue')['default']
     AnimatedNumber: typeof import('./src/components/AnimatedNumber.vue')['default']
-    CategoryPicker: typeof import('./src/components/CategoryPicker.vue')['default']
     ColorPicker: typeof import('./src/components/ColorPicker.vue')['default']
     CommandPalette: typeof import('./src/components/CommandPalette.vue')['default']
     CompanySwitcher: typeof import('./src/components/CompanySwitcher.vue')['default']

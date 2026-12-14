@@ -23,12 +23,11 @@ import type { User } from './types'
 import { applyPermissions, allowedModules as permModules, allowedStoreModules as permStoreModules, canVisit, canVisitAdmin, firstAllowedAdminPath, firstAllowedPath, hasAnyAdminAccess, isAdminUser } from './permissions'
 import AuthView from './views/AuthView.vue'
 import RegionPicker from './components/RegionPicker.vue'
-import CategoryPicker from './components/CategoryPicker.vue'
 import AdminLayout from './components/AdminLayout.vue'
 import CommandPalette, { type CommandItem } from './components/CommandPalette.vue'
 import CompanySwitcher from './components/CompanySwitcher.vue'
 import FloatingTaskCenter from './components/FloatingTaskCenter.vue'
-import { selectedCategoryCode, selectedRegionCode } from './regionState'
+import { selectedRegionCode } from './regionState'
 import { clearActiveCompany, homeCompanyName, setHomeCompany } from './companyState'
 import { applyStoreFeature, storeFeatureEnabled } from './storeState'
 
@@ -315,7 +314,6 @@ onBeforeUnmount(() => {
           <!-- 管理员的公司切换是操作，留在功能区 -->
           <CompanySwitcher />
           <RegionPicker v-if="showRegionPicker" v-model="selectedRegionCode" compact />
-          <CategoryPicker v-if="showRegionPicker" v-model="selectedCategoryCode" compact filter-by-region />
           <div id="store-topbar-target" class="store-topbar-target"></div>
           <button class="admin-search-trigger" type="button" @click="paletteOpen = true">
             <el-icon><Search /></el-icon>

@@ -51,8 +51,6 @@ class InventoryVersion(Base):
     parser_version: Mapped[int] = mapped_column(Integer)
     sku_count: Mapped[int] = mapped_column(Integer, default=0)
     is_current: Mapped[bool] = mapped_column(Boolean, default=True)
-    # 所属库存类目（A/B...；历史数据归 A）
-    category: Mapped[str] = mapped_column(String(16), default="A", server_default="A", index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
@@ -67,7 +65,6 @@ class InventoryItem(Base):
     source_row: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     source_column: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     inventory_version_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-    category: Mapped[str] = mapped_column(String(16), primary_key=True, default="A", server_default="A", index=True)
     # 手动组合：订单成本直接用库存货值（不加头程），导出时货值列显示 /
     manual_combo: Mapped[bool] = mapped_column(Boolean, default=False, server_default=sa_false(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
@@ -80,41 +77,21 @@ class InventoryExclusion(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
-class InventoryCategoryDef(Base):
-    """库存类目定义（管理员可新建）；A/B 为内置，新类目默认自动探测模式。"""
-    __tablename__ = "inventory_category_defs"
-    key: Mapped[str] = mapped_column(String(16), primary_key=True)
-    label: Mapped[str] = mapped_column(String(80))
-    # 提取模式：auto（自动探测）| mapped（固定 sheet 列映射，暂只有内置 A）
-    mode: Mapped[str] = mapped_column(String(16), default="auto", server_default="auto")
-    # SKU 编码正则（自动探测模式使用）
-    code_pattern: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
-    # 价格上限
-    price_max: Mapped[float] = mapped_column(Float, default=100.0, server_default="100")
-    enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default=sa_true())
-    sort_order: Mapped[int] = mapped_column(Integer, default=100, server_default="100")
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
-
-
 class HalfHeadcostSku(Base):
     __tablename__ = "half_headcost_skus"
-    # 品类隔离：同一 SKU 可出现在不同品类的减半名单中
-    category_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    # 名单按公司统一维护，不随库存解析档案或历史业务品类拆分。
+    company_id: Mapped[int] = mapped_column(Integer, primary_key=True, server_default="1", index=True)
     sku: Mapped[str] = mapped_column(String(255), primary_key=True)
-    # 所属库存类目；同一业务品类同一 SKU 可分别存在于 A/B 库存类目
-    inventory_category: Mapped[str] = mapped_column(String(16), primary_key=True, default="A", server_default="A", index=True)
     set_type: Mapped[str] = mapped_column(String(64), default="单品")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
 class WeightHeadcostSku(Base):
-    """按克重计算头程的 SKU 名单（头程 = 克重 × 0.017）。"""
+    """按克重计算头程的公司 SKU 名单（头程 = 克重 × 0.017）。"""
 
     __tablename__ = "weight_headcost_skus"
-    category_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    company_id: Mapped[int] = mapped_column(Integer, primary_key=True, server_default="1", index=True)
     sku: Mapped[str] = mapped_column(String(255), primary_key=True)
-    inventory_category: Mapped[str] = mapped_column(String(16), primary_key=True, default="A", server_default="A", index=True)
     weight_g: Mapped[float] = mapped_column(Float, default=0)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
@@ -147,29 +124,6 @@ class Region(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
-class Category(Base):
-    __tablename__ = "categories"
-    # code 只在公司内唯一：不同公司可以各有自己的「A 品类」，互不影响
-    __table_args__ = (UniqueConstraint("company_id", "code", name="uq_categories_company_code"),)
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    company_id: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1", index=True)
-    code: Mapped[str] = mapped_column(String(16), index=True)
-    name: Mapped[str] = mapped_column(String(80))
-    # set_based（套装型）| no_set（无套装型）| custom_set（自定义套装型）
-    template_type: Mapped[str] = mapped_column(String(20), default="set_based")
-    # custom_set 品类的自定义套装档位（JSON 数组，如 ["4","6","8"]）
-    set_types: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    # 品类开放的区域（JSON 数组存区域代码）；NULL = 全部区域开放
-    allowed_regions: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    # 绑定的库存类目（A/B...；NULL = 默认 A）
-    inventory_category: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
-    enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default=sa_true())
-    is_default: Mapped[bool] = mapped_column(Boolean, default=False, server_default=sa_false())
-    sort_order: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), server_default=func.now())
-
-
 class ToolConfig(Base):
     """工具参数（按公司隔离）。
 
@@ -191,15 +145,13 @@ class ToolConfig(Base):
 
 class RegionConfig(Base):
     __tablename__ = "region_configs"
-    # 显式存 company_id：region/category 已各自带公司，但这里冗余一份便于统一过滤，
-    # 写入时还会校验 region 与 category 属于同一家公司（防止错配）
+    # 成本配置按公司 + 区域；业务类别不再参与配置键。
     __table_args__ = (
-        UniqueConstraint("company_id", "region_id", "category_id", "module", name="uq_region_config_company_scope"),
+        UniqueConstraint("company_id", "region_id", "module", name="uq_region_config_company_region_module"),
     )
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     company_id: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1", index=True)
     region_id: Mapped[int] = mapped_column(Integer, index=True)
-    category_id: Mapped[int] = mapped_column(Integer, index=True)
     module: Mapped[str] = mapped_column(String(20))
     strategy: Mapped[str] = mapped_column(String(64))
     config_json: Mapped[str] = mapped_column(Text)
@@ -222,8 +174,6 @@ class ActivityJob(Base):
     logs: Mapped[str] = mapped_column(Text, default="[]")
     region_code: Mapped[str] = mapped_column(String(16), default="US")
     region_name: Mapped[str] = mapped_column(String(80), default="美国区")
-    category_code: Mapped[str] = mapped_column(String(16), default="A")
-    category_name: Mapped[str] = mapped_column(String(80), default="A品类")
     config_version: Mapped[int] = mapped_column(Integer, default=1)
     config_snapshot: Mapped[str] = mapped_column(Text, default="{}")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
@@ -282,6 +232,11 @@ class Company(Base):
     # 注意与「升级锚点」区分：锚点是 code=default 那家，承载升级前的历史数据，
     # 代号被锁定；默认公司只决定新账号落到哪家，管理员可以随时改。
     is_default: Mapped[bool] = mapped_column(Boolean, default=False, server_default=sa_false(), nullable=False)
+    # 公司库存解析档案；NULL = 尚未启用（如壹珅的新库存逻辑）。
+    inventory_profile: Mapped[Optional[str]] = mapped_column(String(32), nullable=True, default=None, server_default=None)
+    # 业务档案统一由公司维护，不再按业务品类分叉。
+    business_profile: Mapped[str] = mapped_column(String(20), nullable=False, default="set_based", server_default="set_based")
+    business_set_types: Mapped[str] = mapped_column(Text, nullable=False, default="[4,5,6,8,10,12]", server_default="[4,5,6,8,10,12]")
     note: Mapped[str] = mapped_column(Text, default="", server_default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
@@ -315,9 +270,6 @@ class User(Base):
     # 后台管理权限（JSON 数组）：monitoring/tasks/inventory/...，见 permissions.ADMIN_MODULES。
     # 空数组 = 没有任何后台权限（后台默认只属于 role=admin，不能给默认值兜底）。
     admin_modules: Mapped[str] = mapped_column(Text, default="[]", server_default="[]")
-    # 品类权限（JSON 数组，存 Category.code）。
-    # 空数组 = 全部品类（默认，老用户行为不变）；非空 = 只能操作这些品类。
-    categories: Mapped[str] = mapped_column(Text, default="[]", server_default="[]")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     approved_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
@@ -544,109 +496,112 @@ def _merge_dict(default: dict, value: dict) -> dict:
 
 
 def _ensure_category_schema() -> None:
-    """为旧库补齐品类维度（本地 create_all 环境的轻量迁移）。
-
-    与 Alembic 迁移 20260908_01 等价：
-    - categories 表种子（默认 A 品类，套装型）
-    - region_configs 增加 category_id 并重建唯一约束
-    - half_headcost_skus 重建为 (category_id, sku) 复合主键
-    - activity_jobs 补齐 category_code / category_name 列（存量归入默认品类）
-    - inventory_versions / inventory_items / half_headcost_skus 补类目列（历史数据归 A）
-    """
+    """本地 SQLite 旧库迁移：保留库存 parser profile，移除业务品类维度。"""
     with engine.begin() as connection:
         inspector = sa_inspect(connection)
+        if not inspector.has_table("companies"):
+            return
+        company_columns = {column["name"] for column in inspector.get_columns("companies")}
+        for name, ddl in (
+            ("inventory_profile", "VARCHAR(32)"),
+            ("business_profile", "VARCHAR(20) NOT NULL DEFAULT 'set_based'"),
+            ("business_set_types", "TEXT NOT NULL DEFAULT '[4,5,6,8,10,12]'"),
+        ):
+            if name not in company_columns:
+                connection.execute(text(f"ALTER TABLE companies ADD COLUMN {name} {ddl}"))
         if not inspector.has_table("categories"):
-            Category.__table__.create(connection)
-        else:
-            # 旧库补列（allowed_regions：NULL = 全部区域开放；inventory_category：绑定的库存类目）
-            category_columns = {column["name"] for column in inspector.get_columns("categories")}
-            if "allowed_regions" not in category_columns:
-                connection.execute(text("ALTER TABLE categories ADD COLUMN allowed_regions TEXT"))
-            if "inventory_category" not in category_columns:
-                connection.execute(text("ALTER TABLE categories ADD COLUMN inventory_category VARCHAR(16)"))
-        # 库存表补类目列（历史数据归 A）
-        for table_name in ("inventory_versions", "inventory_items", "half_headcost_skus"):
-            if inspector.has_table(table_name):
-                table_columns = {column["name"] for column in inspector.get_columns(table_name)}
-                if table_name == "half_headcost_skus":
-                    if "inventory_category" not in table_columns:
-                        connection.execute(text(f"ALTER TABLE {table_name} ADD COLUMN inventory_category VARCHAR(16) NOT NULL DEFAULT 'A'"))
-                elif "category" not in table_columns:
-                    connection.execute(text(f"ALTER TABLE {table_name} ADD COLUMN category VARCHAR(16) NOT NULL DEFAULT 'A'"))
-        if not inspector.has_table("inventory_category_defs"):
-            InventoryCategoryDef.__table__.create(connection)
-        if connection.dialect.name == "sqlite" and inspector.has_table("inventory_items"):
-            pk_columns = inspector.get_pk_constraint("inventory_items").get("constrained_columns") or []
-            # 只要主键里已经有 sku + category 就不用在这里重建；
-            # company_id 的加入由 _ensure_inventory_company_schema 专门处理（避免重复建表撞索引）
-            if not {"sku", "category"}.issubset(set(pk_columns)):
-                connection.execute(text("ALTER TABLE inventory_items RENAME TO inventory_items_legacy_category"))
-                InventoryItem.__table__.create(connection)
-                connection.execute(text("INSERT INTO inventory_items (sku, price, set_type, source_sheet, source_row, source_column, inventory_version_id, category, updated_at) SELECT sku, price, set_type, source_sheet, source_row, source_column, inventory_version_id, COALESCE(category, 'A'), updated_at FROM inventory_items_legacy_category"))
-                connection.execute(text("DROP TABLE inventory_items_legacy_category"))
-        if connection.dialect.name == "sqlite" and inspector.has_table("half_headcost_skus"):
-            half_columns = {column["name"] for column in inspector.get_columns("half_headcost_skus")}
-            if "category_id" in half_columns:
-                half_pk = inspector.get_pk_constraint("half_headcost_skus").get("constrained_columns") or []
-                if set(half_pk) != {"category_id", "sku", "inventory_category"}:
-                    connection.execute(text("ALTER TABLE half_headcost_skus RENAME TO half_headcost_skus_legacy_inventory"))
-                    HalfHeadcostSku.__table__.create(connection)
-                    connection.execute(text("INSERT INTO half_headcost_skus (category_id, sku, inventory_category, set_type, updated_at) SELECT category_id, sku, COALESCE(inventory_category, 'A'), set_type, updated_at FROM half_headcost_skus_legacy_inventory"))
-                    connection.execute(text("DROP TABLE half_headcost_skus_legacy_inventory"))
-        # 品类种子（默认 A 品类）
-        if not connection.execute(text("SELECT 1 FROM categories LIMIT 1")).scalar():
+            return
+        # 旧表档案留存，避免本地测试/升级迁移折叠时丢掉非默认业务配置。
+        if not inspector.has_table("legacy_business_categories_20261210"):
+            connection.execute(text("CREATE TABLE legacy_business_categories_20261210 AS SELECT * FROM categories"))
+        # 每家公司按默认业务档案迁移模板与库存解析 profile。
+        connection.execute(text(
+            "UPDATE companies SET business_profile=COALESCE((SELECT template_type FROM categories c "
+            "WHERE c.company_id=companies.id AND c.is_default=1 ORDER BY c.sort_order,c.id LIMIT 1),'set_based'), "
+            "business_set_types=CASE WHEN COALESCE((SELECT template_type FROM categories c "
+            "WHERE c.company_id=companies.id AND c.is_default=1 ORDER BY c.sort_order,c.id LIMIT 1),'set_based')='custom_set' "
+            "THEN COALESCE((SELECT NULLIF(set_types,'') FROM categories c WHERE c.company_id=companies.id AND c.is_default=1 "
+            "ORDER BY c.sort_order,c.id LIMIT 1),'[]') "
+            "WHEN COALESCE((SELECT template_type FROM categories c WHERE c.company_id=companies.id AND c.is_default=1 "
+            "ORDER BY c.sort_order,c.id LIMIT 1),'set_based')='no_set' THEN '[]' "
+            "ELSE '[4,5,6,8,10,12]' END, "
+            "inventory_profile=COALESCE((SELECT NULLIF(inventory_category,'') FROM categories c "
+            "WHERE c.company_id=companies.id AND c.is_default=1 ORDER BY c.sort_order,c.id LIMIT 1),inventory_profile)"
+        ))
+        if inspector.has_table("region_configs") and "category_id" in {c["name"] for c in inspector.get_columns("region_configs")}:
+            if not inspector.has_table("legacy_region_configs_20261210"):
+                connection.execute(text("CREATE TABLE legacy_region_configs_20261210 AS SELECT * FROM region_configs"))
+            connection.execute(text("DROP INDEX IF EXISTS ix_region_configs_company_id"))
+            connection.execute(text("DROP INDEX IF EXISTS ix_region_configs_region_id"))
+            connection.execute(text("ALTER TABLE region_configs RENAME TO region_configs_legacy_business_category"))
+            RegionConfig.__table__.create(connection)
             connection.execute(text(
-                "INSERT INTO categories (code, name, template_type, set_types, enabled, is_default, sort_order) "
-                "VALUES ('A', 'A品类', 'set_based', '[]', true, true, 10)"
+                "INSERT OR REPLACE INTO region_configs (company_id,region_id,module,strategy,config_json,version,updated_by,updated_at) "
+                "SELECT rc.company_id,rc.region_id,rc.module,rc.strategy,rc.config_json,rc.version,rc.updated_by,rc.updated_at "
+                "FROM region_configs_legacy_business_category rc JOIN categories c ON c.id=rc.category_id "
+                "WHERE c.is_default=1 ORDER BY c.company_id,c.sort_order,c.id"
             ))
-        # 库存类目定义种子（A/B 内置）
-        if not connection.execute(text("SELECT 1 FROM inventory_category_defs LIMIT 1")).scalar():
+            connection.execute(text("DROP TABLE region_configs_legacy_business_category"))
+        for table, model, value_column in (("half_headcost_skus", HalfHeadcostSku, "set_type"), ("weight_headcost_skus", WeightHeadcostSku, "weight_g")):
+            if not inspector.has_table(table):
+                continue
+            cols = {c["name"] for c in inspector.get_columns(table)}
+            if "category_id" not in cols:
+                continue
+            archive = f"legacy_{table}_20261210"
+            if not inspector.has_table(archive):
+                connection.execute(text(f"CREATE TABLE {archive} AS SELECT * FROM {table}"))
+            variants = connection.execute(text(
+                f"SELECT c.company_id,h.sku,(COUNT(DISTINCT h.{value_column}) + "
+                f"MAX(CASE WHEN h.{value_column} IS NULL THEN 1 ELSE 0 END)) AS variants "
+                f"FROM {table} h JOIN categories c ON c.id=h.category_id "
+                "WHERE c.is_default=1 GROUP BY c.company_id,h.sku "
+                f"HAVING (COUNT(DISTINCT h.{value_column}) + "
+                f"MAX(CASE WHEN h.{value_column} IS NULL THEN 1 ELSE 0 END)) > 1 LIMIT 20"
+            )).all()
+            if variants:
+                detail = ", ".join(f"company={row[0]} sku={row[1]} ({row[2]} values)" for row in variants)
+                raise RuntimeError(f"公司默认业务档案归并 {table} 检测到冲突，请先确认 SKU 值：{detail}")
+            legacy = f"{table}_legacy_business_category"
+            connection.execute(text(f"ALTER TABLE {table} RENAME TO {legacy}"))
+            model.__table__.create(connection)
             connection.execute(text(
-                "INSERT INTO inventory_category_defs (key, label, mode, price_max, enabled, sort_order, created_at, updated_at) "
-                "VALUES ('A', 'A类目', 'mapped', 100, true, 10, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP), "
-                "('B', 'B类目', 'auto', 100, true, 20, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+                f"INSERT OR REPLACE INTO {table} (company_id,sku,{value_column},updated_at) "
+                f"SELECT c.company_id,h.sku,h.{value_column},h.updated_at FROM {legacy} h "
+                "JOIN categories c ON c.id=h.category_id WHERE c.is_default=1"
             ))
-        category = connection.execute(text("SELECT id, code, name FROM categories WHERE is_default LIMIT 1")).first()
-        category_id = category[0] if category else None
-        category_code = str(category[1]) if category else "A"
-        category_name = str(category[2]) if category else "A品类"
-
-        if inspector.has_table("region_configs"):
-            columns = {column["name"] for column in inspector.get_columns("region_configs")}
-            if "category_id" not in columns:
-                # SQLite rename 后旧索引名保留，先删除以释放命名空间（主键 autoindex 跟随表名，无需处理）
-                connection.execute(text("DROP INDEX IF EXISTS ix_region_configs_region_id"))
-                connection.execute(text("ALTER TABLE region_configs RENAME TO region_configs_legacy"))
-                RegionConfig.__table__.create(connection)
-                connection.execute(text(
-                    "INSERT INTO region_configs (region_id, category_id, module, strategy, config_json, version, updated_by, updated_at) "
-                    "SELECT region_id, :cid, module, strategy, config_json, version, updated_by, updated_at FROM region_configs_legacy"
-                ), {"cid": category_id})
-                connection.execute(text("DROP TABLE region_configs_legacy"))
-            else:
-                connection.execute(text("UPDATE region_configs SET category_id = :cid WHERE category_id IS NULL"), {"cid": category_id})
-
-        if inspector.has_table("half_headcost_skus"):
-            columns = {column["name"] for column in inspector.get_columns("half_headcost_skus")}
-            if "category_id" not in columns:
-                connection.execute(text("ALTER TABLE half_headcost_skus RENAME TO half_headcost_skus_legacy"))
-                HalfHeadcostSku.__table__.create(connection)
-                connection.execute(text(
-                    "INSERT INTO half_headcost_skus (category_id, sku, set_type, updated_at) "
-                    "SELECT :cid, sku, COALESCE(set_type, '单品'), COALESCE(updated_at, CURRENT_TIMESTAMP) FROM half_headcost_skus_legacy"
-                ), {"cid": category_id})
-                connection.execute(text("DROP TABLE half_headcost_skus_legacy"))
-
+            connection.execute(text(f"DROP TABLE {legacy}"))
+        if inspector.has_table("users") and not inspector.has_table("legacy_users_category_scope_20261210"):
+            connection.execute(text("CREATE TABLE legacy_users_category_scope_20261210 AS SELECT * FROM users"))
+        if inspector.has_table("activity_jobs") and not inspector.has_table("legacy_activity_jobs_categories_20261210"):
+            connection.execute(text("CREATE TABLE legacy_activity_jobs_categories_20261210 AS SELECT * FROM activity_jobs"))
+        if inspector.has_table("users") and "categories" in {c["name"] for c in inspector.get_columns("users")}:
+            connection.execute(text("ALTER TABLE users DROP COLUMN categories"))
         if inspector.has_table("activity_jobs"):
-            columns = {column["name"] for column in inspector.get_columns("activity_jobs")}
-            # SQLite 的 ADD COLUMN DEFAULT 只接受字面量，绑定参数会报语法错误
-            safe_code = category_code.replace("'", "''")
-            safe_name = category_name.replace("'", "''")
-            if "category_code" not in columns:
-                connection.execute(text(f"ALTER TABLE activity_jobs ADD COLUMN category_code VARCHAR(16) NOT NULL DEFAULT '{safe_code}'"))
-            if "category_name" not in columns:
-                connection.execute(text(f"ALTER TABLE activity_jobs ADD COLUMN category_name VARCHAR(80) NOT NULL DEFAULT '{safe_name}'"))
-
+            columns = {c["name"] for c in inspector.get_columns("activity_jobs")}
+            for name in ("category_code", "category_name"):
+                if name in columns:
+                    connection.execute(text(f"ALTER TABLE activity_jobs DROP COLUMN {name}"))
+        if inspector.has_table("app_settings"):
+            connection.execute(text(
+                "INSERT OR REPLACE INTO app_settings(company_id,key,value,updated_at) "
+                "SELECT c.company_id,'activity_skc_rules',s.value,s.updated_at FROM categories c "
+                "JOIN app_settings s ON s.company_id=c.company_id AND s.key=('activity_skc_rules:' || c.code) "
+                "WHERE c.is_default=1"
+            ))
+            connection.execute(text("DELETE FROM app_settings WHERE key LIKE 'activity_skc_rules:%'"))
+        if inspector.has_table("permission_groups") and not inspector.has_table("legacy_permission_groups_categories_20261210"):
+            connection.execute(text("CREATE TABLE legacy_permission_groups_categories_20261210 AS SELECT * FROM permission_groups"))
+            rows = connection.execute(text("SELECT id,permissions_json FROM permission_groups")).all()
+            for row_id, raw in rows:
+                try:
+                    permissions = json.loads(raw or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    continue
+                if isinstance(permissions, dict) and "categories" in permissions:
+                    permissions.pop("categories", None)
+                    connection.execute(text("UPDATE permission_groups SET permissions_json=:value WHERE id=:id"), {"value": json.dumps(permissions, ensure_ascii=False), "id": row_id})
+        connection.execute(text("DROP TABLE categories"))
 
 
 def _ensure_user_schema() -> None:
@@ -664,8 +619,6 @@ def _ensure_user_schema() -> None:
             connection.execute(text("ALTER TABLE users ADD COLUMN modules TEXT NOT NULL DEFAULT '[]'"))
         if "store_modules" not in columns:
             connection.execute(text("ALTER TABLE users ADD COLUMN store_modules TEXT NOT NULL DEFAULT '[]'"))
-        if "categories" not in columns:
-            connection.execute(text("ALTER TABLE users ADD COLUMN categories TEXT NOT NULL DEFAULT '[]'"))
 
 
 def _ensure_inventory_item_schema() -> None:
@@ -729,7 +682,6 @@ def _ensure_inventory_company_schema() -> None:
         "CREATE TABLE inventory_items ("
         "company_id INTEGER NOT NULL DEFAULT 1, "
         "sku VARCHAR(255) NOT NULL, "
-        "category VARCHAR(16) NOT NULL DEFAULT 'A', "
         "price FLOAT, "
         "set_type VARCHAR(64), "
         "source_sheet VARCHAR(255), "
@@ -738,10 +690,10 @@ def _ensure_inventory_company_schema() -> None:
         "inventory_version_id INTEGER, "
         "manual_combo BOOLEAN NOT NULL DEFAULT 0, "
         "updated_at DATETIME, "
-        "PRIMARY KEY (company_id, sku, category))",
-        ["company_id", "sku", "category", "price", "set_type", "source_sheet",
+        "PRIMARY KEY (company_id, sku))",
+        ["company_id", "sku", "price", "set_type", "source_sheet",
          "source_row", "source_column", "inventory_version_id", "manual_combo", "updated_at"],
-        ["company_id", "sku", "category"],
+        ["company_id", "sku"],
         extra_columns={"company_id": "INTEGER NOT NULL DEFAULT 1"},
     )
 
@@ -756,6 +708,49 @@ def _ensure_inventory_company_schema() -> None:
         ["company_id", "sku"],
         extra_columns={"company_id": "INTEGER NOT NULL DEFAULT 1"},
     )
+
+
+def _ensure_inventory_business_profile_schema() -> None:
+    """在 SQLite 中把库存 (company,sku,profile) 折叠为 (company,sku)。"""
+    with engine.begin() as connection:
+        inspector = sa_inspect(connection)
+        if not inspector.has_table("inventory_items"):
+            return
+        columns = {column["name"] for column in inspector.get_columns("inventory_items")}
+        if "category" not in columns:
+            return
+        pk = inspector.get_pk_constraint("inventory_items").get("constrained_columns") or []
+        if list(pk) == ["company_id", "sku"]:
+            return
+        if not inspector.has_table("legacy_inventory_items_20261210"):
+            connection.execute(text("CREATE TABLE legacy_inventory_items_20261210 AS SELECT * FROM inventory_items"))
+        rows = connection.execute(text(
+            "SELECT i.company_id,i.sku,i.price,i.set_type,i.source_sheet,i.source_row,i.source_column,i.inventory_version_id,i.category,i.manual_combo,i.updated_at "
+            "FROM inventory_items i LEFT JOIN companies c ON c.id=i.company_id "
+            "WHERE i.category=COALESCE(NULLIF(c.inventory_profile,''),i.category) ORDER BY i.company_id,i.sku"
+        )).all()
+        chosen: dict[tuple[int, str], tuple] = {}
+        conflicts: list[tuple[int, str]] = []
+        for row in rows:
+            key = (int(row[0]), str(row[1]))
+            value = tuple(row[2:])
+            if key in chosen and chosen[key][:5] != value[:5]:
+                conflicts.append(key)
+            else:
+                chosen.setdefault(key, value)
+        if conflicts:
+            details = ", ".join(f"company={cid} sku={sku}" for cid, sku in conflicts[:20])
+            raise RuntimeError(f"公司库存 profile 合并发现 SKU 冲突：{details}")
+        connection.execute(text("DROP INDEX IF EXISTS ix_inventory_items_company_id"))
+        connection.execute(text("DROP INDEX IF EXISTS ix_inventory_items_category"))
+        connection.execute(text("ALTER TABLE inventory_items RENAME TO inventory_items_legacy_profile"))
+        InventoryItem.__table__.create(connection)
+        for (cid, sku), value in chosen.items():
+            connection.execute(text(
+                "INSERT INTO inventory_items (company_id,sku,price,set_type,source_sheet,source_row,source_column,inventory_version_id,manual_combo,updated_at) "
+                "VALUES (:cid,:sku,:price,:set_type,:sheet,:row,:column,:version,:manual,:updated)"
+            ), {"cid": cid, "sku": sku, "price": value[0], "set_type": value[1], "sheet": value[2], "row": value[3], "column": value[4], "version": value[5], "manual": value[7], "updated": value[8]})
+        connection.execute(text("DROP TABLE inventory_items_legacy_profile"))
 
 
 def _ensure_template_schema() -> None:
@@ -884,6 +879,7 @@ def init_database() -> None:
         _ensure_temu_schema()
         # 库存表按公司隔离（主键含 company_id），本地旧库需要重建
         _ensure_inventory_company_schema()
+        _ensure_inventory_business_profile_schema()
         # 兜底：模型里新加、但上面几个函数没覆盖到的列
         _ensure_all_columns()
     # 公司分组：确保默认公司存在，并让未绑定的老用户落到它（单公司时等同于不隔离）
@@ -925,9 +921,8 @@ def init_database() -> None:
             legacy = _json(HALF_HEADCOST_PATH, {})
             values = legacy.get("sku_types", legacy) if isinstance(legacy, dict) else {}
             if values:
-                default_category_id = session.scalar(select(Category.id).where(Category.is_default.is_(True)).order_by(Category.sort_order, Category.id))
                 for sku, set_type in values.items():
-                    session.add(HalfHeadcostSku(category_id=default_category_id, sku=str(sku), set_type=str(set_type)))
+                    session.add(HalfHeadcostSku(company_id=cid, sku=str(sku), set_type=str(set_type)))
         if session.scalar(select(TaskRecord.id).limit(1)) is None:
             for metadata_path in TASKS_DIR.glob("*/task.json"):
                 payload = _json(metadata_path, None)
@@ -941,6 +936,14 @@ def init_database() -> None:
             activity_settings = _json_value(activity_row.value, {}) if activity_row else {}
             rules = activity_settings.get("default_skc_rules", DEFAULT_SETTINGS["activity"]["default_skc_rules"])
             session.add(AppSetting(company_id=cid, key="activity_skc_rules", value=json.dumps(rules, ensure_ascii=False)))
+        profile = session.get(Company, cid)
+        business_profile = getattr(profile, "business_profile", "set_based") if profile else "set_based"
+        try:
+            set_types = json.loads(getattr(profile, "business_set_types", "[4,5,6,8,10,12]") or "[]") if profile else [4, 5, 6, 8, 10, 12]
+        except (TypeError, json.JSONDecodeError):
+            set_types = [4, 5, 6, 8, 10, 12]
+        from app.services.business_profiles import business_profile_defaults
+        defaults = business_profile_defaults(business_profile, set_types)
         if session.scalar(select(Region.id).where(Region.company_id == cid).limit(1)) is None:
             persisted = deepcopy(DEFAULT_SETTINGS)
             for row in session.scalars(select(AppSetting).where(AppSetting.company_id == cid)).all():
@@ -953,12 +956,10 @@ def init_database() -> None:
             region = Region(company_id=cid, code="US", name="美国区", currency="CNY", enabled=True, is_default=True, sort_order=10)
             session.add(region)
             session.flush()
-            default_category_id = session.scalar(select(Category.id).where(Category.is_default.is_(True)).order_by(Category.sort_order, Category.id))
             session.add_all([
-                RegionConfig(company_id=cid, region_id=region.id, category_id=default_category_id, module="order", strategy="standard_order_v1", config_json=json.dumps(persisted["order"], ensure_ascii=False), version=1),
-                RegionConfig(company_id=cid, region_id=region.id, category_id=default_category_id, module="activity", strategy="standard_activity_v1", config_json=json.dumps(persisted["activity"], ensure_ascii=False), version=1),
+                RegionConfig(company_id=cid, region_id=region.id, module="order", strategy="standard_order_v1", config_json=json.dumps(persisted["order"], ensure_ascii=False), version=1),
+                RegionConfig(company_id=cid, region_id=region.id, module="activity", strategy="standard_activity_v1", config_json=json.dumps(persisted["activity"], ensure_ascii=False), version=1),
             ])
-    seed_category_skc_rules()
 
 
 @contextmanager
@@ -982,7 +983,7 @@ def inventory_signature_matches(signature: dict, category: Optional[str] = "A", 
     key = _category_key(category)
     with db_session() as session:
         cid = _company_or_default(session, company_id)
-        version = session.scalar(select(InventoryVersion).where(InventoryVersion.company_id == cid, InventoryVersion.is_current.is_(True), InventoryVersion.category == key).order_by(InventoryVersion.id.desc()))
+        version = session.scalar(select(InventoryVersion).where(InventoryVersion.company_id == cid, InventoryVersion.is_current.is_(True)).order_by(InventoryVersion.id.desc()))
         return bool(version and version.source_path == signature["path"] and version.file_size == signature["size"] and version.mtime_ns == signature["mtime_ns"] and version.parser_version == signature["parser_version"])
 
 
@@ -990,7 +991,7 @@ def current_inventory_metadata(category: Optional[str] = "A", company_id: Option
     key = _category_key(category)
     with db_session() as session:
         cid = _company_or_default(session, company_id)
-        version = session.scalar(select(InventoryVersion).where(InventoryVersion.company_id == cid, InventoryVersion.is_current.is_(True), InventoryVersion.category == key).order_by(InventoryVersion.id.desc()))
+        version = session.scalar(select(InventoryVersion).where(InventoryVersion.company_id == cid, InventoryVersion.is_current.is_(True)).order_by(InventoryVersion.id.desc()))
         if not version:
             return None
         return {
@@ -1008,8 +1009,6 @@ def invalidate_inventory_catalog(category: Optional[str] = None, company_id: Opt
     with db_session() as session:
         cid = _company_or_default(session, company_id)
         statement = session.query(InventoryVersion).filter(InventoryVersion.company_id == cid)
-        if category is not None:
-            statement = statement.filter(InventoryVersion.category == _category_key(category))
         statement.update({InventoryVersion.is_current: False})
 
 
@@ -1018,7 +1017,7 @@ def get_inventory_catalog(category: Optional[str] = "A", company_id: Optional[in
     with db_session() as session:
         cid = _company_or_default(session, company_id)
         excluded = set(session.scalars(select(InventoryExclusion.sku).where(InventoryExclusion.company_id == cid)).all())
-        rows = session.scalars(select(InventoryItem).where(InventoryItem.company_id == cid, InventoryItem.category == key)).all()
+        rows = session.scalars(select(InventoryItem).where(InventoryItem.company_id == cid)).all()
         return {row.sku: {key2: getattr(row, key2) for key2 in ("sku", "price", "set_type", "source_sheet", "source_row", "source_column", "manual_combo")} for row in rows if row.sku not in excluded}
 
 
@@ -1030,13 +1029,9 @@ def _update_current_inventory_count(session, category: Optional[str] = None, com
     session.flush()
     cid = _company_or_default(session, company_id)
     statement = select(InventoryVersion).where(InventoryVersion.company_id == cid, InventoryVersion.is_current.is_(True))
-    if category is not None:
-        statement = statement.where(InventoryVersion.category == _category_key(category))
     version = session.scalar(statement.order_by(InventoryVersion.id.desc()))
     if version:
         count_statement = session.query(InventoryItem).filter(InventoryItem.company_id == cid)
-        if category is not None:
-            count_statement = count_statement.filter(InventoryItem.category == _category_key(category))
         version.sku_count = count_statement.count()
 
 
@@ -1044,10 +1039,10 @@ def create_inventory_item(sku: str, price: Optional[float], set_type: str, categ
     key = _category_key(category)
     with db_session() as session:
         cid = _company_or_default(session, company_id)
-        if session.get(InventoryItem, (cid, sku, key)):
+        if session.get(InventoryItem, (cid, sku)):
             raise ValueError("库存 SKU 已存在")
         session.query(InventoryExclusion).filter(InventoryExclusion.company_id == cid, InventoryExclusion.sku == sku).delete()
-        row = InventoryItem(company_id=cid, sku=sku, price=price, set_type=set_type, source_sheet="手动维护", category=key, manual_combo=bool(manual_combo))
+        row = InventoryItem(company_id=cid, sku=sku, price=price, set_type=set_type, source_sheet="手动维护", manual_combo=bool(manual_combo))
         session.add(row)
         _update_current_inventory_count(session, key, cid)
         session.flush()
@@ -1058,16 +1053,16 @@ def update_inventory_item(old_sku: str, sku: str, price: Optional[float], set_ty
     key = _category_key(category)
     with db_session() as session:
         cid = _company_or_default(session, company_id)
-        row = session.get(InventoryItem, (cid, old_sku, key))
+        row = session.get(InventoryItem, (cid, old_sku))
         if not row:
             return None
-        if sku != old_sku and session.get(InventoryItem, (cid, sku, key)):
+        if sku != old_sku and session.get(InventoryItem, (cid, sku)):
             raise ValueError("库存 SKU 已存在")
         previous_combo = bool(row.manual_combo)
         if sku != old_sku:
             session.delete(row)
             session.flush()
-            row = InventoryItem(company_id=cid, sku=sku, category=key, manual_combo=previous_combo)
+            row = InventoryItem(company_id=cid, sku=sku, manual_combo=previous_combo)
             session.add(row)
         row.price = price
         row.set_type = set_type
@@ -1088,7 +1083,7 @@ def delete_inventory_item(sku: str, category: Optional[str] = "A", company_id: O
     key = _category_key(category)
     with db_session() as session:
         cid = _company_or_default(session, company_id)
-        row = session.get(InventoryItem, (cid, sku, key))
+        row = session.get(InventoryItem, (cid, sku))
         if not row:
             return False
         session.delete(row)
@@ -1102,175 +1097,111 @@ def save_inventory_catalog(signature: dict, catalog: dict, category: Optional[st
     key = _category_key(category)
     with db_session() as session:
         cid = _company_or_default(session, company_id)
-        session.query(InventoryVersion).filter(InventoryVersion.company_id == cid, InventoryVersion.category == key).update({InventoryVersion.is_current: False})
-        if key == "A":
-            # A 类目沿用历史行为：新表覆盖时清空全部排除名单
-            session.query(InventoryExclusion).filter(InventoryExclusion.company_id == cid).delete(synchronize_session=False)
-        else:
-            # 其他类目：只保留 A 类目 SKU 的排除，避免 B 新表误清 A 的删除标记
-            a_skus = {row.sku for row in session.query(InventoryItem.sku).filter(InventoryItem.company_id == cid, InventoryItem.category == "A").all()}
-            session.query(InventoryExclusion).filter(InventoryExclusion.company_id == cid, ~InventoryExclusion.sku.in_(a_skus or {""})).delete(synchronize_session=False)
-        version = InventoryVersion(company_id=cid, source_path=signature["path"], file_size=signature["size"], mtime_ns=signature["mtime_ns"], parser_version=signature["parser_version"], sku_count=len(catalog), is_current=True, category=key)
+        session.query(InventoryVersion).filter(InventoryVersion.company_id == cid).update({InventoryVersion.is_current: False})
+        # 公司仅有一套库存集：重新上传后清除排除项，再由当前数据重建。
+        session.query(InventoryExclusion).filter(InventoryExclusion.company_id == cid).delete(synchronize_session=False)
+        version = InventoryVersion(company_id=cid, source_path=signature["path"], file_size=signature["size"], mtime_ns=signature["mtime_ns"], parser_version=signature["parser_version"], sku_count=len(catalog), is_current=True)
         session.add(version)
         session.flush()
-        # 删除该类目旧明细（排除名单中的 SKU 保留在别的类目不受影响——排除表是全局按 SKU）
-        # 手动组合是管理员手工维护的标记，重新上传 Excel 时按 SKU 保留
-        kept_flags = {row.sku: row.manual_combo for row in session.query(InventoryItem.sku, InventoryItem.manual_combo).filter(InventoryItem.company_id == cid, InventoryItem.category == key).all()}
-        session.query(InventoryItem).filter(InventoryItem.company_id == cid, InventoryItem.category == key).delete(synchronize_session=False)
+        kept_flags = {row.sku: row.manual_combo for row in session.query(InventoryItem.sku, InventoryItem.manual_combo).filter(InventoryItem.company_id == cid).all()}
+        session.query(InventoryItem).filter(InventoryItem.company_id == cid).delete(synchronize_session=False)
         for sku, item in catalog.items():
             flag = item.get("manual_combo")
-            session.add(InventoryItem(company_id=cid, inventory_version_id=version.id, sku=sku, category=key, manual_combo=bool(kept_flags.get(sku)) if flag is None else bool(flag), **{k: item.get(k) for k in ("price", "set_type", "source_sheet", "source_row", "source_column")}))
-
-
-def get_inventory_category_defs() -> dict:
+            session.add(InventoryItem(company_id=cid, inventory_version_id=version.id, sku=sku, manual_combo=bool(kept_flags.get(sku)) if flag is None else bool(flag), **{k: item.get(k) for k in ("price", "set_type", "source_sheet", "source_row", "source_column")}))
+def load_half_entries(company_id: int) -> dict:
     with db_session() as session:
-        rows = session.query(InventoryCategoryDef).filter(InventoryCategoryDef.enabled.is_(True)).order_by(InventoryCategoryDef.sort_order, InventoryCategoryDef.key).all()
-        return {row.key: {"label": row.label, "mode": row.mode, "code_pattern": row.code_pattern, "price_max": row.price_max, "sort_order": row.sort_order} for row in rows}
-
-
-def list_inventory_category_defs(include_disabled: bool = True) -> list[dict]:
-    with db_session() as session:
-        rows = session.query(InventoryCategoryDef).order_by(InventoryCategoryDef.sort_order, InventoryCategoryDef.key).all()
-        return [{"key": row.key, "label": row.label, "mode": row.mode, "code_pattern": row.code_pattern, "price_max": row.price_max, "enabled": row.enabled, "sort_order": row.sort_order} for row in rows if include_disabled or row.enabled]
-
-
-def create_inventory_category_def(key: str, label: str, code_pattern: Optional[str], price_max: float, mode: str = "auto") -> dict:
-    with db_session() as session:
-        if session.get(InventoryCategoryDef, key):
-            raise ValueError("库存类目代码已存在")
-        row = InventoryCategoryDef(key=key, label=label, mode=mode, code_pattern=code_pattern, price_max=price_max, enabled=True)
-        session.add(row)
-        session.flush()
-        return {"key": row.key, "label": row.label, "mode": row.mode, "code_pattern": row.code_pattern, "price_max": row.price_max, "enabled": row.enabled, "sort_order": row.sort_order}
-
-
-def update_inventory_category_def(key: str, label: str, code_pattern: Optional[str], price_max: float, enabled: bool, sort_order: int) -> dict:
-    with db_session() as session:
-        row = session.get(InventoryCategoryDef, key)
-        if not row:
-            raise ValueError("库存类目不存在")
-        if key in ("A", "B") and not enabled:
-            raise ValueError("内置库存类目不能停用")
-        row.label, row.code_pattern, row.price_max, row.enabled, row.sort_order = label, code_pattern, price_max, enabled, sort_order
-        row.updated_at = datetime.now(timezone.utc)
-        return {"key": row.key, "label": row.label, "mode": row.mode, "code_pattern": row.code_pattern, "price_max": row.price_max, "enabled": row.enabled, "sort_order": row.sort_order}
-
-
-def delete_inventory_category_def(key: str) -> None:
-    if key in ("A", "B"):
-        raise ValueError("内置库存类目不能删除")
-    with db_session() as session:
-        row = session.get(InventoryCategoryDef, key)
-        if not row:
-            raise ValueError("库存类目不存在")
-        session.delete(row)
-def load_half_entries(category_id: int, inventory_category: Optional[str] = "A") -> dict:
-    key = (inventory_category or "A").strip().upper()
-    with db_session() as session:
-        return {row.sku: row.set_type for row in session.scalars(select(HalfHeadcostSku).where(HalfHeadcostSku.category_id == category_id, HalfHeadcostSku.inventory_category == key)).all()}
+        rows = session.scalars(select(HalfHeadcostSku).where(HalfHeadcostSku.company_id == int(company_id))).all()
+        return {row.sku: row.set_type for row in rows}
 
 
 def count_half_entries(inventory_category: Optional[str] = None, company_id: Optional[int] = None) -> int:
     with db_session() as session:
         statement = select(func.count()).select_from(HalfHeadcostSku)
-        if inventory_category:
-            statement = statement.where(HalfHeadcostSku.inventory_category == (inventory_category or "A").strip().upper())
         if company_id is not None:
-            # 名单挂在品类上，品类属于公司：按公司下的品类集合过滤
-            statement = statement.where(
-                HalfHeadcostSku.category_id.in_(
-                    select(Category.id).where(Category.company_id == int(company_id))
-                )
-            )
+            statement = statement.where(HalfHeadcostSku.company_id == int(company_id))
         return session.scalar(statement) or 0
 
 
-def merge_half_entries(category_id: int, values: dict, inventory_category: Optional[str] = "A") -> tuple[int, int]:
-    key = (inventory_category or "A").strip().upper()
+def merge_half_entries(company_id: int, values: dict) -> tuple[int, int]:
+    cid = int(company_id)
     with db_session() as session:
-        before = {row.sku for row in session.scalars(select(HalfHeadcostSku).where(HalfHeadcostSku.category_id == category_id, HalfHeadcostSku.inventory_category == key)).all()}
+        before = {row.sku for row in session.scalars(select(HalfHeadcostSku).where(HalfHeadcostSku.company_id == cid)).all()}
         for sku, set_type in values.items():
-            row = session.get(HalfHeadcostSku, (category_id, sku, key))
+            row = session.get(HalfHeadcostSku, (cid, sku))
             if row:
                 row.set_type = set_type
                 row.updated_at = datetime.now(timezone.utc)
             else:
-                session.add(HalfHeadcostSku(category_id=category_id, sku=sku, inventory_category=key, set_type=set_type))
+                session.add(HalfHeadcostSku(company_id=cid, sku=sku, set_type=set_type))
         return len(set(values) - before), len(before | set(values))
 
 
-def delete_half_entry(category_id: int, sku: str, inventory_category: Optional[str] = "A") -> bool:
-    key = (inventory_category or "A").strip().upper()
+def delete_half_entry(company_id: int, sku: str) -> bool:
     with db_session() as session:
-        row = session.get(HalfHeadcostSku, (category_id, sku, key))
+        row = session.get(HalfHeadcostSku, (int(company_id), sku))
         if not row:
             return False
         session.delete(row)
         return True
 
 
-def upsert_half_entry(category_id: int, sku: str, set_type: str, inventory_category: Optional[str] = "A") -> dict:
-    """新增或更新单条头程减半名单（主键：品类 + SKU + 库存类目）。"""
-    key = (inventory_category or "A").strip().upper()
+def upsert_half_entry(company_id: int, sku: str, set_type: str) -> dict:
     with db_session() as session:
-        row = session.get(HalfHeadcostSku, (category_id, sku, key))
+        row = session.get(HalfHeadcostSku, (int(company_id), sku))
         if row:
             row.set_type = set_type
             row.updated_at = datetime.now(timezone.utc)
         else:
-            row = HalfHeadcostSku(category_id=category_id, sku=sku, inventory_category=key, set_type=set_type)
+            row = HalfHeadcostSku(company_id=int(company_id), sku=sku, set_type=set_type)
             session.add(row)
         session.flush()
-        return {"sku": row.sku, "set_type": row.set_type, "category_id": row.category_id, "inventory_category": row.inventory_category}
+        return {"sku": row.sku, "set_type": row.set_type, "company_id": row.company_id}
 
 
-def load_weight_entries(category_id: int, inventory_category: Optional[str] = "A") -> dict:
-    key = (inventory_category or "A").strip().upper()
+def load_weight_entries(company_id: int) -> dict:
     with db_session() as session:
-        rows = session.scalars(select(WeightHeadcostSku).where(WeightHeadcostSku.category_id == category_id, WeightHeadcostSku.inventory_category == key)).all()
+        rows = session.scalars(select(WeightHeadcostSku).where(WeightHeadcostSku.company_id == int(company_id))).all()
         return {row.sku: float(row.weight_g or 0) for row in rows}
 
 
-def count_weight_entries(inventory_category: Optional[str] = None) -> int:
+def count_weight_entries(inventory_category: Optional[str] = None, company_id: Optional[int] = None) -> int:
     with db_session() as session:
         statement = select(func.count()).select_from(WeightHeadcostSku)
-        if inventory_category:
-            statement = statement.where(WeightHeadcostSku.inventory_category == (inventory_category or "A").strip().upper())
+        if company_id is not None:
+            statement = statement.where(WeightHeadcostSku.company_id == int(company_id))
         return session.scalar(statement) or 0
 
 
-def merge_weight_entries(category_id: int, values: dict, inventory_category: Optional[str] = "A") -> tuple[int, int]:
-    key = (inventory_category or "A").strip().upper()
+def merge_weight_entries(company_id: int, values: dict) -> tuple[int, int]:
+    cid = int(company_id)
     with db_session() as session:
-        before = {row.sku for row in session.scalars(select(WeightHeadcostSku).where(WeightHeadcostSku.category_id == category_id, WeightHeadcostSku.inventory_category == key)).all()}
+        before = {row.sku for row in session.scalars(select(WeightHeadcostSku).where(WeightHeadcostSku.company_id == cid)).all()}
         for sku, weight_g in values.items():
-            row = session.get(WeightHeadcostSku, (category_id, sku, key))
+            row = session.get(WeightHeadcostSku, (cid, sku))
             if row:
                 row.weight_g = float(weight_g)
                 row.updated_at = datetime.now(timezone.utc)
             else:
-                session.add(WeightHeadcostSku(category_id=category_id, sku=sku, inventory_category=key, weight_g=float(weight_g)))
+                session.add(WeightHeadcostSku(company_id=cid, sku=sku, weight_g=float(weight_g)))
         return len(set(values) - before), len(before | set(values))
 
 
-def upsert_weight_entry(category_id: int, sku: str, weight_g: float, inventory_category: Optional[str] = "A") -> dict:
-    key = (inventory_category or "A").strip().upper()
+def upsert_weight_entry(company_id: int, sku: str, weight_g: float) -> dict:
     with db_session() as session:
-        row = session.get(WeightHeadcostSku, (category_id, sku, key))
+        row = session.get(WeightHeadcostSku, (int(company_id), sku))
         if row:
             row.weight_g = float(weight_g)
             row.updated_at = datetime.now(timezone.utc)
         else:
-            row = WeightHeadcostSku(category_id=category_id, sku=sku, inventory_category=key, weight_g=float(weight_g))
+            row = WeightHeadcostSku(company_id=int(company_id), sku=sku, weight_g=float(weight_g))
             session.add(row)
         session.flush()
-        return {"sku": row.sku, "weight_g": float(row.weight_g), "headcost": round(float(row.weight_g) * 0.017, 2), "category_id": row.category_id, "inventory_category": row.inventory_category}
+        return {"sku": row.sku, "weight_g": float(row.weight_g), "headcost": round(float(row.weight_g) * 0.017, 2), "company_id": row.company_id}
 
 
-def delete_weight_entry(category_id: int, sku: str, inventory_category: Optional[str] = "A") -> bool:
-    key = (inventory_category or "A").strip().upper()
+def delete_weight_entry(company_id: int, sku: str) -> bool:
     with db_session() as session:
-        row = session.get(WeightHeadcostSku, (category_id, sku, key))
+        row = session.get(WeightHeadcostSku, (int(company_id), sku))
         if not row:
             return False
         session.delete(row)
@@ -1344,19 +1275,18 @@ def activity_dict(row: Optional[ActivityJob]) -> Optional[dict]:
         config_snapshot = json.loads(row.config_snapshot or "{}")
     except json.JSONDecodeError:
         config_snapshot = {}
-    return {"id": row.id, "owner_id": row.owner_id, "company_id": row.company_id, "status": row.status, "filename": row.filename, "output_path": row.output_path, "progress": row.progress, "message": row.message, "logs": logs, "stats": stats, "region_code": row.region_code, "region_name": row.region_name, "category_code": row.category_code, "category_name": row.category_name, "config_version": row.config_version, "config_snapshot": config_snapshot, "created_at": row.created_at.isoformat() if row.created_at else None}
+    return {"id": row.id, "owner_id": row.owner_id, "company_id": row.company_id, "status": row.status, "filename": row.filename, "output_path": row.output_path, "progress": row.progress, "message": row.message, "logs": logs, "stats": stats, "region_code": row.region_code, "region_name": row.region_name, "config_version": row.config_version, "config_snapshot": config_snapshot, "created_at": row.created_at.isoformat() if row.created_at else None}
 
 
 def create_activity_job(job_id: str, filename: str, owner_id: int, snapshot: Optional[dict] = None) -> dict:
     snapshot = snapshot or {}
     region = snapshot.get("region", {})
-    category = snapshot.get("category", {})
     versions = snapshot.get("versions", {})
     with db_session() as session:
         row = ActivityJob(
             id=job_id,
             owner_id=owner_id,
-            company_id=snapshot.get("company_id") or (category or {}).get("company_id"),
+            company_id=snapshot.get("company_id"),
             filename=filename,
             status="queued",
             progress=5,
@@ -1365,8 +1295,6 @@ def create_activity_job(job_id: str, filename: str, owner_id: int, snapshot: Opt
             logs="[]",
             region_code=str(region.get("code", "US")),
             region_name=str(region.get("name", "美国区")),
-            category_code=str(category.get("code", "A")),
-            category_name=str(category.get("name", "A品类")),
             config_version=int(versions.get("activity", 1)),
             config_snapshot=json.dumps(snapshot, ensure_ascii=False),
         )
@@ -1447,45 +1375,26 @@ def update_activity_job(job_id: str, **values) -> Optional[dict]:
         return activity_dict(row)
 
 
-def get_activity_skc_rules(category_code: Optional[str] = None, company_id: Optional[int] = None) -> dict:
-    """读取品类的默认 SKC 识别规则；无品类时回落到旧全局键（兼容历史数据）。"""
+def get_activity_skc_rules(company_id: Optional[int] = None) -> dict:
+    """读取公司级默认 SKC 识别规则。"""
     with db_session() as session:
         cid = _company_or_default(session, company_id)
-        row = None
-        if category_code:
-            row = _setting_row(session, cid, f"activity_skc_rules:{category_code}")
-        if row is None:
-            row = _setting_row(session, cid, "activity_skc_rules")
+        row = _setting_row(session, cid, "activity_skc_rules")
         value = _json_value(row.value, {}) if row else {}
         return deepcopy(value if isinstance(value, dict) else DEFAULT_SETTINGS["activity"]["default_skc_rules"])
 
 
-def save_activity_skc_rules(rules: dict, category_code: Optional[str] = None, company_id: Optional[int] = None) -> dict:
+def save_activity_skc_rules(rules: dict, company_id: Optional[int] = None) -> dict:
     with db_session() as session:
         cid = _company_or_default(session, company_id)
-        key = f"activity_skc_rules:{category_code}" if category_code else "activity_skc_rules"
         encoded = json.dumps(rules, ensure_ascii=False)
-        row = _setting_row(session, cid, key)
+        row = _setting_row(session, cid, "activity_skc_rules")
         if row:
             row.value = encoded
             row.updated_at = datetime.now(timezone.utc)
         else:
-            session.add(AppSetting(company_id=cid, key=key, value=encoded))
-    return get_activity_skc_rules(category_code, company_id)
-
-
-def seed_category_skc_rules() -> None:
-    """把旧全局 SKC 规则复制为默认品类的规则（幂等，仅补空）。"""
-    with db_session() as session:
-        default_category = session.scalar(select(Category).where(Category.is_default.is_(True)).order_by(Category.sort_order, Category.id))
-        if not default_category:
-            return
-        cid = int(default_category.company_id or 0)
-        key = f"activity_skc_rules:{default_category.code}"
-        if _setting_row(session, cid, key) is None:
-            legacy = _setting_row(session, cid, "activity_skc_rules")
-            value = legacy.value if legacy else json.dumps(DEFAULT_SETTINGS["activity"]["default_skc_rules"], ensure_ascii=False)
-            session.add(AppSetting(company_id=cid, key=key, value=value))
+            session.add(AppSetting(company_id=cid, key="activity_skc_rules", value=encoded))
+    return get_activity_skc_rules(company_id)
 
 
 def get_settings(company_id: Optional[int] = None) -> dict:
@@ -1698,6 +1607,8 @@ def company_dict(row: Optional[Company]) -> Optional[dict]:
         "name": row.name,
         "status": row.status,
         "is_default": bool(getattr(row, "is_default", False)),
+        "business_profile": getattr(row, "business_profile", "set_based"),
+        "business_set_types": _json_value(getattr(row, "business_set_types", "[4,5,6,8,10,12]"), [4, 5, 6, 8, 10, 12]) if isinstance(getattr(row, "business_set_types", None), str) else getattr(row, "business_set_types", [4, 5, 6, 8, 10, 12]),
         "is_anchor": row.code == DEFAULT_COMPANY_CODE,
         "note": row.note or "",
         "created_at": row.created_at.isoformat() if row.created_at else None,
@@ -1886,12 +1797,15 @@ def ensure_default_company() -> int:
     with db_session() as session:
         company = session.scalars(select(Company).where(Company.code == DEFAULT_COMPANY_CODE)).first()
         if company is None:
-            company = Company(code=DEFAULT_COMPANY_CODE, name=DEFAULT_COMPANY_NAME, note="升级时自动创建", is_default=True)
+            company = Company(code=DEFAULT_COMPANY_CODE, name=DEFAULT_COMPANY_NAME, note="升级时自动创建", is_default=True, inventory_profile="A")
             session.add(company)
             session.flush()
         elif not session.scalars(select(Company).where(Company.is_default.is_(True))).first():
             # 老库升级：还没有任何默认公司时，把锚点设为默认
             company.is_default = True
+        if company.inventory_profile is None:
+            # 唯一升级锚点承载历史 A 格式库存；新建的其他公司仍可保持空档案。
+            company.inventory_profile = "A"
         session.query(User).filter(User.company_id.is_(None)).update(
             {User.company_id: company.id}, synchronize_session=False
         )
@@ -1919,6 +1833,44 @@ def get_company(company_id: int) -> Optional[dict]:
         return {**company_dict(row), "user_count": int(count)}
 
 
+def get_company_inventory_profile(company_id: Optional[int]) -> Optional[str]:
+    """内部读取公司的 parser profile；该实现细节不随公司管理 API 下发。"""
+    if company_id is None:
+        return None
+    with SessionLocal() as session:
+        company = session.get(Company, int(company_id))
+        return company.inventory_profile if company else None
+
+
+def get_company_business_profile(company_id: Optional[int] = None) -> dict:
+    from app.services.business_profiles import BUSINESS_PROFILES, normalize_business_profile, resolve_tiers
+    with db_session() as session:
+        cid = _company_or_default(session, company_id)
+        company = session.get(Company, cid)
+        if company is None:
+            raise ValueError("公司不存在")
+        try:
+            raw_set_types = json.loads(company.business_set_types or "[]")
+        except (TypeError, json.JSONDecodeError):
+            raw_set_types = []
+        profile, set_types = normalize_business_profile(company.business_profile, raw_set_types)
+        order_types, set_keys = resolve_tiers(profile, set_types)
+        return {"company_id": cid, "profile": profile, "profile_label": BUSINESS_PROFILES[profile]["label"], "set_types": set_types, "order_types": order_types, "set_keys": set_keys}
+
+
+def update_company_business_profile(company_id: int, profile: str, set_types=None) -> dict:
+    from app.services.business_profiles import normalize_business_profile
+    normalized, keys = normalize_business_profile(profile, set_types)
+    with db_session() as session:
+        company = session.get(Company, int(company_id))
+        if company is None:
+            raise ValueError("公司不存在")
+        company.business_profile = normalized
+        company.business_set_types = json.dumps(keys, ensure_ascii=False)
+        company.updated_at = datetime.now(timezone.utc)
+    return get_company_business_profile(company_id)
+
+
 def create_company(code: str, name: str, note: str = "") -> dict:
     code = (code or "").strip().lower()
     name = (name or "").strip()
@@ -1927,7 +1879,7 @@ def create_company(code: str, name: str, note: str = "") -> dict:
     with db_session() as session:
         if session.scalars(select(Company).where(Company.code == code)).first():
             raise ValueError(f"公司代号 {code} 已存在")
-        row = Company(code=code, name=name, note=note or "")
+        row = Company(code=code, name=name, note=note or "", inventory_profile=None)
         session.add(row)
         session.flush()
         return {**company_dict(row), "user_count": 0}
@@ -1997,7 +1949,6 @@ def company_data_summary(session, company_id: int) -> dict:
     保护的目的本来就是别把数据搞丢，按数据判断更直接，也不会把保护绑死在代号上。
     """
     return {
-        "categories": int(session.scalar(select(func.count(Category.id)).where(Category.company_id == company_id)) or 0),
         "regions": int(session.scalar(select(func.count(Region.id)).where(Region.company_id == company_id)) or 0),
         "inventory_items": int(
             session.scalar(select(func.count()).select_from(InventoryItem).where(InventoryItem.company_id == company_id)) or 0
@@ -2006,17 +1957,20 @@ def company_data_summary(session, company_id: int) -> dict:
         "activity_jobs": int(
             session.scalar(select(func.count()).select_from(ActivityJob).where(ActivityJob.company_id == company_id)) or 0
         ),
+        "half_headcost": int(session.scalar(select(func.count()).select_from(HalfHeadcostSku).where(HalfHeadcostSku.company_id == company_id)) or 0),
+        "weight_headcost": int(session.scalar(select(func.count()).select_from(WeightHeadcostSku).where(WeightHeadcostSku.company_id == company_id)) or 0),
     }
 
 
 def _data_summary_text(summary: dict) -> str:
     parts = []
     for key, label in (
-        ("categories", "个品类"),
         ("regions", "个区域"),
         ("inventory_items", "条库存"),
         ("tasks", "个任务"),
         ("activity_jobs", "个活动任务"),
+        ("half_headcost", "条头程减半名单"),
+        ("weight_headcost", "条克重头程名单"),
     ):
         if summary.get(key):
             parts.append(f"{summary[key]} {label}")
@@ -2055,18 +2009,16 @@ def user_dict(row: Optional[User]) -> Optional[dict]:
         "modules": _load_json_list(row.modules),
         "store_modules": _load_json_list(row.store_modules),
         "admin_modules": _load_json_list(getattr(row, "admin_modules", None)),
-        "categories": _load_json_list(getattr(row, "categories", None)),
         "created_at": _user_timestamp(row.created_at),
         "approved_at": _user_timestamp(row.approved_at),
     }
 
 
-def create_user(username: str, password_hash: str, display_name: str = "", role: str = "user", status: str = "pending", store_access: bool = False, categories: Optional[list] = None, company_id: Optional[int] = None) -> dict:
+def create_user(username: str, password_hash: str, display_name: str = "", role: str = "user", status: str = "pending", store_access: bool = False, company_id: Optional[int] = None) -> dict:
     with db_session() as session:
         if company_id is None:
-            # 未指定公司时归到「默认公司」（is_default），没有则回退到升级锚点
             company_id = default_company_id(session)
-        row = User(username=username, password_hash=password_hash, display_name=display_name, role=role, status=status, store_access=store_access, company_id=company_id, categories=json.dumps(list(categories or []), ensure_ascii=False), approved_at=datetime.now(timezone.utc) if status == "approved" else None)
+        row = User(username=username, password_hash=password_hash, display_name=display_name, role=role, status=status, store_access=store_access, company_id=company_id, approved_at=datetime.now(timezone.utc) if status == "approved" else None)
         session.add(row)
         session.flush()
         return {**user_dict(row), "password_hash": row.password_hash}
@@ -2095,7 +2047,6 @@ def _apply_permission_snapshot(row: User, snapshot: dict) -> None:
     row.modules = _dump_json_list(normalized_modules or ["none"])
     row.store_modules = _dump_json_list(snapshot["store_modules"] or ["none"])
     row.store_access = "store" in normalized_modules
-    row.categories = _dump_json_list(snapshot["categories"])
     row.admin_modules = _dump_json_list(snapshot["admin_modules"])
 
 
@@ -2105,14 +2056,12 @@ def approve_user_with_permissions(
     company_id: Optional[int],
     modules: list,
     store_modules: list,
-    categories: list,
     admin_modules: list,
 ) -> Optional[dict]:
     """原子审核并落下权限组快照，避免账号先启用、后写权限的短暂窗口。"""
     snapshot = {
         "modules": modules,
         "store_modules": store_modules,
-        "categories": categories,
         "admin_modules": admin_modules,
     }
     with db_session() as session:
@@ -2183,7 +2132,6 @@ def update_user_credentials(
     store_access: Optional[bool] = None,
     modules: Optional[list] = None,
     store_modules: Optional[list] = None,
-    categories: Optional[list] = None,
     admin_modules: Optional[list] = None,
     company_id: Optional[int] = None,
 ) -> Optional[dict]:
@@ -2201,8 +2149,6 @@ def update_user_credentials(
             row.display_name = display_name
         if note is not None:
             row.note = note
-        if categories is not None:
-            row.categories = json.dumps(list(categories), ensure_ascii=False)
         if store_access is not None:
             row.store_access = bool(store_access)
         if modules is not None:
@@ -2233,11 +2179,11 @@ def list_users() -> list[dict]:
         names = {row.id: row.name for row in session.scalars(select(Company)).all()}
         return [{**user_dict(row), "company_name": names.get(row.company_id, "")} for row in rows]
 
-def bulk_update_users(user_ids: list[int], *, display_name: Optional[str] = None, note: Optional[str] = None, status: Optional[str] = None, store_access: Optional[bool] = None, modules: Optional[list] = None, store_modules: Optional[list] = None, categories: Optional[list] = None, admin_modules: Optional[list] = None, company_id: Optional[int] = None) -> list[dict]:
+def bulk_update_users(user_ids: list[int], *, display_name: Optional[str] = None, note: Optional[str] = None, status: Optional[str] = None, store_access: Optional[bool] = None, modules: Optional[list] = None, store_modules: Optional[list] = None, admin_modules: Optional[list] = None, company_id: Optional[int] = None) -> list[dict]:
     """原子批量更新普通用户资料/状态/权限，禁止混入管理员账号。
 
-    `modules` / `store_modules` / `categories` 传 `None` 表示不动；传列表（含空列表）按传入值覆盖。
-    哨兵与通配符的翻译在 main.py 用 permissions 完成，这里只负责落库。
+    `modules` / `store_modules` 传 `None` 表示不动；传列表（含空列表）按传入值覆盖。
+    哨兵值的翻译在 main.py 用 permissions 完成，这里只负责落库。
     """
     ids = list(dict.fromkeys(user_ids))
     if status is not None and status not in {"approved", "rejected"}:
@@ -2268,8 +2214,6 @@ def bulk_update_users(user_ids: list[int], *, display_name: Optional[str] = None
                 row.admin_modules = _dump_json_list(admin_modules)
             if company_id is not None:
                 row.company_id = company_id
-            if categories is not None:
-                row.categories = json.dumps(list(categories), ensure_ascii=False)
         return [user_dict(row) for row in rows]
 
 

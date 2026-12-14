@@ -11,7 +11,6 @@ USER_PASSWORD = "{{SECRET_07ttuiqw}}"
 SNAPSHOT = {
     "modules": ["orders", "activities", "not-a-module"],
     "store_modules": ["store", "goods", "not-a-store-module"],
-    "categories": ["A", "removed-category", "*"],
     "admin_modules": ["inventory", "half_headcost", "users", "system", "companies", "not-admin"],
 }
 
@@ -22,7 +21,6 @@ def _make_user(username: str, password: str, *, role: str = "user", admin_module
         hash_password(password),
         role=role,
         status="approved",
-        categories=["A"],
     )
     if admin_modules:
         from app.database import update_user_credentials
@@ -48,7 +46,6 @@ def test_permission_group_crud_normalizes_privileged_and_invalid_keys():
         assert group["permissions"] == {
             "modules": ["orders", "activities", "store"],
             "store_modules": ["goods"],
-            "categories": ["*"],
             # 后台超级管理员能力不能由权限组下放
             "admin_modules": ["inventory", "half_headcost"],
         }
@@ -61,11 +58,10 @@ def test_permission_group_crud_normalizes_privileged_and_invalid_keys():
 
         updated = client.put(
             f"/api/admin/permission-groups/{group['id']}",
-            json={"name": "活动运营新版", "description": "更新说明", "permissions": {**SNAPSHOT, "categories": ["A"]}},
+            json={"name": "活动运营新版", "description": "更新说明", "permissions": SNAPSHOT},
         )
         assert updated.status_code == 200, updated.text
         assert updated.json()["name"] == "活动运营新版"
-        assert updated.json()["permissions"]["categories"] == ["A"]
 
         conflict = client.post(
             "/api/admin/permission-groups",
@@ -118,8 +114,7 @@ def test_permission_group_is_snapshot_and_does_not_change_user_scope():
                 "permissions": {
                     "modules": ["orders", "store"],
                     "store_modules": ["goods"],
-                    "categories": ["*"],
-                    "admin_modules": ["inventory"],
+                            "admin_modules": ["inventory"],
                 },
             },
         ).json()
@@ -132,7 +127,6 @@ def test_permission_group_is_snapshot_and_does_not_change_user_scope():
         assert saved.status_code == 200, saved.text
         assert saved.json()["effective_modules"] == ["orders", "store"]
         assert saved.json()["effective_store_modules"] == ["goods"]
-        assert saved.json()["categories_all"] is True
         assert saved.json()["effective_admin_modules"] == ["inventory"]
         assert saved.json()["company_id"] == user["company_id"]
 
@@ -144,5 +138,4 @@ def test_permission_group_is_snapshot_and_does_not_change_user_scope():
         after = next(row for row in list_users() if row["id"] == user["id"])
         assert after["modules"] == before["modules"]
         assert after["store_modules"] == before["store_modules"]
-        assert after["categories"] == before["categories"]
         assert after["admin_modules"] == before["admin_modules"]

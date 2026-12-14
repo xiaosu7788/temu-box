@@ -18,7 +18,7 @@ def _login(client: TestClient, username: str, password: str) -> None:
 
 
 def _make_user(username: str, password: str):
-    return create_user(username, hash_password(password), status="approved", categories=["*"])
+    return create_user(username, hash_password(password), status="approved")
 
 
 def test_preset_crud_roundtrip():
@@ -102,8 +102,8 @@ def test_preset_is_per_user_and_per_company():
     """预设跟着人走：别人看不到、删不掉；换公司也看不到。"""
     alpha = create_company("preset-alpha", "预设A公司")
     beta = create_company("preset-beta", "预设B公司")
-    owner = create_user("preset_owner", hash_password("UserPass12345"), status="approved", categories=["*"], company_id=alpha["id"])
-    other = create_user("preset_other", hash_password("UserPass12345"), status="approved", categories=["*"], company_id=alpha["id"])
+    owner = create_user("preset_owner", hash_password("UserPass12345"), status="approved", company_id=alpha["id"])
+    other = create_user("preset_other", hash_password("UserPass12345"), status="approved", company_id=alpha["id"])
 
     with TestClient(app) as client:
         _login(client, "preset_owner", "UserPass12345")

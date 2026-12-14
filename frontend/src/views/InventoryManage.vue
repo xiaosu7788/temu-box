@@ -2,12 +2,10 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Filter, Refresh, Search } from '@element-plus/icons-vue'
-import { getCategories, getInventory, getInventoryCategories, getInventoryItems, getMe } from '../api'
+import { getInventory, getInventoryItems, getMe } from '../api'
 import type { InventoryItemFilters } from '../api'
 import { notifyError } from '../feedback'
-import type { CategorySummary, InventoryCategory, InventoryStatus, SkuResult } from '../types'
-import CategoryPicker from '../components/CategoryPicker.vue'
-import { selectedCategoryCode } from '../regionState'
+import type { InventoryStatus, SkuResult } from '../types'
 import { hasModule } from '../permissions'
 import HalfHeadcost from './HalfHeadcost.vue'
 import WeightHeadcost from './WeightHeadcost.vue'
@@ -46,9 +44,7 @@ const loading = ref(false)
 const itemsLoading = ref(false)
 const isAdmin = ref(false)
 
-const businessCategories = ref<CategorySummary[]>([])
-const inventoryCategories = ref<InventoryCategory[]>([])
-const inventoryCategory = ref('A')
+const inventoryEnabled = computed(() => status.value?.inventory_enabled !== false)
 
 // query 为唯一搜索框：同时匹配 SKU 与类型
 const filters = ref<InventoryItemFilters>({ query: '' })
@@ -68,42 +64,9 @@ const activeFilterCount = computed(() => {
     .filter((v) => v !== '' && v !== null && v !== undefined).length
 })
 
-async function loadBusinessCategories() {
-  try {
-    businessCategories.value = await getCategories()
-    const selected = businessCategories.value.find((item) => item.code === selectedCategoryCode.value)
-    inventoryCategory.value = selected?.inventory_category || 'A'
-  } catch {
-    inventoryCategory.value = 'A'
-  }
-}
-
-async function loadInventoryCategories() {
-  try {
-    inventoryCategories.value = await getInventoryCategories()
-    if (!inventoryCategories.value.some((c) => c.key === inventoryCategory.value)) {
-      inventoryCategory.value = inventoryCategories.value[0]?.key || 'A'
-    }
-  } catch {
-    inventoryCategories.value = [{ key: 'A', label: 'A类目' }]
-  }
-}
-
-async function syncInventoryCategory() {
-  if (!businessCategories.value.length) await loadBusinessCategories()
-  const selected = businessCategories.value.find((item) => item.code === selectedCategoryCode.value)
-  inventoryCategory.value = selected?.inventory_category || 'A'
-  page.value = 1
-  await Promise.all([refresh(), loadItems()])
-}
-
-watch(selectedCategoryCode, () => {
-  void syncInventoryCategory()
-})
-
 async function refresh() {
   try {
-    status.value = await getInventory(inventoryCategory.value)
+    status.value = await getInventory()
   } catch (error) {
     notifyError(error)
   }
@@ -112,7 +75,7 @@ async function refresh() {
 async function loadItems() {
   itemsLoading.value = true
   try {
-    const data = await getInventoryItems(filters.value, page.value, pageSize, inventoryCategory.value)
+    const data = await getInventoryItems(filters.value, page.value, pageSize)
     items.value = data.items
     total.value = data.total
     const sheets = data.items.map((i) => i.source_sheet).filter((s): s is string => Boolean(s))
@@ -158,7 +121,6 @@ watch(() => route.query.tab, (value) => {
 })
 
 onMounted(async () => {
-  await Promise.all([loadBusinessCategories(), loadInventoryCategories()])
   try {
     const user = await getMe()
     isAdmin.value = user.role === 'admin'
@@ -166,8 +128,7 @@ onMounted(async () => {
     notifyError(error)
   }
   await refresh()
-  // 库存表还没上传时明细接口会 500，页面上已有提示，不必再发这个请求
-  if (status.value?.exists) await loadItems()
+  if (status.value?.exists && inventoryEnabled.value) await loadItems()
 })
 </script>
 
@@ -175,15 +136,12 @@ onMounted(async () => {
   <section class="inventory-module inventory-module--fixed">
     <el-tabs v-model="activeTab" class="inventory-tabs inventory-tabs--fixed" @tab-change="changeTab">
       <el-tab-pane name="inventory" label="库存数据">
-        <!-- 标题与品类选择由全局顶栏提供，这里只保留页面级操作 -->
-        <div v-if="status && !status.exists" class="inventory-missing">
-          <el-alert
-            type="warning"
-            :closable="false"
-            show-icon
-            title="库存表尚未上传"
-            description="请联系管理员在后台上传库存统计表后再查看。"
-          />
+        <!-- 页面级库存操作 -->
+        <div v-if="status && !inventoryEnabled" class="inventory-missing">
+          <el-alert type="info" :closable="false" show-icon title="公司库存逻辑尚未启用" description="该公司尚未接入库存处理流程，库存页面暂不可用。" />
+        </div>
+        <div v-else-if="status && !status.exists" class="inventory-missing">
+          <el-alert type="warning" :closable="false" show-icon title="库存表尚未上传" description="请联系管理员在后台上传库存统计表后再查看。" />
         </div>
 
         <div class="inventory-toolbar">
@@ -202,7 +160,6 @@ onMounted(async () => {
             高级搜索<span v-if="activeFilterCount"> ({{ activeFilterCount }})</span>
           </el-button>
           <div class="inventory-toolbar__actions">
-            <CategoryPicker v-model="selectedCategoryCode" />
             <el-button :icon="Refresh" :loading="loading" @click="refresh">刷新</el-button>
           </div>
         </div>

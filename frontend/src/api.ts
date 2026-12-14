@@ -1,6 +1,6 @@
 import axios from 'axios'
 import { activeCompanyId } from './companyState'
-import type { ActivityIdProfitRule, ActivitySkuPreview, ActivitySkuPreviewItem, ActivitySkuRules, ActivityTaskItem, AdminStoreSession, AppSettings, AuditLogPage, BulkActivityResult, CategoryPage, CategorySummary, CleanupResult, HalfHeadcostItem, InventoryCategory, InventoryDiffItem, InventoryPreview, InventoryStatus, MonitoringSnapshot, ProductCategoryChildren, ProductCategoryPathInfo, ProductConstants, ProductRegions, ProductSizeSpecConfig, ProductSizeTemplate, ProductCategorySuggest, ProductBatchState, ProductCreateForm, ProductCreateResult, ProductDescribeResult, ProductMaterialImage, ProductPreviewResult, PermissionCatalog, ProductStoreEnv, ProductTemplateInfo, RegionProfile, RegionSummary, SkuResult, AdminUserStoreAccounts, AdminUserStoreBinding, StoreAccount, StoreGoodsDetail, StoreGoodsFilters, StoreGoodsLifecycle, StoreGoodsPage, StoreKefuAction, StoreKefuActionPayload, StoreKefuBatchPayload, StoreKefuBatchView, StoreKefuCard, StoreKefuMessage, StoreKefuQueryBatchResult, StoreKefuQueryResult, StoreKefuTool, StoreLoginLog, StoreSession, StoreSite, SystemSettings, SystemSettingsInfo, TaskItem, User, UpdateJobResponse, UpdateStartResponse, UpdateStatusResponse, VersionInfo, WeightHeadcostItem } from './types'
+import type { ActivityIdProfitRule, ActivitySkuPreview, ActivitySkuPreviewItem, ActivitySkuRules, ActivityTaskItem, AdminStoreSession, AppSettings, AuditLogPage, BulkActivityResult, CleanupResult, HalfHeadcostItem, InventoryDiffItem, InventoryPreview, InventoryStatus, MonitoringSnapshot, ProductCategoryChildren, ProductCategoryPathInfo, ProductConstants, ProductRegions, ProductSizeSpecConfig, ProductSizeTemplate, ProductCategorySuggest, ProductBatchState, ProductCreateForm, ProductCreateResult, ProductDescribeResult, ProductMaterialImage, ProductPreviewResult, PermissionCatalog, ProductStoreEnv, ProductTemplateInfo, RegionProfile, RegionSummary, SkuResult, AdminUserStoreAccounts, AdminUserStoreBinding, StoreAccount, StoreGoodsDetail, StoreGoodsFilters, StoreGoodsLifecycle, StoreGoodsPage, StoreKefuAction, StoreKefuActionPayload, StoreKefuBatchPayload, StoreKefuBatchView, StoreKefuCard, StoreKefuMessage, StoreKefuQueryBatchResult, StoreKefuQueryResult, StoreKefuTool, StoreLoginLog, StoreSession, StoreSite, SystemSettings, SystemSettingsInfo, TaskItem, User, UpdateJobResponse, UpdateStartResponse, UpdateStatusResponse, VersionInfo, WeightHeadcostItem } from './types'
 
 const http = axios.create({
   baseURL: '/api',
@@ -816,19 +816,13 @@ export async function getRegions() {
   return data.items
 }
 
-export async function getCategories(regionCode?: string) {
-  const { data } = await http.get<{ items: CategorySummary[] }>('/categories', { params: regionCode ? { region_code: regionCode } : undefined })
-  return data.items
-}
-
-export async function getRegionSettings(code: string, categoryCode?: string) {
-  const { data } = await http.get<RegionProfile>(`/regions/${encodeURIComponent(code)}/settings`, { params: { category_code: categoryCode } })
+export async function getRegionSettings(code: string) {
+  const { data } = await http.get<RegionProfile>(`/regions/${encodeURIComponent(code)}/settings`)
   return data
 }
 
-export async function createTask(form: FormData, regionCode: string, categoryCode?: string) {
+export async function createTask(form: FormData, regionCode: string) {
   form.append('region_code', regionCode)
-  if (categoryCode) form.append('category_code', categoryCode)
   const { data } = await uploadHttp.post<TaskItem>('/tasks', form)
   return data
 }
@@ -864,28 +858,9 @@ export async function querySkus(skus: string[]) {
   return data
 }
 
-export async function getInventory(inventoryCategory = 'A') {
-  const { data } = await http.get<InventoryStatus>('/inventory', { params: { inventory_category: inventoryCategory } })
+export async function getInventory() {
+  const { data } = await http.get<InventoryStatus>('/inventory')
   return data
-}
-
-export async function getInventoryCategories() {
-  const { data } = await http.get<{ items: InventoryCategory[] }>('/inventory/categories')
-  return data.items
-}
-
-export async function createInventoryCategory(payload: { key: string; label: string; code_pattern?: string | null; price_max: number }) {
-  const { data } = await http.post<InventoryCategory>('/admin/inventory/categories', payload)
-  return data
-}
-
-export async function updateInventoryCategory(key: string, payload: { label: string; code_pattern?: string | null; price_max: number; enabled?: boolean; sort_order?: number }) {
-  const { data } = await http.put<InventoryCategory>(`/admin/inventory/categories/${encodeURIComponent(key)}`, payload)
-  return data
-}
-
-export async function deleteInventoryCategory(key: string) {
-  await http.delete(`/admin/inventory/categories/${encodeURIComponent(key)}`)
 }
 
 export interface InventoryItemFilters {
@@ -910,138 +885,122 @@ function inventoryFilterParams(filters: InventoryItemFilters) {
   }
 }
 
-export async function getInventoryItems(filters: InventoryItemFilters = {}, page = 1, pageSize = 30, inventoryCategory = 'A') {
+export async function getInventoryItems(filters: InventoryItemFilters = {}, page = 1, pageSize = 30) {
   const { data } = await http.get<{ total: number; items: SkuResult[] }>('/inventory/items', {
-    params: { ...inventoryFilterParams(filters), page, page_size: pageSize, inventory_category: inventoryCategory },
+    params: { ...inventoryFilterParams(filters), page, page_size: pageSize },
   })
   return data
 }
 
-export async function previewInventory(file: File, inventoryCategory = 'A') {
+export async function previewInventory(file: File) {
   const form = new FormData()
   form.append('file', file)
-  form.append('inventory_category', inventoryCategory)
   const { data } = await uploadHttp.post<InventoryPreview & { message: string }>('/inventory/preview', form)
   return data
 }
 
 export async function getPendingInventory() {
-  const { data } = await uploadHttp.get<{ pending: InventoryPreview | null; all: Record<string, InventoryPreview | null> }>('/inventory/pending')
+  const { data } = await uploadHttp.get<{ pending: InventoryPreview | null; inventory_enabled?: boolean }>('/inventory/pending')
   return data
 }
 
-export async function applyPendingInventory(keepSkus: string[], skipSkus: string[], inventoryCategory = 'A') {
-  const { data } = await uploadHttp.post<InventoryStatus & { message: string; sku_count: number; kept: number; skipped: number }>('/inventory/pending/apply', { keep_skus: keepSkus, skip_skus: skipSkus, inventory_category: inventoryCategory })
+export async function applyPendingInventory(keepSkus: string[], skipSkus: string[]) {
+  const { data } = await uploadHttp.post<InventoryStatus & { message: string; sku_count: number; kept: number; skipped: number }>('/inventory/pending/apply', { keep_skus: keepSkus, skip_skus: skipSkus })
   return data
 }
 
-export async function discardPendingInventory(inventoryCategory = 'A') {
-  const { data } = await uploadHttp.post<{ message: string; discarded: boolean }>('/inventory/pending/discard', { inventory_category: inventoryCategory })
+export async function discardPendingInventory() {
+  const { data } = await uploadHttp.post<{ message: string; discarded: boolean }>('/inventory/pending/discard')
   return data
 }
 
-export async function uploadInventory(file: File, inventoryCategory = 'A') {
+export async function uploadInventory(file: File) {
   const form = new FormData()
   form.append('file', file)
-  form.append('inventory_category', inventoryCategory)
   const { data } = await uploadHttp.post<InventoryStatus & { message: string }>('/inventory', form)
   return data
 }
 
-export async function rebuildInventory(inventoryCategory = 'A') {
-  const { data } = await uploadHttp.post<InventoryStatus & { message: string }>('/inventory/rebuild', null, { params: { inventory_category: inventoryCategory } })
+export async function rebuildInventory() {
+  const { data } = await uploadHttp.post<InventoryStatus & { message: string }>('/inventory/rebuild')
   return data
 }
 
-export async function getAdminInventory(inventoryCategory = 'A') {
-  const { data } = await http.get<InventoryStatus>('/admin/inventory', { params: { inventory_category: inventoryCategory } })
+export async function getAdminInventory() {
+  const { data } = await http.get<InventoryStatus>('/admin/inventory')
   return data
 }
 
-export async function getAdminInventoryItems(filters: InventoryItemFilters = {}, page = 1, pageSize = 30, inventoryCategory = 'A') {
+export async function getAdminInventoryItems(filters: InventoryItemFilters = {}, page = 1, pageSize = 30) {
   const { data } = await http.get<{ total: number; items: SkuResult[] }>('/admin/inventory/items', {
-    params: { ...inventoryFilterParams(filters), page, page_size: pageSize, inventory_category: inventoryCategory },
+    params: { ...inventoryFilterParams(filters), page, page_size: pageSize },
   })
   return data
 }
 
-export async function createInventoryItem(payload: { sku: string; price: number | null; set_type: string; inventory_category?: string; manual_combo?: boolean }) {
+export async function createInventoryItem(payload: { sku: string; price: number | null; set_type: string; manual_combo?: boolean }) {
   const { data } = await http.post<{ item: SkuResult }>('/admin/inventory/items', payload)
   return data.item
 }
 
-export async function updateInventoryItem(oldSku: string, payload: { sku: string; price: number | null; set_type: string; inventory_category?: string; manual_combo?: boolean }) {
+export async function updateInventoryItem(oldSku: string, payload: { sku: string; price: number | null; set_type: string; manual_combo?: boolean }) {
   const { data } = await http.put<{ item: SkuResult }>(`/admin/inventory/items/${encodeURIComponent(oldSku)}`, payload)
   return data.item
 }
 
-export async function deleteInventoryItem(sku: string, inventoryCategory = 'A') {
-  const { data } = await http.delete<InventoryStatus & { message: string; sku: string }>(`/admin/inventory/items/${encodeURIComponent(sku)}`, { params: { inventory_category: inventoryCategory } })
+export async function deleteInventoryItem(sku: string) {
+  const { data } = await http.delete<InventoryStatus & { message: string; sku: string }>(`/admin/inventory/items/${encodeURIComponent(sku)}`)
   return data
 }
 
-export async function getHalfHeadcost(query = '', page = 1, pageSize = 30, categoryCode?: string, inventoryCategory = 'A') {
-  const { data } = await http.get<{ total: number; items: HalfHeadcostItem[]; category?: { code: string; name: string }; inventory_category?: string }>('/half-headcost', {
-    params: { query, page, page_size: pageSize, category_code: categoryCode, inventory_category: inventoryCategory },
-  })
+export async function getHalfHeadcost(query = '', page = 1, pageSize = 30) {
+  const { data } = await http.get<{ total: number; items: HalfHeadcostItem[] }>('/half-headcost', { params: { query, page, page_size: pageSize } })
   return data
 }
 
-export async function importHalfHeadcost(file: File, categoryCode?: string, inventoryCategory = 'A') {
+export async function importHalfHeadcost(file: File) {
   const form = new FormData()
   form.append('file', file)
-  if (categoryCode) form.append('category_code', categoryCode)
-  form.append('inventory_category', inventoryCategory)
-  const { data } = await uploadHttp.post<{ message: string; incoming: number; added: number; total: number }>(
-    '/half-headcost/import',
-    form,
-  )
+  const { data } = await uploadHttp.post<{ message: string; incoming: number; added: number; total: number }>('/half-headcost/import', form)
   return data
 }
 
-export async function deleteHalfHeadcost(sku: string, categoryCode?: string, inventoryCategory = 'A') {
-  await http.delete(`/half-headcost/${encodeURIComponent(sku)}`, { params: { category_code: categoryCode, inventory_category: inventoryCategory } })
+export async function deleteHalfHeadcost(sku: string) {
+  await http.delete(`/half-headcost/${encodeURIComponent(sku)}`)
 }
 
-export async function createHalfHeadcost(payload: { sku: string; set_type: string; category_code?: string; inventory_category?: string }) {
+export async function createHalfHeadcost(payload: { sku: string; set_type: string }) {
   const { data } = await http.post<{ message: string; item: HalfHeadcostItem }>('/admin/half-headcost', payload)
   return data
 }
 
-export async function updateHalfHeadcost(sku: string, payload: { set_type: string; category_code?: string; inventory_category?: string }) {
+export async function updateHalfHeadcost(sku: string, payload: { set_type: string }) {
   const { data } = await http.put<{ message: string; item: HalfHeadcostItem }>(`/admin/half-headcost/${encodeURIComponent(sku)}`, payload)
   return data
 }
 
-export async function getWeightHeadcost(query = '', page = 1, pageSize = 30, categoryCode?: string, inventoryCategory = 'A') {
-  const { data } = await http.get<{ total: number; items: WeightHeadcostItem[]; category?: { code: string; name: string }; inventory_category?: string }>('/weight-headcost', {
-    params: { query, page, page_size: pageSize, category_code: categoryCode, inventory_category: inventoryCategory },
-  })
+export async function getWeightHeadcost(query = '', page = 1, pageSize = 30) {
+  const { data } = await http.get<{ total: number; items: WeightHeadcostItem[] }>('/weight-headcost', { params: { query, page, page_size: pageSize } })
   return data
 }
 
-export async function importWeightHeadcost(file: File, categoryCode?: string, inventoryCategory = 'A') {
+export async function importWeightHeadcost(file: File) {
   const form = new FormData()
   form.append('file', file)
-  if (categoryCode) form.append('category_code', categoryCode)
-  form.append('inventory_category', inventoryCategory)
-  const { data } = await uploadHttp.post<{ message: string; incoming: number; added: number; updated: number; total: number }>(
-    '/weight-headcost/import',
-    form,
-  )
+  const { data } = await uploadHttp.post<{ message: string; incoming: number; added: number; updated: number; total: number }>('/weight-headcost/import', form)
   return data
 }
 
-export async function deleteWeightHeadcost(sku: string, categoryCode?: string, inventoryCategory = 'A') {
-  await http.delete(`/weight-headcost/${encodeURIComponent(sku)}`, { params: { category_code: categoryCode, inventory_category: inventoryCategory } })
+export async function deleteWeightHeadcost(sku: string) {
+  await http.delete(`/weight-headcost/${encodeURIComponent(sku)}`)
 }
 
-export async function createWeightHeadcost(payload: { sku: string; weight_g: number; category_code?: string; inventory_category?: string }) {
+export async function createWeightHeadcost(payload: { sku: string; weight_g: number }) {
   const { data } = await http.post<{ message: string; item: WeightHeadcostItem }>('/admin/weight-headcost', payload)
   return data
 }
 
-export async function updateWeightHeadcost(sku: string, payload: { weight_g: number; category_code?: string; inventory_category?: string }) {
+export async function updateWeightHeadcost(sku: string, payload: { weight_g: number }) {
   const { data } = await http.put<{ message: string; item: WeightHeadcostItem }>(`/admin/weight-headcost/${encodeURIComponent(sku)}`, payload)
   return data
 }
@@ -1057,7 +1016,6 @@ export async function previewActivitySkuRules(
   rules: ActivitySkuRules | undefined,
   regionCode: string,
   idProfitRules?: ActivityIdProfitRule[],
-  categoryCode?: string,
   query: ActivityPreviewQuery = {},
 ) {
   const form = new FormData()
@@ -1065,7 +1023,6 @@ export async function previewActivitySkuRules(
   if (rules) form.append('skc_rules', JSON.stringify(rules))
   if (idProfitRules) form.append('id_profit_rules', JSON.stringify(idProfitRules))
   form.append('region_code', regionCode)
-  if (categoryCode) form.append('category_code', categoryCode)
   form.append('page', String(query.page ?? 1))
   if (query.pageSize) form.append('page_size', String(query.pageSize))
   if (query.resultFilter) form.append('result_filter', query.resultFilter)
@@ -1082,11 +1039,10 @@ export interface ActivityDropSelection {
   keep?: boolean
 }
 
-export async function processBulkActivity(file: File, regionCode: string, upliftLimit?: number, rules?: ActivitySkuRules, idProfitRules?: ActivityIdProfitRule[], categoryCode?: string, drop?: ActivityDropSelection) {
+export async function processBulkActivity(file: File, regionCode: string, upliftLimit?: number, rules?: ActivitySkuRules, idProfitRules?: ActivityIdProfitRule[], drop?: ActivityDropSelection) {
   const form = new FormData()
   form.append('file', file)
   form.append('region_code', regionCode)
-  if (categoryCode) form.append('category_code', categoryCode)
   if (upliftLimit !== undefined) form.append('uplift_limit', String(upliftLimit))
   if (rules) form.append('skc_rules', JSON.stringify(rules))
   if (idProfitRules) form.append('id_profit_rules', JSON.stringify(idProfitRules))
@@ -1156,7 +1112,6 @@ export async function getPermissionCatalog() {
 export interface PermissionGroupSnapshot {
   modules: string[]
   store_modules: string[]
-  categories: string[]
   admin_modules: string[]
 }
 
@@ -1205,8 +1160,6 @@ export interface AdminUserPermissionPayload {
   /** 空数组 = 显式关掉全部（服务端写哨兵，不会退回默认） */
   modules?: string[]
   store_modules?: string[]
-  /** `['*']` = 全部品类（含以后新增）；空数组 = 没有任何品类 */
-  categories?: string[]
   /** 后台管理权限：空数组 = 没有任何后台权限；`['*']` = 全部可下放模块 */
   admin_modules?: string[]
   /** 所属公司（数据域）；不传 = 不改 */
@@ -1218,6 +1171,8 @@ export interface Company {
   code: string
   name: string
   status: 'active' | 'disabled'
+  business_profile: 'set_based' | 'no_set' | 'custom_set'
+  business_set_types: number[]
   /** 新账号默认归属的公司（同一时间只有一家） */
   is_default: boolean
   /** 升级锚点（code=default）：仅用于内部定位，界面不再单独标注 */
@@ -1227,11 +1182,12 @@ export interface Company {
   user_count: number
   /** 该公司名下的业务数据量；有任何一项就不能停用/删除 */
   data_summary?: {
-    categories: number
     regions: number
     inventory_items: number
     tasks: number
     activity_jobs: number
+    half_headcost: number
+    weight_headcost: number
   }
   created_at?: string | null
 }
@@ -1256,6 +1212,25 @@ export async function updateCompany(
 
 export async function deleteCompany(id: number) {
   const { data } = await http.delete<{ message: string }>(`/admin/companies/${id}`)
+  return data
+}
+
+export interface CompanyBusinessProfile {
+  company_id: number
+  profile: 'set_based' | 'no_set' | 'custom_set'
+  profile_label: string
+  set_types: number[]
+  order_types: string[]
+  set_keys: number[]
+}
+
+export async function getCompanyBusinessProfile(companyId?: number) {
+  const { data } = await http.get<CompanyBusinessProfile>('/admin/company-business-profile', { params: companyId ? { company_id: companyId } : undefined })
+  return data
+}
+
+export async function updateCompanyBusinessProfile(profile: CompanyBusinessProfile['profile'], set_types: number[] = [], companyId?: number) {
+  const { data } = await http.put<CompanyBusinessProfile>('/admin/company-business-profile', { profile, set_types }, { params: companyId ? { company_id: companyId } : undefined })
   return data
 }
 
@@ -1290,47 +1265,28 @@ export async function deleteAdminUser(id: number) {
   await http.delete(`/admin/users/${id}`)
 }
 
-export async function getAdminSettings(regionCode?: string, categoryCode?: string) {
-  const { data } = await http.get<AppSettings>('/admin/settings', { params: { region_code: regionCode, category_code: categoryCode } })
+export async function getAdminSettings(regionCode?: string) {
+  const { data } = await http.get<AppSettings>('/admin/settings', { params: { region_code: regionCode } })
   return data
 }
 
-export async function getSettings(regionCode?: string, categoryCode?: string) {
-  const { data } = await http.get<AppSettings>('/settings', { params: { region_code: regionCode, category_code: categoryCode } })
+export async function getSettings(regionCode?: string) {
+  const { data } = await http.get<AppSettings>('/settings', { params: { region_code: regionCode } })
   return data
 }
 
-export async function saveAdminSettings(settings: AppSettings, regionCode?: string, categoryCode?: string) {
-  const { data } = await http.put<AppSettings>('/admin/settings', settings, { params: { region_code: regionCode, category_code: categoryCode } })
+export async function saveAdminSettings(settings: AppSettings, regionCode?: string) {
+  const { data } = await http.put<AppSettings>('/admin/settings', settings, { params: { region_code: regionCode } })
   return data
 }
 
-export async function getAdminCategories() {
-  const { data } = await http.get<CategoryPage>('/admin/categories')
+export async function getAdminActivitySkuRules() {
+  const { data } = await http.get<ActivitySkuRules>('/admin/activity-settings/skc-rules')
   return data
 }
 
-export async function createAdminCategory(payload: { code: string; name: string; template_type: string; set_types?: number[]; allowed_regions?: string[] | null; inventory_category?: string | null; sort_order?: number }) {
-  const { data } = await http.post<CategorySummary>('/admin/categories', payload)
-  return data
-}
-
-export async function updateAdminCategory(code: string, payload: { name: string; template_type: string; set_types?: number[]; allowed_regions?: string[] | null; enabled?: boolean; is_default?: boolean; inventory_category?: string | null; sort_order?: number }) {
-  const { data } = await http.put<CategorySummary>(`/admin/categories/${encodeURIComponent(code)}`, payload)
-  return data
-}
-
-export async function deleteAdminCategory(code: string) {
-  await http.delete(`/admin/categories/${encodeURIComponent(code)}`)
-}
-
-export async function getAdminActivitySkuRules(categoryCode?: string) {
-  const { data } = await http.get<ActivitySkuRules>('/admin/activity-settings/skc-rules', { params: { category_code: categoryCode } })
-  return data
-}
-
-export async function saveAdminActivitySkuRules(rules: ActivitySkuRules, categoryCode?: string) {
-  const { data } = await http.put<ActivitySkuRules>('/admin/activity-settings/skc-rules', rules, { params: { category_code: categoryCode } })
+export async function saveAdminActivitySkuRules(rules: ActivitySkuRules) {
+  const { data } = await http.put<ActivitySkuRules>('/admin/activity-settings/skc-rules', rules)
   return data
 }
 
@@ -1339,8 +1295,8 @@ export async function getAdminRegions() {
   return data.items
 }
 
-export async function getAdminRegion(code: string, categoryCode?: string) {
-  const { data } = await http.get<RegionProfile>(`/admin/regions/${encodeURIComponent(code)}`, { params: { category_code: categoryCode } })
+export async function getAdminRegion(code: string) {
+  const { data } = await http.get<RegionProfile>(`/admin/regions/${encodeURIComponent(code)}`)
   return data
 }
 
@@ -1349,8 +1305,8 @@ export async function createAdminRegion(payload: Pick<RegionSummary, 'code' | 'n
   return data
 }
 
-export async function saveAdminRegion(code: string, profile: RegionProfile, categoryCode?: string) {
-  const { data } = await http.put<RegionProfile>(`/admin/regions/${encodeURIComponent(code)}`, profile, { params: { category_code: categoryCode } })
+export async function saveAdminRegion(code: string, profile: RegionProfile) {
+  const { data } = await http.put<RegionProfile>(`/admin/regions/${encodeURIComponent(code)}`, profile)
   return data
 }
 
@@ -1449,7 +1405,7 @@ export interface ToolCard {
 }
 
 export interface ToolList {
-  categories: string[]
+
   items: ToolCard[]
 }
 

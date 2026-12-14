@@ -1,14 +1,9 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
+import { onMounted, ref } from 'vue'
 import { Search } from '@element-plus/icons-vue'
-import { getCategories, getWeightHeadcost } from '../api'
+import { getWeightHeadcost } from '../api'
 import { notifyError } from '../feedback'
-import type { CategorySummary, WeightHeadcostItem } from '../types'
-import { selectedCategoryCode } from '../regionState'
-
-// 库存类目由「品类管理」中的绑定关系推导，页面上只保留一个品类选择器
-const businessCategories = ref<CategorySummary[]>([])
-const inventoryCategory = ref('A')
+import type { WeightHeadcostItem } from '../types'
 
 const query = ref('')
 const items = ref<WeightHeadcostItem[]>([])
@@ -20,7 +15,7 @@ const loading = ref(false)
 async function load() {
   loading.value = true
   try {
-    const data = await getWeightHeadcost(query.value, page.value, pageSize, selectedCategoryCode.value, inventoryCategory.value)
+    const data = await getWeightHeadcost(query.value, page.value, pageSize)
     items.value = data.items
     total.value = data.total
   } catch (error) {
@@ -35,27 +30,7 @@ function search() {
   void load()
 }
 
-async function loadBusinessCategories() {
-  try {
-    businessCategories.value = await getCategories()
-    const selected = businessCategories.value.find((item) => item.code === selectedCategoryCode.value)
-    inventoryCategory.value = selected?.inventory_category || 'A'
-  } catch {
-    inventoryCategory.value = 'A'
-  }
-}
-
-watch(selectedCategoryCode, async () => {
-  const selected = businessCategories.value.find((item) => item.code === selectedCategoryCode.value)
-  inventoryCategory.value = selected?.inventory_category || 'A'
-  page.value = 1
-  await load()
-})
-
-onMounted(async () => {
-  await loadBusinessCategories()
-  void load()
-})
+onMounted(() => { void load() })
 </script>
 
 <template>
@@ -63,7 +38,7 @@ onMounted(async () => {
     <div class="inventory-toolbar half-headcost-toolbar">
       <el-input v-model="query" clearable placeholder="搜索编号" title="可按编号搜索，如 MB131-260" :prefix-icon="Search" @keyup.enter="search" @clear="search" />
       <el-button type="primary" :icon="Search" @click="search">查询</el-button>
-      <span class="half-headcost-readonly-hint">名单由管理员在「后台管理 → 库存管理 → 克重计算头程」维护；头程 = 克重 × 0.017</span>
+      <span class="half-headcost-readonly-hint">公司级克重名单；头程 = 克重 × 0.017</span>
     </div>
 
     <section class="section-band half-headcost-content">
@@ -83,16 +58,7 @@ onMounted(async () => {
 </template>
 
 <style scoped>
-.half-headcost-toolbar {
-  margin-bottom: 0;
-}
-
-.half-headcost-readonly-hint {
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
-}
-
-.half-headcost-content {
-  padding-top: 8px;
-}
+.half-headcost-toolbar { margin-bottom: 0; }
+.half-headcost-readonly-hint { font-size: 12px; color: var(--el-text-color-secondary); }
+.half-headcost-content { padding-top: 8px; }
 </style>

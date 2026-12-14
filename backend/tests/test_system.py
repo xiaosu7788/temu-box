@@ -172,7 +172,7 @@ def test_client_ip_prefers_proxy_headers():
 
 
 def test_regular_user_cannot_access_system_admin_endpoints():
-    create_user("system_reader", hash_password("readerpass123"), status="approved", categories=["A"])
+    create_user("system_reader", hash_password("readerpass123"), status="approved")
     with TestClient(app) as client:
         assert client.post("/api/auth/login", json={"username": "system_reader", "password": "readerpass123"}).status_code == 200
         assert client.get("/api/admin/system-settings").status_code == 403

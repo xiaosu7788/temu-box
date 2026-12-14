@@ -23,14 +23,14 @@ onMounted(() => {
 
 function change(value: number | 0) {
   setActiveCompany(value ? Number(value) : null)
-  // 整页重载：品类、区域、成本参数、库存都要按新公司重新取，避免残留旧数据
+  // 整页重载：区域、成本参数、活动和库存都要按新公司重新取，避免残留旧数据
   window.location.reload()
 }
 </script>
 
 <template>
   <el-dropdown v-if="isAdminUser && companies.length > 1" trigger="click" @command="change">
-    <button class="company-switch" :class="{ 'is-switched': isSwitched }" type="button" :title="isSwitched ? `当前正在查看「${activeCompanyLabel}」的数据，点此切回自己的公司` : '切换公司：切换后看到的是该公司的品类、区域、成本参数与库存'">
+    <button class="company-switch" :class="{ 'is-switched': isSwitched }" type="button" :title="isSwitched ? `当前正在查看「${activeCompanyLabel}」的数据，点此切回自己的公司` : '切换公司：切换后看到的是该公司的区域、成本参数、活动与库存'">
       <el-icon><OfficeBuilding /></el-icon>
       <span class="company-switch__name">{{ activeCompanyLabel }}</span>
     </button>

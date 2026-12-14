@@ -1,100 +1,119 @@
 from openpyxl import Workbook
+from sqlalchemy import create_engine, text
 
 from app.database import (
+    create_company,
+    create_inventory_item,
+    delete_half_entry,
     delete_inventory_item,
     get_inventory_catalog,
     load_half_entries,
-    delete_half_entry,
-    save_inventory_catalog,
     merge_half_entries,
+    save_inventory_catalog,
+    upsert_half_entry,
 )
-
-
-def test_inventory_item_deletion_is_persisted():
-    signature = {"path": "test-inventory.xlsx", "size": 1, "mtime_ns": 1, "parser_version": 3}
-    item = {"sku": "MB131-DELETE-01", "price": 17.1, "set_type": "单品"}
-    save_inventory_catalog(signature, {item["sku"]: item})
-
-    assert delete_inventory_item(item["sku"]) is True
-    assert item["sku"] not in get_inventory_catalog()
-
-    # A fresh rebuild represents a new source table and clears old exclusions.
-    save_inventory_catalog(signature, {item["sku"]: item})
-    assert item["sku"] in get_inventory_catalog()
 from app.services.inventory import inventory_signature
 
 
+def test_inventory_item_deletion_is_persisted():
+    from app.database import Company, SessionLocal
+    company = create_company("db-inventory", "库存测试公司")
+    with SessionLocal.begin() as session:
+        session.get(Company, company["id"]).inventory_profile = "A"
+    signature = {"path": "test-inventory.xlsx", "size": 1, "mtime_ns": 1, "parser_version": 3}
+    item = {"sku": "MB131-DELETE-01", "price": 17.1, "set_type": "单品"}
+    save_inventory_catalog(signature, {item["sku"]: item}, company_id=company["id"])
+
+    assert delete_inventory_item(item["sku"], company_id=company["id"]) is True
+    assert item["sku"] not in get_inventory_catalog(company_id=company["id"])
+    save_inventory_catalog(signature, {item["sku"]: item}, company_id=company["id"])
+    assert item["sku"] in get_inventory_catalog(company_id=company["id"])
+
+
 def test_database_catalog_round_trip(tmp_path):
+    from app.database import Company, SessionLocal
+    company = create_company("db-roundtrip", "库存往返公司")
+    with SessionLocal.begin() as session:
+        session.get(Company, company["id"]).inventory_profile = "A"
     catalog = {"MB131-DB": {"sku": "MB131-DB", "price": 17.1, "set_type": "单品", "source_sheet": "库存0", "source_row": 2, "source_column": 9}}
     source = tmp_path / "inventory.xlsx"
     workbook = Workbook()
     workbook.save(source)
-    save_inventory_catalog(inventory_signature(source), catalog)
-
-    assert get_inventory_catalog()["MB131-DB"]["price"] == 17.1
+    save_inventory_catalog(inventory_signature(source), catalog, company_id=company["id"])
+    assert get_inventory_catalog(company_id=company["id"])["MB131-DB"]["price"] == 17.1
 
 
 def test_half_headcost_database_round_trip():
-    from app.services.categories import default_category_id
+    from app.database import ensure_default_company
 
-    category_id = default_category_id()
-    added, total = merge_half_entries(category_id, {"MB131-HALF": "6件套"})
+    company_id = ensure_default_company()
+    added, total = merge_half_entries(company_id, {"MB131-HALF": "6件套"})
     assert added == 1
     assert total >= 1
-    assert load_half_entries(category_id)["MB131-HALF"] == "6件套"
-    assert delete_half_entry(category_id, "MB131-HALF") is True
+    assert load_half_entries(company_id)["MB131-HALF"] == "6件套"
+    assert delete_half_entry(company_id, "MB131-HALF") is True
 
 
-def test_ensure_category_schema_upgrades_legacy_sqlite(tmp_path, monkeypatch):
-    """旧库（无品类维度）升级后数据全部归入默认品类，且迁移可重复执行。"""
-    from sqlalchemy import create_engine, text
+def _make_category_schema_database(path, *, conflicting: bool = False):
+    legacy = create_engine(f"sqlite:///{path.as_posix()}")
+    with legacy.begin() as conn:
+        conn.execute(text("CREATE TABLE companies (id INTEGER PRIMARY KEY, code TEXT, name TEXT, inventory_profile TEXT, business_profile TEXT, business_set_types TEXT)"))
+        conn.execute(text("INSERT INTO companies VALUES (1,'default','默认','A','set_based','[4,5,6,8,10,12]')"))
+        conn.execute(text("CREATE TABLE categories (id INTEGER PRIMARY KEY, company_id INTEGER, code TEXT, name TEXT, template_type TEXT, set_types TEXT, inventory_category TEXT, is_default BOOLEAN, sort_order INTEGER)"))
+        conn.execute(text("INSERT INTO categories VALUES (1,1,'A','默认档案','set_based','[4,5,6,8,10,12]','A',1,0),(2,1,'B','非默认档案','no_set','[]','B',0,1)"))
+        conn.execute(text("CREATE TABLE region_configs (id INTEGER PRIMARY KEY, company_id INTEGER, region_id INTEGER, category_id INTEGER, module TEXT, strategy TEXT, config_json TEXT, version INTEGER, updated_by INTEGER, updated_at DATETIME)"))
+        conn.execute(text("INSERT INTO region_configs VALUES (1,1,1,1,'order','standard_order_v1','{}',3,NULL,'2026-01-01 00:00:00')"))
+        conn.execute(text("CREATE TABLE half_headcost_skus (category_id INTEGER, company_id INTEGER, sku TEXT, set_type TEXT, updated_at DATETIME, inventory_category TEXT)"))
+        conflict_value = "'4件套'" if conflicting else "'单品'"
+        conn.execute(text(
+            "INSERT INTO half_headcost_skus VALUES (1,1,'DUP-SKU','单品','2026-01-01 00:00:00','A'), "
+            f"(1,1,'DUP-SKU',{conflict_value},'2026-01-01 00:00:00','B'), "
+            "(2,1,'DUP-SKU','非默认值','2026-01-01 00:00:00','A')"
+        ))
+        conn.execute(text("CREATE TABLE activity_jobs (id TEXT PRIMARY KEY, filename TEXT, config_snapshot TEXT, category_code TEXT, category_name TEXT)"))
+        conn.execute(text("INSERT INTO activity_jobs VALUES ('legacy-job','legacy.xlsx','{}','A','默认档案')"))
+        conn.execute(text("CREATE TABLE users (id INTEGER PRIMARY KEY, categories TEXT)"))
+        conn.execute(text("INSERT INTO users VALUES (1,'[\"A\"]')"))
+    legacy.dispose()
 
+
+def test_ensure_category_schema_migrates_legacy_category_data_to_company_profile(tmp_path, monkeypatch):
+    """SQLite 旧库按默认业务档案折叠到 company+region / company+SKU。"""
     import app.database as db
 
     legacy_db = tmp_path / "legacy.db"
-    legacy_url = f"sqlite:///{legacy_db.as_posix()}"
-    legacy = create_engine(legacy_url)
-    with legacy.begin() as conn:
-        # 旧 region_configs：无 category_id，且带旧索引（曾导致重建时索引名冲突）
-        conn.execute(text(
-            "CREATE TABLE region_configs (id INTEGER PRIMARY KEY AUTOINCREMENT, region_id INTEGER, "
-            "module VARCHAR(20), strategy VARCHAR(64), config_json TEXT, version INTEGER, "
-            "updated_by INTEGER, updated_at DATETIME)"
-        ))
-        conn.execute(text("CREATE INDEX ix_region_configs_region_id ON region_configs (region_id)"))
-        conn.execute(text(
-            "INSERT INTO region_configs (region_id, module, strategy, config_json, version, updated_at) "
-            "VALUES (1, 'order', 'standard_order_v1', '{}', 3, '2026-01-01 00:00:00')"
-        ))
-        # 旧 half_headcost_skus：sku 单列主键
-        conn.execute(text(
-            "CREATE TABLE half_headcost_skus (sku VARCHAR(255) PRIMARY KEY, set_type VARCHAR(64), updated_at DATETIME)"
-        ))
-        conn.execute(text("INSERT INTO half_headcost_skus (sku, set_type) VALUES ('LEGACY-SKU', '单品')"))
-        # 旧 activity_jobs：无 category_code / category_name
-        conn.execute(text(
-            "CREATE TABLE activity_jobs (id VARCHAR(64) PRIMARY KEY, owner_id INTEGER, status VARCHAR(32), "
-            "filename VARCHAR(255), output_path VARCHAR(1024), stats TEXT, progress INTEGER, message VARCHAR(255), "
-            "logs TEXT, region_code VARCHAR(16), region_name VARCHAR(80), config_version INTEGER, "
-            "config_snapshot TEXT, created_at DATETIME)"
-        ))
-        conn.execute(text(
-            "INSERT INTO activity_jobs (id, status, filename, stats, region_code, region_name, config_version, config_snapshot) "
-            "VALUES ('legacy-job', 'completed', 'legacy.xlsx', '{}', 'US', '美国区', 2, '{}')"
-        ))
-    legacy.dispose()
+    _make_category_schema_database(legacy_db)
 
-    monkeypatch.setattr(db, "engine", create_engine(legacy_url))
+    monkeypatch.setattr(db, "engine", create_engine(f"sqlite:///{legacy_db.as_posix()}"))
     db._ensure_category_schema()
-    db._ensure_category_schema()  # 幂等：二次执行不报错
+    db._ensure_category_schema()
 
     with db.engine.begin() as conn:
-        category = conn.execute(text("SELECT id, code FROM categories WHERE is_default")).first()
-        assert category is not None and category[1] == "A"
-        region = conn.execute(text("SELECT region_id, category_id, version FROM region_configs")).first()
-        assert region == (1, category[0], 3)
-        half = conn.execute(text("SELECT category_id, sku, set_type FROM half_headcost_skus")).first()
-        assert half == (category[0], "LEGACY-SKU", "单品")
-        job = conn.execute(text("SELECT category_code, category_name, filename FROM activity_jobs")).first()
-        assert job == ("A", "A品类", "legacy.xlsx")
+        profile = conn.execute(text("SELECT business_profile,inventory_profile FROM companies WHERE id=1")).first()
+        assert profile == ("set_based", "A")
+        config = conn.execute(text("SELECT company_id,region_id,module,version FROM region_configs")).first()
+        assert config == (1, 1, "order", 3)
+        headcost = conn.execute(text("SELECT company_id,sku,set_type FROM half_headcost_skus")).all()
+        assert headcost == [(1, "DUP-SKU", "单品")]
+        assert conn.execute(text("SELECT sku FROM legacy_half_headcost_skus_20261210 WHERE category_id=2")).all() == [("DUP-SKU",)]
+        assert not db.sa_inspect(conn).has_table("categories")
+        assert db.sa_inspect(conn).has_table("legacy_business_categories_20261210")
+    db.engine.dispose()
+
+
+def test_ensure_category_schema_aborts_before_collapsing_conflicting_headcost(tmp_path, monkeypatch):
+    import app.database as db
+    import pytest
+
+    legacy_db = tmp_path / "legacy-conflict.db"
+    _make_category_schema_database(legacy_db, conflicting=True)
+    monkeypatch.setattr(db, "engine", create_engine(f"sqlite:///{legacy_db.as_posix()}"))
+
+    with pytest.raises(RuntimeError, match="DUP-SKU"):
+        db._ensure_category_schema()
+
+    with db.engine.connect() as connection:
+        assert db.sa_inspect(connection).has_table("categories")
+        assert db.sa_inspect(connection).has_table("half_headcost_skus")
+        assert connection.execute(text("SELECT COUNT(*) FROM half_headcost_skus")).scalar_one() == 3
     db.engine.dispose()

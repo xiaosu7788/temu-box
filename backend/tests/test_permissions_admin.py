@@ -1,17 +1,10 @@
-"""权限面板的语义测试：模块 / 店铺二级 / 品类范围。
-
-重点守住三件事：
-1. 「未配置」和「显式全关」必须区分开（空数组 = 显式全关，不能退化成默认）；
-2. 品类 `*` = 全部品类，包含以后新增的；
-3. 批量接口能一次设完权限，且和老字段 store_access 保持同步。
-"""
+"""权限面板的语义测试：业务模块、店铺二级模块与后台权限。"""
 from fastapi.testclient import TestClient
 
 from app.database import create_user, list_users
 from app.main import app
 from app.services import permissions
 from app.services.auth import hash_password
-from app.services.categories import create_category, delete_category
 
 
 def _login(client: TestClient, username: str, password: str) -> None:
@@ -24,7 +17,7 @@ def _admin(username: str = "perm_admin") -> dict:
 
 
 def _user(username: str) -> dict:
-    return create_user(username, hash_password("pass-user-9"), status="approved", categories=["A"])
+    return create_user(username, hash_password("pass-user-9"), status="approved")
 
 
 def _row(user_id: int) -> dict:
@@ -97,37 +90,15 @@ def test_store_submodules_unconfigured_means_all():
         assert set(granted.json()["effective_store_modules"]) == set(permissions.STORE_MODULE_KEYS)
 
 
-def test_categories_wildcard_covers_new_categories():
-    """`*` = 全部品类（含以后新增），保证新建品类不用回头补勾选。"""
-    admin = _admin("perm_admin_cat")
-    target = _user("perm_cat_all")
-    create_category({"code": "PERMWILD", "name": "权限通配品类", "template_type": "no_set"})
-    try:
-        with TestClient(app) as client:
-            _login(client, admin["username"], "pass-admin-9")
-            response = client.patch(f"/api/admin/users/{target['id']}", json={"categories": ["*"]})
-            assert response.status_code == 200, response.text
-            assert response.json()["categories_all"] is True
-            assert response.json()["categories"] == []
-            assert _row(target["id"])["categories"] == [permissions.ALL_CATEGORIES]
-
-            client.post("/api/auth/logout")
-            _login(client, "perm_cat_all", "pass-user-9")
-            codes = [c["code"] for c in client.get("/api/categories").json()["items"]]
-            assert "PERMWILD" in codes and "A" in codes
-    finally:
-        delete_category("PERMWILD")
-
-
-def test_unknown_category_code_is_dropped():
-    admin = _admin("perm_admin_cat_bad")
-    target = _user("perm_cat_bad")
+def test_admin_module_grants_only_the_selected_inventory_page():
+    admin = _admin("perm_admin_inventory")
+    target = _user("perm_inventory_reader")
     with TestClient(app) as client:
         _login(client, admin["username"], "pass-admin-9")
-        response = client.patch(f"/api/admin/users/{target['id']}", json={"categories": ["A", "NOT_EXIST"]})
+        response = client.patch(f"/api/admin/users/{target['id']}", json={"admin_modules": ["inventory"]})
         assert response.status_code == 200, response.text
-        assert response.json()["categories"] == ["A"]
-
+        assert response.json()["admin_modules"] == ["inventory"]
+        assert permissions.admin_modules_of(_row(target["id"])) == ["inventory"]
 
 def test_bulk_update_sets_permissions_for_many_users():
     admin = _admin("perm_admin_bulk")
@@ -140,14 +111,12 @@ def test_bulk_update_sets_permissions_for_many_users():
             json={
                 "user_ids": [first["id"], second["id"]],
                 "modules": ["orders", "inventory"],
-                "categories": ["*"],
             },
         )
         assert response.status_code == 200, response.text
         items = response.json()["items"]
         assert {tuple(item["modules"]) for item in items} == {("orders", "inventory")}
         assert {item["store_access"] for item in items} == {False}
-        assert {item["categories_all"] for item in items} == {True}
         for item in items:
             assert permissions.modules_of(_row(item["id"])) == ["orders", "inventory"]
 
@@ -170,8 +139,6 @@ def test_admin_list_exposes_permission_snapshot():
         items = client.get("/api/admin/users").json()["items"]
         mine = next(item for item in items if item["modules_configured"] is False and item["id"] == unconfigured["id"])
         assert mine["effective_modules"] == permissions.DEFAULT_USER_MODULES
-        assert mine["categories"] == ["A"]
-        assert mine["categories_all"] is False
         assert mine["store_enabled"] is False
 
 

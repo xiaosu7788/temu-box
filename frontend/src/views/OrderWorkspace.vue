@@ -9,7 +9,7 @@ import type { TaskItem } from '../types'
 import CostRules from '../components/CostRules.vue'
 import FileUploadCard from '../components/FileUploadCard.vue'
 import CopyableText from '../components/CopyableText.vue'
-import { selectedCategoryCode as categoryCode, selectedRegionCode as regionCode } from '../regionState'
+import { selectedRegionCode as regionCode } from '../regionState'
 
 const router = useRouter()
 const salesFiles = ref<UploadUserFile[]>([])
@@ -46,9 +46,8 @@ async function submit() {
   const sales = rawFile(salesFiles.value)
   const delivery = rawFile(deliveryFiles.value)
   if (!sales || !delivery) return
-  // 提交前说清楚用的哪套配置：区域/品类选错会算出一整张废表，代价很高
   const ok = await confirmAction(
-    `即将开始计算：\n\n区域：${regionCode.value || '未选择'}\n品类：${categoryCode.value || '未选择'}\n销售订单：${sales.name}\n派送订单：${delivery.name}\n\n计算在后台执行，完成后可下载结果。`,
+    `即将开始计算：\n\n公司成本档案 · ${regionCode.value || '默认区域'}\n销售订单：${sales.name}\n派送订单：${delivery.name}\n\n计算在后台执行，完成后可下载结果。`,
     '确认开始计算',
   )
   if (!ok) return
@@ -57,7 +56,7 @@ async function submit() {
   form.append('sales', sales)
   form.append('delivery', delivery)
   try {
-    task.value = await createTask(form, regionCode.value, categoryCode.value)
+    task.value = await createTask(form, regionCode.value)
     startPolling()
   } catch (error) {
     notifyError(error)
@@ -115,7 +114,7 @@ onBeforeUnmount(() => pollTimer && window.clearInterval(pollTimer))
 </script>
 
 <template>
-  <CostRules mode="order" :region-code="regionCode" :category-code="categoryCode" />
+  <CostRules mode="order" :region-code="regionCode" />
 
   <section class="section-band">
     <div class="section-heading">
@@ -181,7 +180,6 @@ onBeforeUnmount(() => pollTimer && window.clearInterval(pollTimer))
         <h2>任务进度</h2>
         <p>
           <el-tag size="small" effect="plain">{{ task.region_name }}</el-tag>
-          <el-tag v-if="task.category_name" size="small" effect="plain" type="info">{{ task.category_name }}</el-tag>
           <CopyableText :text="task.id" tooltip="点击复制任务ID" />
         </p>
       </div>

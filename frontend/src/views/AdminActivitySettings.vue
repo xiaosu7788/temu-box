@@ -1,18 +1,14 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { useRouter } from 'vue-router'
 import { Delete, Plus, Refresh, Select } from '@element-plus/icons-vue'
-import { errorMessage, getAdminActivitySkuRules, getAdminCategories, saveAdminActivitySkuRules } from '../api'
+import { errorMessage, getAdminActivitySkuRules, saveAdminActivitySkuRules } from '../api'
 import { notifyError, notifySuccess } from '../feedback'
-import type { ActivitySetMapping, ActivitySingleRule, ActivitySkuRules, CategorySummary } from '../types'
+import type { ActivitySetMapping, ActivitySingleRule, ActivitySkuRules } from '../types'
 
 const loading = ref(false)
-const router = useRouter()
 const saving = ref(false)
 const loaded = ref(false)
 const loadError = ref('')
-const categories = ref<CategorySummary[]>([])
-const categoryCode = ref('')
 const availableSetKeywords = ref<string[]>([])
 const setKeywords = ref<string[]>([])
 const includeEmptySetKeyword = ref(false)
@@ -21,7 +17,6 @@ const singleRules = ref<ActivitySingleRule[]>([])
 const allowedPieces = ref<number[]>([])
 const supportedSetPieces = computed(() => allowedPieces.value.slice().sort((left, right) => left - right))
 const hasSetPieces = computed(() => supportedSetPieces.value.length > 0)
-const currentCategory = computed(() => categories.value.find((item) => item.code === categoryCode.value))
 const keywordOptions = computed(() => availableSetKeywords.value)
 
 const rulesValid = computed(() => {
@@ -66,12 +61,11 @@ function buildRules(): ActivitySkuRules {
 }
 
 async function load() {
-  if (!categoryCode.value) return
   loading.value = true
   loaded.value = false
   loadError.value = ''
   try {
-    applyRules(await getAdminActivitySkuRules(categoryCode.value))
+    applyRules(await getAdminActivitySkuRules())
     loaded.value = true
   } catch (error) {
     loadError.value = errorMessage(error)
@@ -84,7 +78,7 @@ async function save() {
   if (!rulesValid.value) return
   saving.value = true
   try {
-    applyRules(await saveAdminActivitySkuRules(buildRules(), categoryCode.value))
+    applyRules(await saveAdminActivitySkuRules(buildRules()))
     notifySuccess('默认SKC格式已保存')
   } catch (error) {
     notifyError(error)
@@ -103,19 +97,7 @@ function removeSetMapping(index: number) {
 
 async function bootstrap() {
   loadError.value = ''
-  try {
-    const page = await getAdminCategories()
-    categories.value = page.items
-    categoryCode.value = (categories.value.find((item) => item.is_default) || categories.value[0])?.code || ''
-    // 活动 SKC 规则按品类存：没有品类就没得配，给出去处而不是让接口报 404
-    if (!categories.value.length) {
-      loadError.value = '这家公司还没有品类。活动规则按品类维护，请先在「品类管理」新建一个品类。'
-      return
-    }
-    await load()
-  } catch (error) {
-    loadError.value = errorMessage(error)
-  }
+  await load()
 }
 
 onMounted(bootstrap)
@@ -129,11 +111,6 @@ onMounted(bootstrap)
           <div><h2>批量报活动设置</h2><p>配置用户未启用自定义格式时使用的默认SKC识别规则</p></div>
         </div>
         <div class="admin-settings-actions">
-          <el-select v-model="categoryCode" class="admin-region-select" placeholder="选择品类" @change="load">
-            <el-option v-for="category in categories" :key="category.code" :label="category.name" :value="category.code">
-              <span>{{ category.name }}</span><small style="float: right; color: var(--el-text-color-secondary); font-size: 12px;">{{ category.template_label }}</small>
-            </el-option>
-          </el-select>
           <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
           <el-button type="primary" :icon="Select" :loading="saving" :disabled="!loaded || !rulesValid" @click="save">保存默认格式</el-button>
         </div>
@@ -143,7 +120,6 @@ onMounted(bootstrap)
       <div v-else-if="loadError" class="settings-load-error">
         <p>{{ loadError }}</p>
         <div class="settings-load-error__actions">
-          <el-button v-if="!categories.length" type="primary" @click="router.push('/admin/categories')">去品类管理</el-button>
           <el-button :icon="Refresh" :loading="loading" @click="bootstrap()">重新加载</el-button>
         </div>
       </div>
@@ -177,7 +153,7 @@ onMounted(bootstrap)
             <el-empty v-else :image-size="42" description="暂无固定映射" />
           </template>
           <template v-else>
-            <el-alert type="info" :closable="false" show-icon :title="`「${currentCategory?.name || '当前品类'}」为无套装型，无需配置套装识别规则`" description="该品类所有货号将按单品规则提取货值。" />
+            <el-alert type="info" :closable="false" show-icon :title="'当前公司档案未启用套装，无需配置套装识别规则'" description="该品类所有货号将按单品规则提取货值。" />
           </template>
         </section>
 

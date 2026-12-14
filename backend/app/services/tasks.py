@@ -11,9 +11,8 @@ from pathlib import Path
 from typing import Dict, Optional
 
 from app.config import TASK_HISTORY_LIMIT, TASKS_DIR
-from app.database import delete_task_record, load_task_records, save_task_record
+from app.database import delete_task_record, load_task_records, save_task_record, get_company_inventory_profile
 from app.services import system
-from app.services.categories import default_category_id
 from app.services.regions import region_snapshot
 from app.services.half_headcost import load_entries, merge_upload
 from app.services.weight_headcost import load_entries as load_weight_entries
@@ -102,8 +101,6 @@ class TaskManager:
             "result_file": None,
             "region_code": snapshot["region"]["code"],
             "region_name": snapshot["region"]["name"],
-            "category_code": snapshot.get("category", {}).get("code", ""),
-            "category_name": snapshot.get("category", {}).get("name", ""),
             "config_version": snapshot["versions"]["order"],
             "config_snapshot": snapshot,
         }
@@ -145,31 +142,24 @@ class TaskManager:
         try:
             self._update(task_id, status="running", started_at=now_text())
             task = self._tasks[task_id]
-            snapshot0 = task.get("config_snapshot", {})
-            category0 = snapshot0.get("category", {}) or {}
-            # 公司来自创建时的快照：执行期间管理员切公司也不会串到别家公司的库存
-            company_id = snapshot0.get("company_id") or (category0 or {}).get("company_id")
-            # 按品类绑定的库存类目取价目表（未绑定 = A）
-            bound = (category0 or {}).get("inventory_category") or "A"
-            self._log(task_id, f"正在加载库存数据（{bound}类目）", 15)
+            snapshot = task.get("config_snapshot") or {}
+            # 公司来自提交时的快照：执行期间切换公司仍使用原公司数据。
+            company_id = snapshot.get("company_id") or task.get("company_id")
+            bound = get_company_inventory_profile(int(company_id)) if company_id else None
+            if not bound:
+                raise ValueError("当前公司尚未启用库存逻辑")
+            self._log(task_id, f"正在加载公司库存数据", 15)
             catalog = load_price_catalog(category=bound, log=lambda message: self._log(task_id, message, 35), company_id=company_id)
             task = self._tasks[task_id]
-            snapshot = task.get("config_snapshot", {})
-            category = snapshot.get("category", {})
-            category_id = category.get("id") or default_category_id(company_id)
             half_path = self.file_path(task_id, "half_headcost")
             if task["files"].get("half_headcost") and half_path.exists():
-                result = merge_upload(half_path, category_id, bound)
-                self._log(
-                    task_id,
-                    f"头程减半名单已合并（{bound}类目）：新增 {result['added']} 个，当前 {result['total']} 个",
-                    45,
-                )
-            half_entries = load_entries(category_id, bound)
-            weight_entries = load_weight_entries(category_id, bound)
+                result = merge_upload(half_path, company_id)
+                self._log(task_id, f"头程减半名单已合并：新增 {result['added']} 个，当前 {result['total']} 个", 45)
+            half_entries = load_entries(company_id)
+            weight_entries = load_weight_entries(company_id)
             if weight_entries:
-                self._log(task_id, f"克重计算头程名单已加载（{bound}类目）：{len(weight_entries)} 个编号", 50)
-            settings = snapshot.get("settings") or region_snapshot(task.get("region_code"), task.get("category_code"), company_id=company_id)["settings"]
+                self._log(task_id, f"克重计算头程名单已加载：{len(weight_entries)} 个编号", 50)
+            settings = snapshot.get("settings") or region_snapshot(task.get("region_code"), company_id=company_id)["settings"]
             self._log(task_id, "正在解析派送订单", 55)
             po_map = build_delivery_sku_map(
                 self.file_path(task_id, "delivery"),
@@ -266,8 +256,6 @@ class TaskManager:
             "download_ready": bool(task.get("result_file") and task.get("status") == "completed"),
             "region_code": task.get("region_code", "US"),
             "region_name": task.get("region_name", "美国区"),
-            "category_code": task.get("category_code", ""),
-            "category_name": task.get("category_name", ""),
             "config_version": task.get("config_version", 1),
         }
 

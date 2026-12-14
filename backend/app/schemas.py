@@ -7,14 +7,12 @@ from pydantic import BaseModel, Field
 
 class SkuQueryRequest(BaseModel):
     skus: List[str] = Field(default_factory=list, max_length=500)
-    inventory_category: Optional[str] = Field(default=None, max_length=16)
 
 
 class InventoryItemCreateRequest(BaseModel):
     sku: str = Field(min_length=1, max_length=255)
     price: Optional[float] = Field(default=None, ge=0, le=1000000)
     set_type: str = Field(default="单品", min_length=1, max_length=64)
-    inventory_category: Optional[str] = Field(default=None, max_length=16)
     manual_combo: bool = False
 
 
@@ -22,26 +20,10 @@ class InventoryItemUpdateRequest(BaseModel):
     sku: str = Field(min_length=1, max_length=255)
     price: Optional[float] = Field(default=None, ge=0, le=1000000)
     set_type: str = Field(default="单品", min_length=1, max_length=64)
-    inventory_category: Optional[str] = Field(default=None, max_length=16)
     manual_combo: Optional[bool] = None
 class InventoryApplyRequest(BaseModel):
     keep_skus: List[str] = Field(default_factory=list)
     skip_skus: List[str] = Field(default_factory=list)
-    inventory_category: Optional[str] = Field(default=None, max_length=16)
-
-class InventoryCategoryCreateRequest(BaseModel):
-    key: str = Field(min_length=1, max_length=16)
-    label: str = Field(min_length=1, max_length=80)
-    code_pattern: Optional[str] = Field(default=None, max_length=255)
-    price_max: float = Field(default=100, gt=0, le=1000000)
-
-
-class InventoryCategoryUpdateRequest(BaseModel):
-    label: str = Field(min_length=1, max_length=80)
-    code_pattern: Optional[str] = Field(default=None, max_length=255)
-    price_max: float = Field(gt=0, le=1000000)
-    enabled: bool = True
-    sort_order: int = Field(default=100, ge=-10000, le=10000)
 
 class SkuResult(BaseModel):
     sku: str
@@ -74,27 +56,19 @@ class HalfHeadcostEntry(BaseModel):
 class HalfHeadcostCreateRequest(BaseModel):
     sku: str = Field(min_length=1, max_length=255)
     set_type: str = Field(default="单品", min_length=1, max_length=64)
-    category_code: Optional[str] = Field(default=None, max_length=16)
-    inventory_category: Optional[str] = Field(default=None, max_length=16)
 
 
 class HalfHeadcostUpdateRequest(BaseModel):
     set_type: str = Field(default="单品", min_length=1, max_length=64)
-    category_code: Optional[str] = Field(default=None, max_length=16)
-    inventory_category: Optional[str] = Field(default=None, max_length=16)
 
 
 class WeightHeadcostCreateRequest(BaseModel):
     sku: str = Field(min_length=1, max_length=255)
     weight_g: float = Field(gt=0, le=1000000)
-    category_code: Optional[str] = Field(default=None, max_length=16)
-    inventory_category: Optional[str] = Field(default=None, max_length=16)
 
 
 class WeightHeadcostUpdateRequest(BaseModel):
     weight_g: float = Field(gt=0, le=1000000)
-    category_code: Optional[str] = Field(default=None, max_length=16)
-    inventory_category: Optional[str] = Field(default=None, max_length=16)
 
 class RegisterRequest(BaseModel):
     username: str = Field(min_length=3, max_length=80)
@@ -118,8 +92,6 @@ class AdminUserUpdateRequest(BaseModel):
     # 空列表 = 显式关掉全部（服务端写哨兵，不会退化成默认）
     modules: Optional[list[str]] = None
     store_modules: Optional[list[str]] = None
-    # 品类权限（Category.code 列表）：`["*"]` = 全部品类（含以后新增）；空列表 = 没有任何品类
-    categories: Optional[list[str]] = None
     # 后台管理权限（/admin/* 页面 key）：空列表 = 没有任何后台权限；`["*"]` = 全部可下放模块。
     # `users` / `system` 不下放，传了也会被服务端过滤掉。
     admin_modules: Optional[list[str]] = None
@@ -129,7 +101,6 @@ class AdminUserUpdateRequest(BaseModel):
 class PermissionGroupPermissions(BaseModel):
     modules: List[str] = Field(default_factory=list, max_length=100)
     store_modules: List[str] = Field(default_factory=list, max_length=100)
-    categories: List[str] = Field(default_factory=list, max_length=100)
     admin_modules: List[str] = Field(default_factory=list, max_length=100)
 
 
@@ -162,12 +133,11 @@ class AdminUserBulkUpdateRequest(BaseModel):
     # 权限三件套：语义与单用户更新一致，未传表示不动
     modules: Optional[list[str]] = None
     store_modules: Optional[list[str]] = None
-    categories: Optional[list[str]] = None
     admin_modules: Optional[list[str]] = None
 
 
 class CompanyCreateRequest(BaseModel):
-    """公司分组（数据域）。code 用作未来按公司分目录存文件，限定小写字母/数字/短横线。"""
+    """公司分组（数据域）。库存解析规则由服务端公司配置管理。"""
 
     code: str = Field(min_length=2, max_length=32, pattern=r"^[a-z0-9][a-z0-9-]*$")
     name: str = Field(min_length=1, max_length=80)
@@ -181,6 +151,11 @@ class CompanyUpdateRequest(BaseModel):
     note: Optional[str] = Field(default=None, max_length=500)
     # 设为「新账号默认归属」的公司；传 true 会自动取消其他公司的默认标记
     is_default: Optional[bool] = None
+
+
+class CompanyBusinessProfileRequest(BaseModel):
+    profile: str = Field(pattern=r"^(set_based|no_set|custom_set)$")
+    set_types: List[int] = Field(default_factory=list, max_length=12)
 
 
 class StoreLoginRequest(BaseModel):
@@ -310,24 +285,3 @@ class RegionUpdateRequest(BaseModel):
     order_strategy: str = "standard_order_v1"
     activity_strategy: str = "standard_activity_v1"
     settings: SettingsPayload
-
-
-class CategoryCreateRequest(BaseModel):
-    code: str = Field(min_length=1, max_length=16)
-    name: str = Field(min_length=1, max_length=80)
-    template_type: str = Field(default="set_based", min_length=1, max_length=20)
-    set_types: List[int] = Field(default_factory=list, max_length=12)
-    allowed_regions: Optional[List[str]] = None
-    inventory_category: Optional[str] = Field(default=None, max_length=16)
-    sort_order: int = Field(default=100, ge=-10000, le=10000)
-
-
-class CategoryUpdateRequest(BaseModel):
-    name: str = Field(min_length=1, max_length=80)
-    template_type: str = Field(min_length=1, max_length=20)
-    set_types: List[int] = Field(default_factory=list, max_length=12)
-    allowed_regions: Optional[List[str]] = None
-    enabled: bool = True
-    is_default: bool = False
-    inventory_category: Optional[str] = Field(default=None, max_length=16)
-    sort_order: int = Field(default=100, ge=-10000, le=10000)

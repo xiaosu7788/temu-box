@@ -55,47 +55,40 @@ def extract_sku_types(source: Union[Path, bytes, bytearray]) -> Dict[str, str]:
     return sku_types
 
 
-def load_entries(category_id: int, inventory_category: str = "A") -> Dict[str, str]:
-    """读取业务品类 + 库存类目的头程减半名单。
-
-    首次访问时用内置种子文件初始化一次，并用标记位记录「已初始化」，
-    避免用户把名单清空后种子被反复重新导入（删除操作被静默撤销）。
-    """
+def load_entries(company_id: int) -> Dict[str, str]:
+    """读取公司级头程减半名单；首次访问时合并内置种子一次。"""
     with _LOCK:
-        values = load_half_entries(category_id, inventory_category)
-        if inventory_category != "A" or not HALF_HEADCOST_SEED_PATH.exists():
-            return values
-        from app.services.categories import default_category_id
-        if category_id != default_category_id():
+        values = load_half_entries(company_id)
+        if not HALF_HEADCOST_SEED_PATH.exists():
             return values
         from app.database import get_flag, set_flag
-        seed_flag = f"half_headcost_seed_initialized_{category_id}_{inventory_category}"
+        seed_flag = f"half_headcost_seed_initialized_company_{int(company_id)}"
         if get_flag(seed_flag):
             return values
         seeds = extract_sku_types(HALF_HEADCOST_SEED_PATH)
         if seeds:
-            merge_half_entries(category_id, seeds, inventory_category)
-            values = load_half_entries(category_id, inventory_category)
+            merge_half_entries(company_id, seeds)
+            values = load_half_entries(company_id)
         set_flag(seed_flag)
         return values
 
 
-def merge_upload(source: Union[Path, bytes, bytearray], category_id: int, inventory_category: str = "A") -> dict:
+def merge_upload(source: Union[Path, bytes, bytearray], company_id: int) -> dict:
     incoming = extract_sku_types(source)
     if not incoming:
         raise ValueError("上传表格中未识别到 SKU")
     with _LOCK:
-        added, total = merge_half_entries(category_id, incoming, inventory_category)
+        added, total = merge_half_entries(company_id, incoming)
     return {"incoming": len(incoming), "added": added, "total": total}
 
 
-def entry_exists(sku: str, category_id: int, inventory_category: str = "A") -> bool:
-    """判断某条 SKU 是否已在指定品类 + 库存类目的头程减半名单中。"""
+def entry_exists(sku: str, company_id: int) -> bool:
+    """判断 SKU 是否已在公司头程减半名单中。"""
     with _LOCK:
-        return (sku or "").strip().upper() in load_half_entries(category_id, inventory_category)
+        return (sku or "").strip().upper() in load_half_entries(company_id)
 
 
-def save_entry(sku: str, set_type: str, category_id: int, inventory_category: str = "A") -> dict:
+def save_entry(sku: str, set_type: str, company_id: int) -> dict:
     """单条新增/覆盖头程减半名单条目，返回该条目。"""
     normalized_sku = (sku or "").strip().upper()
     normalized_type = (set_type or "").strip()
@@ -104,9 +97,9 @@ def save_entry(sku: str, set_type: str, category_id: int, inventory_category: st
     if not normalized_type:
         raise ValueError("类型不能为空")
     with _LOCK:
-        return upsert_half_entry(category_id, normalized_sku, normalized_type, inventory_category)
+        return upsert_half_entry(company_id, normalized_sku, normalized_type)
 
 
-def delete_entry(sku: str, category_id: int, inventory_category: str = "A") -> bool:
+def delete_entry(sku: str, company_id: int) -> bool:
     with _LOCK:
-        return delete_half_entry(category_id, sku, inventory_category)
+        return delete_half_entry(company_id, sku)

@@ -2,12 +2,11 @@
 /**
  * 公司管理：维护「公司分组（数据域）」与用户归属。
  *
- * 当前阶段只承载公司本身与用户绑定关系；品类 / 区域 / 库存等业务数据的按公司隔离
- * 在后续阶段接入，页面上也如实提示，避免管理员误以为现在就能隔离业务数据。
+ * 公司板块集中承载用户、业务计算档案、区域参数和库存启用状态。
  */
 import { onMounted, reactive, ref } from 'vue'
 import { Delete, Edit, Plus, Refresh } from '@element-plus/icons-vue'
-import { createCompany, deleteCompany, getCompanies, updateCompany } from '../api'
+import { createCompany, deleteCompany, getCompanies, updateCompany, updateCompanyBusinessProfile } from '../api'
 import type { Company } from '../api'
 import { confirmAction, notifyError, notifySuccess } from '../feedback'
 import AdminPageHeader from '../components/AdminPageHeader.vue'
@@ -21,6 +20,10 @@ const editing = ref<Company | null>(null)
 
 const createForm = reactive({ code: '', name: '', note: '' })
 const editForm = reactive({ code: '', name: '', status: 'active' as 'active' | 'disabled', note: '' })
+const businessProfile = reactive({ profile: 'set_based' as 'set_based' | 'no_set' | 'custom_set', setTypesText: '4,5,6,8,10,12' })
+const businessProfileSaving = ref(false)
+const businessProfileVisible = ref(false)
+const editingBusinessCompany = ref<Company | null>(null)
 
 const DEFAULT_CODE = 'default'
 
@@ -38,6 +41,37 @@ async function load() {
 function openCreate() {
   Object.assign(createForm, { code: '', name: '', note: '' })
   createVisible.value = true
+}
+
+function openBusinessProfile(company: Company) {
+  editingBusinessCompany.value = company
+  selectDefaultProfile(company)
+  businessProfileVisible.value = true
+}
+
+function selectDefaultProfile(company: Company) {
+  businessProfile.profile = company.business_profile || 'set_based'
+  businessProfile.setTypesText = (company.business_set_types || [4, 5, 6, 8, 10, 12]).join(',')
+}
+
+async function saveBusinessProfile(company: Company) {
+  const setTypes = businessProfile.profile === 'custom_set'
+    ? [...new Set(businessProfile.setTypesText.split(/[，,\s]+/).map(Number).filter((n) => Number.isInteger(n) && n >= 2 && n <= 30))]
+    : []
+  if (businessProfile.profile === 'custom_set' && !setTypes.length) {
+    notifyError(new Error('请输入至少一个 2–30 的套装件数档位'))
+    return
+  }
+  businessProfileSaving.value = true
+  try {
+    await updateCompanyBusinessProfile(businessProfile.profile, setTypes, company.id)
+    notifySuccess(`已更新「${company.name}」业务档案`)
+    await load()
+  } catch (error) {
+    notifyError(error)
+  } finally {
+    businessProfileSaving.value = false
+  }
 }
 
 async function submitCreate() {
@@ -115,11 +149,12 @@ function dataText(company: Company): string {
   const summary = company.data_summary
   if (!summary) return ''
   const parts: string[] = []
-  if (summary.categories) parts.push(`${summary.categories} 个品类`)
   if (summary.regions) parts.push(`${summary.regions} 个区域`)
   if (summary.inventory_items) parts.push(`${summary.inventory_items} 条库存`)
   if (summary.tasks) parts.push(`${summary.tasks} 个任务`)
   if (summary.activity_jobs) parts.push(`${summary.activity_jobs} 个活动任务`)
+  if (summary.half_headcost) parts.push(`${summary.half_headcost} 条头程减半名单`)
+  if (summary.weight_headcost) parts.push(`${summary.weight_headcost} 条克重头程名单`)
   return parts.join('、')
 }
 
@@ -191,8 +226,8 @@ onMounted(load)
         type="info"
         :closable="false"
         show-icon
-        title="业务配置不需要单独「绑定」：它属于创建时所在的公司"
-        description="切到某家公司的视角后，在「品类管理 / 区域设置 / 成本参数 / 活动设置 / 库存管理」里新建的东西就属于这家公司；列表也只显示这家公司的。切换视角用顶栏左上角（面包屑旁）的公司按钮。"
+        title="业务数据按公司统一管理"
+        description="订单、活动、成本参数、头程名单和库存数据均归属公司；切换公司后只编辑当前公司的数据。壹珅库存流程保持待启用状态。"
         style="margin-bottom: 16px"
       />
 
@@ -224,6 +259,7 @@ onMounted(load)
         <el-table-column label="操作" width="240" align="right">
           <template #default="scope">
             <div class="admin-row-actions">
+              <el-button link type="primary" :icon="Edit" @click="openBusinessProfile(scope.row)">业务档案</el-button>
               <el-button link type="primary" :icon="Edit" @click="openEdit(scope.row)">编辑</el-button>
               <el-tooltip
                 :disabled="!scope.row.is_default"
@@ -279,12 +315,32 @@ onMounted(load)
 
       <p class="company-hint">
         <strong>默认</strong>：新注册的账号自动归到这家公司，随时可以点「设为默认」换到别家。<br />
-        <strong>有业务数据的公司不能停用或删除</strong>：那样会让已有的品类、库存、任务失去归属。
+        <strong>有业务数据的公司不能停用或删除</strong>：那样会让已有的库存、任务失去归属。
         把数据清空（或迁到别家）后即可操作。<br />
-        业务配置不需要单独绑定——切到某家公司视角后新建的品类/区域/成本参数就属于那家公司。
+        订单与活动业务结构按公司保存，成本参数按公司和区域保存；尚未接入库存的公司保持库存功能关闭。
         换绑用户请到 <router-link to="/admin/users">用户管理</router-link>。
       </p>
     </section>
+
+    <el-dialog v-model="businessProfileVisible" :title="`业务档案 · ${editingBusinessCompany?.name || ''}`" width="min(520px, calc(100vw - 32px))" :close-on-click-modal="false">
+      <el-form label-position="top">
+        <el-form-item label="档案类型">
+          <el-select v-model="businessProfile.profile" style="width: 100%">
+            <el-option label="套装型（完整套装档位）" value="set_based" />
+            <el-option label="无套装（仅单品）" value="no_set" />
+            <el-option label="自定义套装档位" value="custom_set" />
+          </el-select>
+        </el-form-item>
+        <el-form-item v-if="businessProfile.profile === 'custom_set'" label="套装件数">
+          <el-input v-model="businessProfile.setTypesText" placeholder="例如：4, 6, 8" />
+          <div class="company-code-hint">输入 2–30 的件数，用逗号分隔。</div>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="businessProfileVisible = false">取消</el-button>
+        <el-button type="primary" :loading="businessProfileSaving" @click="editingBusinessCompany && saveBusinessProfile(editingBusinessCompany)">保存业务档案</el-button>
+      </template>
+    </el-dialog>
 
     <el-dialog v-model="createVisible" title="新建公司" width="min(520px, calc(100vw - 32px))" :close-on-click-modal="false">
       <el-form label-position="top">

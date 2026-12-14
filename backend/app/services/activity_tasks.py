@@ -146,7 +146,7 @@ class ActivityTaskManager:
     def public(job: dict | None) -> dict | None:
         if not job:
             return None
-        return {key: job.get(key) for key in ("id", "status", "progress", "message", "filename", "created_at", "stats", "logs", "output_path", "region_code", "region_name", "category_code", "category_name", "config_version")} | {"download_ready": job.get("status") == "completed" and bool(job.get("output_path"))}
+        return {key: job.get(key) for key in ("id", "status", "progress", "message", "filename", "created_at", "stats", "logs", "output_path", "region_code", "region_name", "config_version")} | {"download_ready": job.get("status") == "completed" and bool(job.get("output_path"))}
 
     def result_path(self, job_id: str, owner_id: Optional[int]) -> Path | None:
         job = self.get(job_id, owner_id)

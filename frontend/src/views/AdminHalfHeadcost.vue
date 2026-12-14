@@ -1,18 +1,12 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
+import { onMounted, ref } from 'vue'
 import { Delete, Edit, Plus, Search, Upload } from '@element-plus/icons-vue'
 import type { UploadFile } from 'element-plus'
-import { createHalfHeadcost, deleteHalfHeadcost, getCategories, getHalfHeadcost, importHalfHeadcost, updateHalfHeadcost } from '../api'
+import { createHalfHeadcost, deleteHalfHeadcost, getHalfHeadcost, importHalfHeadcost, updateHalfHeadcost } from '../api'
 import { confirmAction, notifyError, notifySuccess } from '../feedback'
-import type { CategorySummary, HalfHeadcostItem } from '../types'
+import type { HalfHeadcostItem } from '../types'
 
-// 作为「库存管理」页的标签内容使用。
-// 库存类目由页面顶部的切换器统一控制（父级传入），此处不再单独提供选择器。
-const props = defineProps<{ inventoryCategory: string }>()
-
-const businessCategories = ref<CategorySummary[]>([])
-// 由库存类目反查对应品类：顶部的切换器因此可以完整控制本名单
-const categoryCode = ref('')
+// 公司级 SKU 名单。
 
 const query = ref('')
 const items = ref<HalfHeadcostItem[]>([])
@@ -28,24 +22,10 @@ const formMode = ref<'create' | 'edit'>('create')
 const editingSku = ref('')
 const form = ref({ sku: '', set_type: '单品' })
 
-function resolveCategoryCode() {
-  const match = businessCategories.value.find((item) => (item.inventory_category || 'A') === props.inventoryCategory)
-  categoryCode.value = match?.code || ''
-}
-
-async function loadBusinessCategories() {
-  try {
-    businessCategories.value = await getCategories()
-  } catch {
-    businessCategories.value = []
-  }
-  resolveCategoryCode()
-}
-
 async function load() {
   loading.value = true
   try {
-    const data = await getHalfHeadcost(query.value, page.value, pageSize, categoryCode.value || undefined, props.inventoryCategory)
+    const data = await getHalfHeadcost(query.value, page.value, pageSize)
     items.value = data.items
     total.value = data.total
   } catch (error) {
@@ -94,7 +74,7 @@ async function saveEntry() {
     }
     saving.value = true
     try {
-      const data = await createHalfHeadcost({ sku, set_type: setType, category_code: categoryCode.value || undefined, inventory_category: props.inventoryCategory })
+      const data = await createHalfHeadcost({ sku, set_type: setType })
       notifySuccess(data.message || '头程减半名单已添加')
       dialogVisible.value = false
       page.value = 1
@@ -109,7 +89,7 @@ async function saveEntry() {
   if (!editingSku.value) return
   saving.value = true
   try {
-    const data = await updateHalfHeadcost(editingSku.value, { set_type: setType, category_code: categoryCode.value || undefined, inventory_category: props.inventoryCategory })
+    const data = await updateHalfHeadcost(editingSku.value, { set_type: setType })
     notifySuccess(data.message || '头程减半名单已更新')
     dialogVisible.value = false
     editingSku.value = ''
@@ -125,7 +105,7 @@ async function handleImportFile(file: UploadFile) {
   if (!file.raw) return
   uploading.value = true
   try {
-    const result = await importHalfHeadcost(file.raw, categoryCode.value || undefined, props.inventoryCategory)
+    const result = await importHalfHeadcost(file.raw)
     notifySuccess(`提取 ${result.incoming} 个，新增 ${result.added} 个，当前共 ${result.total} 个`)
     page.value = 1
     await load()
@@ -139,7 +119,7 @@ async function handleImportFile(file: UploadFile) {
 async function remove(item: HalfHeadcostItem) {
   if (!await confirmAction(`从头程减半名单删除 ${item.sku}？`, '确认删除')) return
   try {
-    await deleteHalfHeadcost(item.sku, categoryCode.value || undefined, props.inventoryCategory)
+    await deleteHalfHeadcost(item.sku)
     notifySuccess('已删除')
     await load()
   } catch (error) {
@@ -147,16 +127,7 @@ async function remove(item: HalfHeadcostItem) {
   }
 }
 
-watch(() => props.inventoryCategory, () => {
-  resolveCategoryCode()
-  page.value = 1
-  void load()
-})
-
-onMounted(async () => {
-  await loadBusinessCategories()
-  void load()
-})
+onMounted(() => { void load() })
 
 defineExpose({ reload })
 </script>
@@ -188,7 +159,7 @@ defineExpose({ reload })
       <div class="subpage-title">
         <div>
           <h2>头程减半名单</h2>
-          <p>共 {{ total }} 个 SKU（{{ inventoryCategory }} 类目），支持导入合并、单条添加与编辑</p>
+          <p>共 {{ total }} 个 SKU，支持导入合并、单条添加与编辑</p>
         </div>
       </div>
     </div>

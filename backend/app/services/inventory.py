@@ -44,7 +44,6 @@ SET_NUM_MAP = {
 
 EXTRACTION_PROFILES: Dict[str, dict] = {
     "A": {
-        "label": "A类目",
         "code_pattern": r"MB131-[A-Za-z0-9]+",
         "sheet_rules": {
             "Sheet1": {3: 6, 10: 8},
@@ -74,7 +73,6 @@ EXTRACTION_PROFILES: Dict[str, dict] = {
         "price_max": 100.0,
     },
     "B": {
-        "label": "B类目",
         # B 表格式待实际样表确定后细化；先用通用编码模式
         "code_pattern": r"[A-Z]{2,6}-[A-Za-z0-9]+",
         # 空映射 = 自动探测模式：扫描所有 sheet，SKU 列为含编码文本的列，价格列在其右侧就近查找
@@ -84,54 +82,18 @@ EXTRACTION_PROFILES: Dict[str, dict] = {
     },
 }
 
-# 兼容旧引用：A 类目的列映射与优先级
+# 兼容旧引用：固定列映射解析器的列映射与优先级
 SHEET_RULES = EXTRACTION_PROFILES["A"]["sheet_rules"]
 PRIORITY = EXTRACTION_PROFILES["A"]["priority"]
 CODE_RE = re.compile(EXTRACTION_PROFILES["A"]["code_pattern"])
 
 
 def resolve_profile(category: Optional[str]) -> dict:
-    """按类目代号取提取配置。
-
-    未注册（或已停用/已删除）的类目**直接报错**，不再静默回退到 A：
-    回退会让「向不存在的类目上传库存表」变成「覆盖 A 类目的库存表」，
-    也会让读操作拿到 A 的价格而不报错，属于静默数据损坏。
-    """
+    """公司当前唯一库存解析档案；保留 A/B 的解析器实现但不再按用户请求切换。"""
     requested = (category or "A").strip().upper()
-    key = requested
-    profile = dict(EXTRACTION_PROFILES.get(key, EXTRACTION_PROFILES["B"]))
-    definition = None
-    try:
-        from app.database import get_inventory_category_defs
-        definition = get_inventory_category_defs().get(key)
-    except Exception:
-        pass
-    if key not in EXTRACTION_PROFILES and definition is None:
-        raise ValueError(f"库存类目不存在或已停用：{requested}")
-    if key not in EXTRACTION_PROFILES:
-        profile["label"] = definition.get("label", f"{key}类目")
-        profile["sheet_rules"] = {}
-        profile["priority"] = []
-    if definition:
-        profile.update({k: definition[k] for k in ("label", "code_pattern", "price_max") if definition.get(k) is not None})
-    return {"key": key, **profile}
-
-
-def inventory_categories() -> List[dict]:
-    """库存类目列表（供前端选择器）：内置 + 数据库定义。"""
-    items: List[dict] = []
-    seen = set()
-    try:
-        from app.database import get_inventory_category_defs
-        for key, definition in get_inventory_category_defs().items():
-            items.append({"key": key, **definition})
-            seen.add(key)
-    except Exception:
-        pass
-    for key, profile in EXTRACTION_PROFILES.items():
-        if key not in seen:
-            items.append({"key": key, "label": profile["label"], "mode": "mapped" if key == "A" else "auto"})
-    return items
+    if requested not in EXTRACTION_PROFILES:
+        raise ValueError(f"库存解析档案尚未实现：{requested}")
+    return {"key": requested, **dict(EXTRACTION_PROFILES[requested])}
 
 
 def company_files_dir(company_id: Optional[int]) -> Optional[Path]:
@@ -364,7 +326,7 @@ def build_price_catalog(source: WorkbookInput, log: LogFn = None, category: Opti
     candidates: Dict[str, list] = {}
     try:
         if sheet_rules:
-            # 固定列映射模式（A 类目既有逻辑）
+            # 固定列映射模式
             for priority, wanted_name in enumerate(priority_names):
                 actual_name = locate_sheet(wanted_name)
                 if not actual_name:
@@ -418,7 +380,7 @@ def build_price_catalog(source: WorkbookInput, log: LogFn = None, category: Opti
                                 "priority": priority,
                             })
         else:
-            # 自动探测模式（B 类目等未配置列映射的类目）
+            # 自动探测模式（未配置列映射的解析方式）
             for priority, sheet_name in enumerate(wb.sheetnames):
                 if sheet_name.startswith("WpsReserved"):
                     continue
@@ -433,7 +395,7 @@ def build_price_catalog(source: WorkbookInput, log: LogFn = None, category: Opti
             key=lambda item: (item["price"], item["priority"]),
         )
         catalog[sku].pop("priority", None)
-    _log(log, f"[{profile['label']}] 库存扫描完成，共提取 {len(catalog)} 个 SKU，重复 SKU 取最低货值。")
+    _log(log, f"公司库存扫描完成，共提取 {len(catalog)} 个 SKU，重复 SKU 取最低货值。")
     return catalog
 
 
@@ -463,18 +425,18 @@ def load_price_catalog(path: Optional[Path] = None, log: LogFn = None, category:
     if not inventory_path.exists():
         catalog = get_inventory_catalog(key, company_id) if path is None else {}
         if catalog:
-            _log(log, f"[{key}类目] 库存原始表暂不可用，使用数据库库存数据，共 {len(catalog)} 个 SKU。")
+            _log(log, f"库存原始表暂不可用，使用数据库库存数据，共 {len(catalog)} 个 SKU。")
             return catalog
-        # A 类目沿用历史行为（表不存在报错）；其他类目首次使用时返回空
+        # 默认解析方式沿用历史行为（表不存在时报错）；其他方式首次使用时返回空
         if key == "A":
             raise FileNotFoundError(f"库存统计表不存在：{inventory_path}")
-        _log(log, f"[{key}类目] 库存表尚未上传，返回空库存。")
+        _log(log, f"库存表尚未上传，返回空库存。")
         return {}
     signature = inventory_signature(inventory_path)
     with _CACHE_LOCK:
         if path is None and inventory_signature_matches(signature, key, company_id):
             catalog = get_inventory_catalog(key, company_id)
-            _log(log, f"[{key}类目] 使用数据库库存数据，共 {len(catalog)} 个 SKU。")
+            _log(log, f"使用数据库库存数据，共 {len(catalog)} 个 SKU。")
             return catalog
         try:
             with cache_path.open("r", encoding="utf-8") as handle:
@@ -483,13 +445,13 @@ def load_price_catalog(path: Optional[Path] = None, log: LogFn = None, category:
                 catalog = cached.get("catalog", {})
                 if path is None and catalog:
                     save_inventory_catalog(signature, catalog, key, company_id)
-                _log(log, f"[{key}类目] 使用库存缓存，共 {len(catalog)} 个 SKU。")
+                _log(log, f"使用库存缓存，共 {len(catalog)} 个 SKU。")
                 return catalog
         except (FileNotFoundError, json.JSONDecodeError, OSError, TypeError):
             pass
 
         started = time.time()
-        _log(log, f"[{key}类目] 库存缓存无效，正在重新扫描库存统计表...")
+        _log(log, f"库存缓存无效，正在重新扫描库存统计表...")
         catalog = build_price_catalog(inventory_path, log, key)
         if path is None:
             save_inventory_catalog(signature, catalog, key, company_id)
@@ -503,7 +465,7 @@ def load_price_catalog(path: Optional[Path] = None, log: LogFn = None, category:
         with temp_path.open("w", encoding="utf-8") as handle:
             json.dump(payload, handle, ensure_ascii=False)
         os.replace(temp_path, cache_path)
-        _log(log, f"[{key}类目] 库存缓存已更新，耗时 {time.time() - started:.1f} 秒。")
+        _log(log, f"库存缓存已更新，耗时 {time.time() - started:.1f} 秒。")
         return catalog
 
 
@@ -513,8 +475,6 @@ def inventory_status(category: Optional[str] = "A", company_id: Optional[int] = 
     cache_path = price_cache_path_for(key, company_id)
     metadata = current_inventory_metadata(key, company_id)
     status = {
-        "inventory_category": key,
-        "path": str(inventory_path),
         "exists": inventory_path.exists(),
         "cache_exists": cache_path.exists(),
         "legacy_cache_valid": False,
@@ -543,7 +503,7 @@ def inventory_status(category: Optional[str] = "A", company_id: Optional[int] = 
     return status
 
 def _pending_paths(category: str, company_id: Optional[int] = None) -> Tuple[Path, Path]:
-    """按类目返回 (暂存 Excel, 暂存解析结果 JSON) 路径。"""
+    """按解析格式返回 (暂存 Excel, 暂存解析结果 JSON) 路径。"""
     key = resolve_profile(category)["key"]
     base = company_files_dir(company_id)
     if base is not None:
@@ -558,7 +518,7 @@ def _pending_paths(category: str, company_id: Optional[int] = None) -> Tuple[Pat
 
 
 def _state_key(category: str, company_id: Optional[int]) -> str:
-    """待确认状态的内存键：公司 + 类目，避免两家公司互相覆盖暂存预览。"""
+    """待确认状态的内存键：公司 + 解析格式，避免两家公司互相覆盖暂存预览。"""
     return f"{company_id}:{category}" if company_id is not None else category
 
 
@@ -595,7 +555,6 @@ def _pending_payload(catalog: dict, diff: dict, category: str) -> dict:
         "uploaded_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "sku_count": len(catalog),
         "diff": diff,
-        "inventory_category": category,
     }
 
 

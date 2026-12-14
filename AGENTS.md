@@ -22,7 +22,7 @@ temu-box/
 │   │   ├── config.py        # 全部环境变量与路径配置（API_HOST/PORT、TEMUBOX_DATA_DIR、DATABASE_URL…）
 │   │   ├── database.py      # SQLAlchemy 模型、CRUD、DEFAULT_SETTINGS、迁移兼容逻辑
 │   │   ├── schemas.py       # Pydantic 请求/响应模型
-│   │   └── services/        # 领域逻辑：orders、inventory、activity、categories、regions、
+│   │   └── services/        # 领域逻辑：orders、inventory、activity、business_profiles、regions、
 │   │                        #   settings、tasks、taskpool、auth、audit、cleanup、monitoring…
 │   ├── migrations/          # Alembic 迁移
 │   └── tests/               # pytest（conftest.py 强制用临时数据目录）
@@ -30,7 +30,7 @@ temu-box/
 │   └── src/
 │       ├── api.ts           # 所有后端调用的 axios 封装（http / uploadHttp）
 │       ├── types.ts         # 前后端共享的 TS 类型
-│       ├── regionState.ts   # 全局区域/品类选择状态
+│       ├── regionState.ts   # 全局区域选择状态
 │       ├── router.ts        # 路由（含 /admin 后台）
 │       └── views/           # 页面；components/ 通用组件
 ├── scripts/                 # dev.ps1、dev-backend-local.ps1、dev-frontend-local.ps1、dev-bridge-local.ps1、
@@ -71,8 +71,8 @@ npx vue-tsc -b --force
   `sqlite:///data/temubox.db`）、`AUTH_SECRET`、`ADMIN_USERNAME/ADMIN_PASSWORD`、`API_PORT`(8089)。
 - 关键路径：`data/inventories/库存统计表.xlsx`、`data/price_cache.json`、`data/half_headcost_skus.json`、
   `data/tasks/`、`data/activities/`、`data/logs/`。
-- 应用设置存 `app_settings` 表：`activity`（成本参数 + `default_skc_rules`）、`order`、`system`、
-  `activity_skc_rules:<品类代码>`（品类级 SKC 识别规则，如 `activity_skc_rules:A`）。
+- 公司业务档案（套装结构与 SKC 规则范围）存 `companies.business_profile/business_set_types`；区域成本参数存
+  `region_configs(company_id, region_id, module)`；公司级 SKC 默认规则存 `app_settings` 的 `activity_skc_rules`。
 - `.env`、`data/*.db`、`data/*.xlsx`、`data/pending_inventory_catalog*.json` 等均已被 `.gitignore` 排除，
   提交时不得包含。
 
@@ -117,14 +117,16 @@ npx vue-tsc -b --force
 - 订单成本（`services/orders.py`）：货值 + 头程 + 操作费 + 续件费 + 尾程 - 运费补贴；头程减半名单命中时头程
   按 50%。**克重计算头程名单命中时，头程改用「克重 × 0.017」**（`services/weight_headcost.py`），不再按成本
   参数里的头程取值；两份名单同时命中时先取克重头程、再按减半规则 × 50%。
-- 库存（`services/inventory.py`）：Excel 上传 → 解析 → 缓存（`price_cache.json`）→ SKU 查询；品类映射
-  （A 映射式 / 其他自动式）。
+- 公司业务档案（`services/business_profiles.py`）：公司统一决定订单/活动套装结构；区域成本设置按
+  `(company_id, region_id, module)` 保存；公司级 SKC 规则存 `activity_skc_rules`。
+- 库存（`services/inventory.py`）：Excel 上传 → 服务端公司级解析 profile（A/B 保留为内部格式实现）→ 缓存 → SKU 查询；
+  profile 不经公司管理 API、库存状态 API 或用户界面暴露；头程减半/克重名单按公司默认业务档案迁移，冲突值须先解决。
 - 任务（`services/taskpool.py` + `services/tasks.py` / `activity_tasks.py`）：提交入队 → 后台线程执行 →
   结果落 `data/`，任务记录在库。
-- 权限（`services/permissions.py`）：一级模块 + 店铺二级（`users.modules` / `users.store_modules`）+ 品类范围
-  （`users.categories`）+ **后台管理权限**（`users.admin_modules`）。**三种状态必须分清**：未配置 `[]` = 按默认策略（除店铺外全开，兼容老用户）；
+- 权限（`services/permissions.py`）：一级模块 + 店铺二级（`users.modules` / `users.store_modules`）+
+  **后台管理权限**（`users.admin_modules`）。**三种状态必须分清**：未配置 `[]` = 按默认策略（除店铺外全开，兼容老用户）；
   显式全关 = 哨兵 `["none"]`；正常 key 列表。写入一律走 `modules_for_storage` / `store_modules_for_storage`
-  （空列表 → 哨兵），API 调用方不需要知道哨兵。品类 `["*"]` = 全部品类（含以后新增）。
+  （空列表 → 哨兵），API 调用方不需要知道哨兵。业务数据访问边界由 `company_id` 决定。
   后台权限是**独立的第四条线**：`admin_modules` 空 = 没有任何后台权限（**没有默认值兜底**），
   `["*"]` = 全部可下放模块，`users` / `system` 由 `ADMIN_ONLY_KEYS` 永久排除（防止借后台提权）。
   接口判定走 `auth.admin_access` → `permissions.resolve_admin_module(path)`，**新增 `/api/admin/*` 路由
@@ -203,9 +205,7 @@ npx vue-tsc -b --force
     - `categoryHints()`：新建页顶部「常用推荐」5 条。
     - `categoryChildren(parentCatId)` 逐级树（`parentCatId=0` 取一级，`isLeaf` 才是可选类目）；
       `categoryPath(catIds)` 反查中文层级名。
-      前端组件 `TemuCategoryPicker.vue`（搜索默认走 `searchCategories` + 常用推荐兜底）——
-      **注意与项目内的业务品类 `CategoryPicker.vue` 是两个东西**，后者是 A/B/C 品类选择器，
-      曾被误覆盖过一次（`git checkout` 恢复）。
+      前端组件 `TemuCategoryPicker.vue` 是 Temu 平台商品类目选择器；项目不再有业务品类选择器。
   - **配置驱动创建**（v1.1.5~v1.1.7，**建品成功率的关键**）：
     `createProduct` 内部并行拉 模板 + `categoryConfig` + 环境，先跑 `validateByConfig`，
     不通过就直接返回 `stage='validate'` + `errors[]`（不发任何请求）。

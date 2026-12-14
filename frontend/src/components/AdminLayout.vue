@@ -15,7 +15,6 @@ import {
   ArrowRight,
   Box,
   Clock,
-  Goods,
   Location,
   Menu as MenuIcon,
   Monitor,
@@ -82,7 +81,6 @@ const navGroups: NavGroup[] = [
     icon: SetUp,
     children: [
       { path: '/admin/regions', label: '区域设置', icon: Location, keywords: '站点 国家 币种', module: 'regions' },
-      { path: '/admin/categories', label: '品类管理', icon: Goods, keywords: 'A B C SKC 模板', module: 'categories' },
       { path: '/admin/settings', label: '成本参数', icon: SetUp, keywords: '头程 操作费 利润', module: 'settings' },
       { path: '/admin/activity-settings', label: '活动设置', icon: PriceTag, keywords: '报名 SKC 规则', module: 'activity' },
       { path: '/admin/inventory', label: '库存管理', icon: Box, keywords: '库存表 上传 明细', module: 'inventory' },

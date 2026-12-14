@@ -9,7 +9,7 @@ import type { ActivityIdProfitRule, ActivityIdType, ActivitySetMapping, Activity
 import CostRules from '../components/CostRules.vue'
 import FileUploadCard from '../components/FileUploadCard.vue'
 import CopyableText from '../components/CopyableText.vue'
-import { selectedCategoryCode as categoryCode, selectedRegionCode as regionCode } from '../regionState'
+import { selectedRegionCode as regionCode } from '../regionState'
 
 const files = ref<UploadUserFile[]>([])
 const task = ref<ActivityTaskItem | null>(null)
@@ -114,7 +114,7 @@ const appliedSingleRule = computed(() => {
   if (!rules?.length) return '未配置'
   return rules.map((rule, index) => (rules.length > 1 ? `${index + 1}. ${describeSingleRule(rule)}` : describeSingleRule(rule))).join('；')
 })
-const canPreview = computed(() => !!regionCode.value && !!categoryCode.value && files.value.length === 1 && !!files.value[0]?.raw && ((useCustomSkuRules.value && skuRulesConfigured.value) || idProfitRulesValid.value))
+const canPreview = computed(() => !!regionCode.value && files.value.length === 1 && !!files.value[0]?.raw && ((useCustomSkuRules.value && skuRulesConfigured.value) || idProfitRulesValid.value))
 const previewItems = computed(() => skuPreview.value?.items || [])
 // 兼容旧后端：缺少 total_items 时回落到当前页条数，避免分页器异常
 const previewTotal = computed(() => skuPreview.value?.total_items ?? skuPreview.value?.items?.length ?? 0)
@@ -162,7 +162,7 @@ const dropSelectionHint = computed(() => {
   if (dropUnrecognizedSkcs.value.length) return `仅删除预览中勾选的 ${dropUnrecognizedSkcs.value.length} 项`
   return '无法识别的 SKC 行将原样保留'
 })
-const canSubmit = computed(() => !!regionCode.value && !!categoryCode.value && files.value.length === 1 && !!files.value[0]?.raw && (!useCustomSkuRules.value || skuRulesConfigured.value) && (!useCustomIdProfitRules.value || idProfitRulesValid.value))
+const canSubmit = computed(() => !!regionCode.value && files.value.length === 1 && !!files.value[0]?.raw && (!useCustomSkuRules.value || skuRulesConfigured.value) && (!useCustomIdProfitRules.value || idProfitRulesValid.value))
 const isActiveTask = computed(() => !!task.value && (task.value.status === 'queued' || task.value.status === 'running'))
 const hasTaskStats = computed(() => task.value?.stats?.processed_rows !== undefined)
 const showLogs = ref(true)
@@ -437,7 +437,6 @@ async function fetchPreview(page = previewPage.value) {
       useCustomSkuRules.value ? appliedSkuRules.value : undefined,
       regionCode.value,
       useCustomIdProfitRules.value ? idProfitRules.value : undefined,
-      categoryCode.value,
       { page, pageSize: previewPageSize.value, resultFilter: previewFilter.value || null },
     )
     if (requestId !== previewRequestId) return false  // 已有更新的请求，丢弃过期响应
@@ -600,7 +599,6 @@ async function submit() {
       useCustomUplift.value ? customUpliftLimit.value : undefined,
       useCustomSkuRules.value ? appliedSkuRules.value : undefined,
       useCustomIdProfitRules.value ? idProfitRules.value : undefined,
-      categoryCode.value,
       {
         // 默认「删除全部」；取消后只删勾选到的 SKC，全不勾 = 行原样保留
         skcs: dropAllUnrecognized.value ? undefined : [...dropUnrecognizedSkcs.value],
@@ -634,10 +632,10 @@ function reset() {
   resetUnrecognizedSelection()
 }
 
-async function loadRegionDefaults(code: string, category?: string) {
+async function loadRegionDefaults(code: string) {
   if (!code) return
   try {
-    const settings = await getSettings(code, category)
+    const settings = await getSettings(code)
     defaultUpliftLimit.value = settings.activity.uplift_limit
     customUpliftLimit.value = settings.activity.uplift_limit
     defaultSkuRules.value = {
@@ -654,20 +652,20 @@ async function loadRegionDefaults(code: string, category?: string) {
 
 async function bootstrap() {
   try {
-    await Promise.all([loadActiveTask(), loadRegionDefaults(regionCode.value, categoryCode.value)])
+    await Promise.all([loadActiveTask(), loadRegionDefaults(regionCode.value)])
   } catch (error) {
     notifyError(error)
   }
 }
 
-watch([regionCode, categoryCode], ([code, category]) => { void loadRegionDefaults(code, category) })
+watch(regionCode, (code) => { void loadRegionDefaults(code) })
 onMounted(bootstrap)
 onActivated(() => { void loadActiveTask() })
 onBeforeUnmount(stopPolling)
 </script>
 
 <template>
-  <CostRules mode="activity" :region-code="regionCode" :category-code="categoryCode" />
+  <CostRules mode="activity" :region-code="regionCode" />
 
   <section class="section-band activity-upload-panel">
     <div class="section-heading">
@@ -1036,7 +1034,6 @@ onBeforeUnmount(stopPolling)
         <h2>任务进度</h2>
         <p>
           <el-tag size="small" effect="plain">{{ task.region_name }}</el-tag>
-          <el-tag v-if="task.category_name" size="small" effect="plain" type="info">{{ task.category_name }}</el-tag>
           <span class="mono">{{ task.filename }}</span>
           <CopyableText :text="task.id" tooltip="点击复制任务ID" />
         </p>

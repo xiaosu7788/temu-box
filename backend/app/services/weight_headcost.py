@@ -114,35 +114,35 @@ def extract_weight_entries(source: Union[bytes, bytearray, str]) -> Dict[str, fl
     return entries
 
 
-def merge_upload(source: Union[bytes, bytearray, str], category_id: int, inventory_category: str = "A") -> dict:
+def merge_upload(source: Union[bytes, bytearray, str], company_id: int) -> dict:
     incoming = extract_weight_entries(source)
     if not incoming:
         raise ValueError("上传表格中未识别到编号与克重，请确认表头包含「克重」且有对应编号列")
     with _LOCK:
-        added, total = merge_weight_entries(category_id, incoming, inventory_category)
+        added, total = merge_weight_entries(company_id, incoming)
     return {"incoming": len(incoming), "added": added, "total": total, "updated": len(incoming) - added}
 
 
-def load_entries(category_id: int, inventory_category: str = "A") -> Dict[str, float]:
+def load_entries(company_id: int) -> Dict[str, float]:
     with _LOCK:
-        return load_weight_entries(category_id, inventory_category)
+        return load_weight_entries(company_id)
 
 
-def entry_exists(sku: str, category_id: int, inventory_category: str = "A") -> bool:
+def entry_exists(sku: str, company_id: int) -> bool:
     with _LOCK:
-        return _text(sku).upper() in load_weight_entries(category_id, inventory_category)
+        return _text(sku).upper() in load_weight_entries(company_id)
 
 
-def save_entry(sku: str, weight_g: float, category_id: int, inventory_category: str = "A") -> dict:
+def save_entry(sku: str, weight_g: float, company_id: int) -> dict:
     normalized = _text(sku).upper()
     if not normalized:
         raise ValueError("编号不能为空")
     if weight_g is None or float(weight_g) <= 0:
         raise ValueError("克重必须大于 0")
     with _LOCK:
-        return upsert_weight_entry(category_id, normalized, float(weight_g), inventory_category)
+        return upsert_weight_entry(company_id, normalized, float(weight_g))
 
 
-def delete_entry(sku: str, category_id: int, inventory_category: str = "A") -> bool:
+def delete_entry(sku: str, company_id: int) -> bool:
     with _LOCK:
-        return delete_weight_entry(category_id, sku, inventory_category)
+        return delete_weight_entry(company_id, sku)

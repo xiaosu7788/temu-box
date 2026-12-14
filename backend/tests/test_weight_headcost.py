@@ -6,7 +6,6 @@ from openpyxl import Workbook
 from app.main import app
 from app.database import create_user, load_weight_entries
 from app.services.auth import hash_password
-from app.services.categories import default_category_id
 from app.services.orders import calc_order_cost
 from app.services.weight_headcost import delete_entry, extract_weight_entries, headcost_for_weight, save_entry
 
@@ -64,25 +63,26 @@ def test_order_cost_uses_weight_headcost_and_half_discount():
 
 
 def test_weight_headcost_upsert_and_delete_round_trip():
-    category_id = default_category_id()
+    from app.database import ensure_default_company
 
-    saved = save_entry("mb131-w-up", 88.5, category_id, "A")
+    company_id = ensure_default_company()
+    saved = save_entry("mb131-w-up", 88.5, company_id)
     assert saved["sku"] == "MB131-W-UP"
     assert saved["weight_g"] == 88.5
     assert saved["headcost"] == round(88.5 * 0.017, 2)
-    assert load_weight_entries(category_id, "A")["MB131-W-UP"] == 88.5
+    assert load_weight_entries(company_id)["MB131-W-UP"] == 88.5
 
-    updated = save_entry("MB131-W-UP", 90, category_id, "A")
+    updated = save_entry("MB131-W-UP", 90, company_id)
     assert updated["weight_g"] == 90
-    assert delete_entry("MB131-W-UP", category_id, "A") is True
-    assert "MB131-W-UP" not in load_weight_entries(category_id, "A")
+    assert delete_entry("MB131-W-UP", company_id) is True
+    assert "MB131-W-UP" not in load_weight_entries(company_id)
 
 
 def test_admin_can_manage_weight_headcost_but_user_cannot():
     admin_password = "weightcost-admin-pass"
     user_password = "weightcost-user-pass"
     create_user("weightcost_admin", hash_password(admin_password), role="admin", status="approved")
-    create_user("weightcost_user", hash_password(user_password), status="approved", categories=["A"])
+    create_user("weightcost_user", hash_password(user_password), status="approved")
 
     with TestClient(app) as client:
         assert client.post("/api/auth/login", json={"username": "weightcost_user", "password": user_password}).status_code == 200
@@ -127,17 +127,15 @@ def test_admin_can_manage_weight_headcost_but_user_cannot():
         assert after_delete.status_code == 404
 
 
-def test_weight_headcost_import_merges_and_isolates_inventory_category():
+def test_weight_headcost_import_merges_in_company_scope():
     admin_password = "weightcost-import-pass"
     create_user("weightcost_import_admin", hash_password(admin_password), role="admin", status="approved")
     content = make_reference_workbook()
 
     with TestClient(app) as client:
         assert client.post("/api/auth/login", json={"username": "weightcost_import_admin", "password": admin_password}).status_code == 200
-
         response = client.post(
             "/api/weight-headcost/import",
-            data={"inventory_category": "B"},
             files={"file": ("weights.xlsx", content, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
         )
         assert response.status_code == 200, response.text
@@ -145,11 +143,6 @@ def test_weight_headcost_import_merges_and_isolates_inventory_category():
         assert payload["incoming"] == 6
         assert payload["added"] == 6
         assert payload["total"] == 6
-
-        in_b = client.get("/api/weight-headcost", params={"query": "MB131-260", "inventory_category": "B"})
-        assert in_b.status_code == 200
-        assert in_b.json()["items"] == [{"sku": "MB131-260", "weight_g": 99.0, "headcost": 1.68}]
-
-        in_a = client.get("/api/weight-headcost", params={"query": "MB131-260", "inventory_category": "A"})
-        assert in_a.status_code == 200
-        assert in_a.json()["items"] == []
+        listed = client.get("/api/weight-headcost", params={"query": "MB131-260"})
+        assert listed.status_code == 200
+        assert listed.json()["items"] == [{"sku": "MB131-260", "weight_g": 99.0, "headcost": 1.68}]

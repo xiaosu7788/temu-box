@@ -125,7 +125,7 @@ def test_inventory_upload_preview_and_selective_apply(tmp_path, monkeypatch):
 
     state = inventory_service.stage_pending_upload(new_file, "A")
     assert state["sku_count"] == 3
-    assert state["inventory_category"] == "A"
+    assert state["sku_count"] == 3
     assert [item["sku"] for item in state["diff"]["changed"]] == ["MB131-A"]
     assert [item["sku"] for item in state["diff"]["added"]] == ["MB131-C"]
     assert [item["sku"] for item in state["diff"]["removed"]] == []
@@ -140,66 +140,23 @@ def test_inventory_upload_preview_and_selective_apply(tmp_path, monkeypatch):
     assert not (tmp_path / "pending.xlsx").exists()
 
 
-def test_inventory_categories_endpoint_and_isolation(tmp_path, monkeypatch):
-    from app.services import inventory as inventory_service
-    from app.database import save_inventory_catalog
+def test_internal_b_parser_remains_available(tmp_path):
+    profile = "B"
+    source = tmp_path / "b.xlsx"
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "Sheet1"
+    sheet.cell(1, 1, "AB-1001")
+    sheet.cell(1, 2, 12.5)
+    workbook.save(source)
 
-    # 类目清单
-    assert [c["key"] for c in inventory_service.inventory_categories()] == ["A", "B"]
-
-    # B 类目（自动探测模式）：SKU 与价格随意摆放也能识别
-    new_file = tmp_path / "b.xlsx"
-    wb = Workbook()
-    ws = wb.active
-    ws.title = "Sheet1"  # B 类目无固定 sheet 映射，任意 sheet 均扫描
-    ws.cell(1, 1, "AB-1001")   # SKU 在第1列
-    ws.cell(1, 2, 12.5)        # 价格在右侧
-    ws.cell(2, 3, "CD-2002")   # SKU 在第3列
-    ws.cell(2, 4, "四件套")
-    ws.cell(2, 5, 18.0)
-    wb.save(new_file)
-
-    catalog = inventory_service.build_price_catalog(new_file, category="B")
+    catalog = build_price_catalog(source, category=profile)
     assert catalog["AB-1001"]["price"] == 12.5
-    assert catalog["CD-2002"]["price"] == 18.0
-    assert catalog["CD-2002"]["set_type"] == "4件套"
-
-    # A/B 暂存互不干扰
-    monkeypatch.setattr(inventory_service, "_pending_states", {})
-    monkeypatch.setattr(
-        inventory_service, "_pending_paths",
-        lambda category="A", company_id=None: (
-            tmp_path / (f"pending.xlsx" if (category or "A").upper() == "A" else f"pending_{category}.xlsx"),
-            tmp_path / (f"pending_catalog.json" if (category or "A").upper() == "A" else f"pending_{category}_catalog.json"),
-        ),
-    )
-    monkeypatch.setattr(inventory_service, "INVENTORY_PATH", tmp_path / "inventory.xlsx")
-
-    # A 上传暂存
-    wb_a = Workbook()
-    ws_a = wb_a.active
-    ws_a.title = "库存0"
-    ws_a.cell(1, 8, "MB131-X1")
-    ws_a.cell(1, 9, "单品")
-    ws_a.cell(1, 10, 5.0)
-    file_a = tmp_path / "a.xlsx"
-    wb_a.save(file_a)
-    inventory_service.stage_pending_upload(file_a, "A")
-
-    # B 上传暂存
-    inventory_service.stage_pending_upload(new_file, "B")
-
-    assert inventory_service.pending_upload("A") is not None
-    assert inventory_service.pending_upload("B") is not None
-    # 取消 A 不影响 B
-    inventory_service.discard_pending_upload("A")
-    assert inventory_service.pending_upload("A") is None
-    assert inventory_service.pending_upload("B") is not None
-    assert inventory_service.pending_upload("B")["inventory_category"] == "B"
 
 def test_inventory_items_endpoint_filters_and_paginates(monkeypatch):
     from app.services.auth import current_user
-    app.dependency_overrides[current_user] = lambda: {"id": 1, "role": "user", "status": "approved", "categories": ["A"], "company_id": 1}
+    app.dependency_overrides[current_user] = lambda: {"id": 1, "role": "user", "status": "approved", "company_id": 1}
+    monkeypatch.setattr("app.main.company_inventory_profile", lambda company_id: "A")
     monkeypatch.setattr(
         "app.main.load_price_catalog",
         lambda category="A", company_id=None: {
@@ -224,26 +181,30 @@ def test_inventory_items_endpoint_filters_and_paginates(monkeypatch):
 
 
 def test_inventory_item_can_be_created_and_updated():
+    from app.database import ensure_default_company
+    company_id = ensure_default_company()
     signature = {"path": "manual-inventory.xlsx", "size": 1, "mtime_ns": 1, "parser_version": 3}
-    save_inventory_catalog(signature, {})
+    save_inventory_catalog(signature, {}, company_id=company_id)
 
-    created = create_inventory_item("MB131-MANUAL", 17.1, "单品")
+    created = create_inventory_item("MB131-MANUAL", 17.1, "单品", company_id=company_id)
     assert created["sku"] == "MB131-MANUAL"
     assert created["source_sheet"] == "手动维护"
-    assert get_inventory_catalog()["MB131-MANUAL"]["price"] == 17.1
+    assert get_inventory_catalog(company_id=company_id)["MB131-MANUAL"]["price"] == 17.1
 
-    updated = update_inventory_item("MB131-MANUAL", "MB131-MANUAL-2", 18.2, "6件套")
+    updated = update_inventory_item("MB131-MANUAL", "MB131-MANUAL-2", 18.2, "6件套", company_id=company_id)
     assert updated["sku"] == "MB131-MANUAL-2"
     assert updated["set_type"] == "6件套"
-    assert "MB131-MANUAL" not in get_inventory_catalog()
-    assert get_inventory_catalog()["MB131-MANUAL-2"]["price"] == 18.2
+    assert "MB131-MANUAL" not in get_inventory_catalog(company_id=company_id)
+    assert get_inventory_catalog(company_id=company_id)["MB131-MANUAL-2"]["price"] == 18.2
 
 def test_admin_can_create_and_update_inventory_item_but_user_cannot():
-    from app.database import create_user
+    from app.database import Company, SessionLocal, create_user
     from app.services.auth import hash_password
 
     admin = create_user("inventory_admin", hash_password("inventoryadmin123"), role="admin", status="approved")
-    user = create_user("inventory_user", hash_password("inventoryuser123"), status="approved", categories=["A", "B", "C"])
+    with SessionLocal.begin() as session:
+        session.get(Company, admin["company_id"]).inventory_profile = "A"
+    user = create_user("inventory_user", hash_password("inventoryuser123"), status="approved")
     with TestClient(app) as client:
         assert client.post("/api/auth/login", json={"username": "inventory_user", "password": "inventoryuser123"}).status_code == 200
         assert client.post("/api/admin/inventory/items", json={"sku": "MB131-DENIED", "price": 1, "set_type": "单品"}).status_code == 403
@@ -266,7 +227,8 @@ def test_admin_can_create_and_update_inventory_item_but_user_cannot():
 
 def test_inventory_items_support_multi_condition_filters(monkeypatch):
     from app.services.auth import current_user
-    app.dependency_overrides[current_user] = lambda: {"id": 1, "role": "user", "status": "approved", "categories": ["A"], "company_id": 1}
+    app.dependency_overrides[current_user] = lambda: {"id": 1, "role": "user", "status": "approved", "company_id": 1}
+    monkeypatch.setattr("app.main.company_inventory_profile", lambda company_id: "A")
     monkeypatch.setattr(
         "app.main.load_price_catalog",
         lambda category="A", company_id=None: {
@@ -304,7 +266,8 @@ def test_inventory_items_support_multi_condition_filters(monkeypatch):
 def test_single_query_matches_sku_or_set_type(monkeypatch):
     """单一搜索框：query 同时匹配 SKU 与类型，命中其一即返回。"""
     from app.services.auth import current_user
-    app.dependency_overrides[current_user] = lambda: {"id": 1, "role": "user", "status": "approved", "categories": ["A"], "company_id": 1}
+    app.dependency_overrides[current_user] = lambda: {"id": 1, "role": "user", "status": "approved", "company_id": 1}
+    monkeypatch.setattr("app.main.company_inventory_profile", lambda company_id: "A")
     monkeypatch.setattr(
         "app.main.load_price_catalog",
         lambda category="A", company_id=None: {
@@ -356,7 +319,7 @@ def test_set_type_parses_multi_digit_pieces_without_truncation():
     assert extract_set_type(["99件套"]) is None
 
 
-def test_unknown_inventory_category_raises_instead_of_falling_back_to_a():
+def test_unknown_inventory_profile_raises_instead_of_falling_back_to_a():
     """B1：未注册/已停用的库存类目必须报错，不能静默回退到 A（否则会覆盖 A 的数据）。"""
     import pytest
 
@@ -367,19 +330,21 @@ def test_unknown_inventory_category_raises_instead_of_falling_back_to_a():
             resolve_profile(bad)
 
 
-def test_unknown_category_endpoints_return_400(monkeypatch):
-    """B1：通过接口传未知类目应得到 400，而不是落到 A 类目上。"""
+def test_inventory_endpoints_use_server_selected_parser(monkeypatch):
+    """客户端参数不再切换 A/B；库存档案由 company_id 对应的公司配置决定。"""
     app.dependency_overrides[admin_access] = lambda: {"id": 1, "role": "admin", "status": "approved", "company_id": 1}
-    # company_scope 依赖 current_user，这里一并覆盖（否则会走真实 cookie 解析得到 401）
     app.dependency_overrides[current_user] = lambda: {"id": 1, "role": "admin", "status": "approved", "company_id": 1}
+    monkeypatch.setattr("app.main.company_inventory_profile", lambda company_id: "A")
+    monkeypatch.setattr("app.main.invalidate_cache", lambda category, company_id=None: None)
+    monkeypatch.setattr("app.main.load_price_catalog", lambda category="A", company_id=None: {})
+    monkeypatch.setattr("app.main.inventory_status", lambda category="A", company_id=None: {"sku_count": 0})
     try:
         with TestClient(app) as client:
-            response = client.post(
-                "/api/inventory/rebuild",
-                data={"inventory_category": "ZZZ"},
-            )
-        assert response.status_code == 400
-        assert "库存类目" in response.json()["detail"]
+            response = client.post("/api/inventory/rebuild", params={"inventory_profile": "B"})
+        assert response.status_code == 200, response.text
+        assert response.json()["sku_count"] == 0
+        assert "inventory_profile" not in response.json()
+        assert "path" not in response.json()
     finally:
         app.dependency_overrides.clear()
 

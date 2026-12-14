@@ -4,10 +4,10 @@ from copy import deepcopy
 
 from app.database import DEFAULT_SETTINGS, get_settings, save_settings
 from app.services.activity import normalize_id_profit_rules, normalize_parse_config
-from app.services.categories import (
+from app.services.business_profiles import (
     BASE_ORDER_HEADCOST,
     BASE_SET_PRICES,
-    category_defaults,
+    business_profile_defaults,
     resolve_tiers,
 )
 
@@ -16,11 +16,11 @@ def settings_public() -> dict:
     return get_settings()
 
 
-def validate_settings(payload: dict, *, template_type: str = "set_based", set_types=None) -> dict:
-    """按品类模版档位校验参数：套装档位由 (template_type, set_types) 派生。"""
+def validate_settings(payload: dict, *, business_profile: str = "set_based", set_types=None) -> dict:
+    """按公司业务档案校验参数；订单/活动档位由公司配置派生。"""
     if not isinstance(payload, dict):
         raise ValueError("配置格式不正确")
-    order_tiers, set_keys = resolve_tiers(template_type, set_types)
+    order_tiers, set_keys = resolve_tiers(business_profile, set_types)
     result = deepcopy(DEFAULT_SETTINGS)
     order = payload.get("order", {})
     activity = payload.get("activity", {})
@@ -75,7 +75,7 @@ def validate_settings(payload: dict, *, template_type: str = "set_based", set_ty
         activity.get("id_profit_rules", result["activity"].get("id_profit_rules", []))
     )
 
-    template_defaults = category_defaults(template_type, set_types)
+    template_defaults = business_profile_defaults(business_profile, set_types)
     default_skc_rules = normalize_parse_config(
         activity.get("default_skc_rules") if activity.get("default_skc_rules") is not None else template_defaults["activity"]["default_skc_rules"],
         allowed_pieces=allowed_pieces,

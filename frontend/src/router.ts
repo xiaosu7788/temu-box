@@ -10,7 +10,6 @@ const AdminUsers = () => import('./views/AdminUsers.vue')
 const AdminPermissionGroups = () => import('./views/AdminPermissionGroups.vue')
 const AdminCompanies = () => import('./views/AdminCompanies.vue')
 const AdminRegions = () => import('./views/AdminRegions.vue')
-const AdminCategories = () => import('./views/AdminCategories.vue')
 const AdminSettings = () => import('./views/AdminSettings.vue')
 const AdminActivitySettings = () => import('./views/AdminActivitySettings.vue')
 const AdminInventory = () => import('./views/AdminInventory.vue')
@@ -61,7 +60,6 @@ export const router = createRouter({
     { path: '/admin/users', component: AdminUsers, meta: { title: '用户管理' } },
     { path: '/admin/permission-groups', component: AdminPermissionGroups, meta: { title: '权限组', adminOnly: true } },
     { path: '/admin/regions', component: AdminRegions, meta: { title: '区域设置' } },
-    { path: '/admin/categories', component: AdminCategories, meta: { title: '品类管理' } },
     { path: '/admin/settings', component: AdminSettings, meta: { title: '成本参数' } },
     { path: '/admin/activity-settings', component: AdminActivitySettings, meta: { title: '批量报活动设置' } },
     { path: '/admin/tools', component: AdminTools, meta: { title: '工具管理' } },

@@ -34,19 +34,23 @@ def test_admin_can_manage_companies():
     with TestClient(app) as client:
         _login(client, "co_admin", "AdminPass12345")
 
-        created = client.post("/api/admin/companies", json={"code": "acme", "name": "Acme 贸易"})
+        created = client.post("/api/admin/companies", json={"code": "acme", "name": "Acme 贸易", "inventory_profile": "B"})
         assert created.status_code == 201, created.text
+        assert "inventory_profile" not in created.json()
         company = created.json()
         assert company["code"] == "acme"
         assert company["user_count"] == 0
+        from app.database import get_company_inventory_profile
+        assert get_company_inventory_profile(company["id"]) is None
 
         listed = client.get("/api/admin/companies")
         assert listed.status_code == 200
         assert any(item["code"] == "acme" for item in listed.json()["items"])
 
-        renamed = client.patch(f"/api/admin/companies/{company['id']}", json={"name": "Acme 集团"})
+        renamed = client.patch(f"/api/admin/companies/{company['id']}", json={"name": "Acme 集团", "inventory_profile": "B"})
         assert renamed.status_code == 200
         assert renamed.json()["name"] == "Acme 集团"
+        assert "inventory_profile" not in renamed.json()
 
         disabled = client.patch(f"/api/admin/companies/{company['id']}", json={"status": "disabled"})
         assert disabled.status_code == 200
@@ -232,12 +236,12 @@ def test_bulk_approve_can_assign_company():
 def test_company_with_data_cannot_be_disabled_or_deleted():
     """有业务数据的公司不能停用/删除——保护的是数据，不是某个特殊代号。"""
     from app.database import delete_company, update_company
-    from app.services.categories import create_category
+    from app.services.regions import create_region
 
     ensure_default_company()
     create_user("data_guard_admin", hash_password("UserPass12345"), role="admin", status="approved")
     victim = create_company("data-guard", "有数据的公司")
-    create_category({"code": "A", "name": "数据公司品类"}, company_id=victim["id"])
+    create_region({"code": "US", "name": "数据公司美国区", "currency": "USD"}, company_id=victim["id"])
 
     with TestClient(app) as client:
         _login(client, "data_guard_admin", "UserPass12345")
@@ -250,7 +254,32 @@ def test_company_with_data_cannot_be_disabled_or_deleted():
 
     # 目录列表里带上数据摘要，界面据此解释为什么不能点
     row = next(c for c in list_companies() if c["id"] == victim["id"])
-    assert row["data_summary"]["categories"] == 1
+    assert row["data_summary"]["regions"] == 1
+    assert row["data_summary"]["half_headcost"] == 0
+    assert row["data_summary"]["weight_headcost"] == 0
+
+
+def test_company_with_only_headcost_entries_cannot_be_disabled_or_deleted():
+    from app.services.half_headcost import save_entry
+    from app.services.weight_headcost import save_entry as save_weight
+
+    admin = create_user("headcost_guard_admin", hash_password("UserPass12345"), role="admin", status="approved")
+    company = create_company("headcost-only-company", "仅有头程名单的公司")
+    save_entry("COMPANY-HALF-ONLY", "单品", company["id"])
+    save_weight("COMPANY-WEIGHT-ONLY", 105, company["id"])
+
+    with TestClient(app) as client:
+        _login(client, admin["username"], "UserPass12345")
+        disable = client.patch(f"/api/admin/companies/{company['id']}", json={"status": "disabled"})
+        assert disable.status_code == 400
+        assert "头程减半名单" in disable.json()["detail"]
+        remove = client.delete(f"/api/admin/companies/{company['id']}")
+        assert remove.status_code == 400
+        assert "克重头程名单" in remove.json()["detail"]
+
+    row = next(item for item in list_companies() if item["id"] == company["id"])
+    assert row["data_summary"]["half_headcost"] == 1
+    assert row["data_summary"]["weight_headcost"] == 1
 
 
 def test_empty_company_can_be_disabled_and_deleted():

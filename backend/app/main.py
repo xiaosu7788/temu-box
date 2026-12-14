@@ -67,20 +67,20 @@ from app.database import (
     bulk_delete_users,
     bulk_update_users,
     count_half_entries,
-    create_inventory_category_def,
-    list_inventory_category_defs,
-    update_inventory_category_def,
-    delete_inventory_category_def,
     save_activity_skc_rules,
+    get_company_business_profile,
+    get_company_inventory_profile,
+    update_company_business_profile,
+    get_activity_skc_rules,
 )
-from app.schemas import ActivitySkuRulesPayload, AdminUserBulkDeleteRequest, AdminUserBulkUpdateRequest, AdminUserUpdateRequest, CategoryCreateRequest, CategoryUpdateRequest, CompanyCreateRequest, CompanyUpdateRequest, HalfHeadcostCreateRequest, HalfHeadcostUpdateRequest, InventoryApplyRequest, InventoryCategoryCreateRequest, InventoryCategoryUpdateRequest, InventoryItemCreateRequest, InventoryItemUpdateRequest, LoginRequest, RegionCreateRequest, RegionUpdateRequest, RegisterRequest, SettingsPayload, SkuQueryRequest, StoreKefuActionRequest, StoreKefuBatchRequest, StoreKefuQueryBatchRequest, StoreKefuQueryRequest, StoreLoginRequest, SystemSettingsPayload, PermissionGroupCreateRequest, PermissionGroupUpdateRequest, UserApproveRequest, WeightHeadcostCreateRequest, WeightHeadcostUpdateRequest
+from app.schemas import ActivitySkuRulesPayload, AdminUserBulkDeleteRequest, AdminUserBulkUpdateRequest, AdminUserUpdateRequest, CompanyBusinessProfileRequest, CompanyCreateRequest, CompanyUpdateRequest, HalfHeadcostCreateRequest, HalfHeadcostUpdateRequest, InventoryApplyRequest, InventoryItemCreateRequest, InventoryItemUpdateRequest, LoginRequest, RegionCreateRequest, RegionUpdateRequest, RegisterRequest, SettingsPayload, SkuQueryRequest, StoreKefuActionRequest, StoreKefuBatchRequest, StoreKefuQueryBatchRequest, StoreKefuQueryRequest, StoreLoginRequest, SystemSettingsPayload, PermissionGroupCreateRequest, PermissionGroupUpdateRequest, UserApproveRequest, WeightHeadcostCreateRequest, WeightHeadcostUpdateRequest
 from app.services.auth import admin_access, admin_user, company_scope, current_user, hash_password, login_user, make_session, public_user, store_user, validate_username
 from app.services import audit, permissions, credential_cipher, product_create, product_templates, store_accounts, store_goods, store_kefu, store_kefu_actions, store_kefu_batch, store_kefu_retry, store_session, system, updater
 from app.services import pricing as pricing_service
 from app.services import tools as tool_service
 from app.tool_catalog import TOOLS as TOOL_CATALOG, tool_module_key
 from app.services.store_session import StoreError
-from app.services.categories import backfill_region_configs, category_allowed_pieces, category_skc_rules, create_category, delete_category, get_category, list_categories, TEMPLATE_TYPES, update_category
+from app.services.business_profiles import BUSINESS_PROFILES, business_profile_defaults
 from app.services.cleanup import cleanup_scheduler, purge_all, run_once as run_cleanup_once
 from app.services.half_headcost import delete_entry, entry_exists, load_entries, merge_upload, save_entry
 from app.services.weight_headcost import delete_entry as delete_weight_entry, entry_exists as weight_entry_exists, headcost_for_weight, load_entries as load_weight_entries, merge_upload as merge_weight_upload, save_entry as save_weight_entry
@@ -88,7 +88,7 @@ from app.services.activity import MAX_PREVIEW_PAGE_SIZE, MAX_PREVIEW_ROWS, PREVI
 from app.services.activity_tasks import activity_task_manager
 from app.services.monitoring import snapshot as monitoring_snapshot
 from app.services.regions import create_region, delete_region, get_region_profile, list_regions, region_snapshot, update_region
-from app.services.inventory import all_pending_uploads, apply_pending_upload, discard_pending_upload, filter_catalog_items, inventory_categories, inventory_path_for, invalidate_cache, inventory_status, load_price_catalog, pending_upload, resolve_profile, stage_pending_upload
+from app.services.inventory import all_pending_uploads, apply_pending_upload, discard_pending_upload, filter_catalog_items, inventory_path_for, invalidate_cache, inventory_status, load_price_catalog, stage_pending_upload
 from app.services.taskpool import QueueFullError
 from app.services.tasks import task_manager
 from app.version import info as version_info, version as app_version
@@ -132,12 +132,7 @@ def _module_rule(path: str, method: str) -> Optional[tuple[str, Optional[str]]]:
     if not path.startswith("/api/"):
         return None
     # 公共接口：登录、健康检查、自身信息、模块清单
-    if path.startswith(("/api/auth/", "/api/health", "/api/permissions", "/api/version", "/api/status", "/api/categories")):
-        return None
-    # 库存类目定义（key/label/mode）：只读、无业务数据。后台「库存管理」「品类管理」
-    # 页也要用它渲染类目选择器，而只被授予后台权限的账号没有 inventory 业务模块，
-    # 不放进白名单会让后台页直接 403。
-    if path.rstrip("/") == "/api/inventory/categories" and method == "GET":
+    if path.startswith(("/api/auth/", "/api/health", "/api/permissions", "/api/version", "/api/status")):
         return None
     if path.startswith("/api/admin/"):
         return None  # 由 admin_access 依赖按后台模块逐页判定
@@ -227,15 +222,6 @@ def bootstrap_admin() -> None:
         store_kefu_retry.scheduler.start()
 
 
-def resolve_inventory_category(category: Optional[str]) -> str:
-    """解析库存类目键；类目不存在/已停用时返回 400，而不是静默回退到 A。"""
-    from app.services.inventory import resolve_profile
-    try:
-        return resolve_profile(category or "A")["key"]
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
 def validate_excel(upload: UploadFile) -> None:
     filename = upload.filename or ""
     if not filename.lower().endswith((".xlsx", ".xlsm")):
@@ -322,9 +308,11 @@ def me(user: dict = Depends(current_user)):
 @app.get("/api/status")
 def status(user: dict = Depends(current_user), company: Optional[int] = Depends(company_scope)):
     half_count = count_half_entries(company_id=company)
+    inventory_profile = company_inventory_profile(company)
     return {
         "version": app.version,
-        "inventory": inventory_status(company_id=company),
+        "inventory_enabled": bool(inventory_profile),
+        "inventory": inventory_status(category=inventory_profile or "A", company_id=company) if inventory_profile else {"exists": False, "sku_count": 0, "message": "该公司库存逻辑尚未启用"},
         "half_headcost_count": half_count,
         "tasks": task_manager.list(8, user["id"], company),
         # 用户端顶栏是否显示「所属公司」标签：系统设置里的开关
@@ -332,92 +320,16 @@ def status(user: dict = Depends(current_user), company: Optional[int] = Depends(
     }
 
 
-def allowed_category_codes(user: dict) -> Optional[list[str]]:
-    """用户有权限的品类 code 列表。
-
-    - None：管理员，不受限；
-    - ["*"]：显式「全部品类」，包含以后新增的品类；
-    - []  ：普通用户但一个品类都没配 → 任何品类都不可用（不是"全部"）。
-    """
-    if user.get("role") == "admin":
-        return None
-    return [str(x).strip() for x in (user.get("categories") or []) if str(x).strip()]
+def company_inventory_profile(company_id: Optional[int]) -> Optional[str]:
+    """内部返回公司的库存 parser key；空值代表公司库存流程尚未启用。"""
+    return get_company_inventory_profile(company_id)
 
 
-def unrestricted_categories(user: dict) -> bool:
-    """品类是否不受限（管理员或勾了「全部品类」）。"""
-    allowed = allowed_category_codes(user)
-    return allowed is None or permissions.ALL_CATEGORIES in allowed
-
-
-def guard_category(user: dict, code: Optional[str]) -> Optional[str]:
-    """校验品类权限。
-
-    - 管理员 / 全部品类：原样返回；
-    - 普通用户一个品类都没配：403，页面据此显示空；
-    - 有权限但没传 code：落到第一个有权限的；
-    - 传了但不在白名单：403。
-    """
-    if unrestricted_categories(user):
-        return code
-    allowed = allowed_category_codes(user) or []
-    if not allowed:
-        raise HTTPException(status_code=403, detail="未配置品类权限")
-    if not code:
-        return allowed[0]
-    if str(code) not in allowed:
-        raise HTTPException(status_code=403, detail=f"没有品类 {code} 的权限")
-    return code
-
-
-def allowed_inventory_categories(user: dict) -> Optional[list[str]]:
-    """用户可访问的库存类目（由品类权限推导）。
-
-    品类通过 `Category.inventory_category` 绑定库存类目。
-
-    ⚠️ 返回值必须是三态，不能用 `[]` 同时表示「不限」和「无权限」：
-    - `None`：不限（管理员或勾了「全部品类」）；
-    - `[]`  ：一个品类都没配 → 任何库存类目都不可用；
-    - 列表 ：只有这些库存类目。
-    """
-    codes = allowed_category_codes(user)
-    if codes is None or permissions.ALL_CATEGORIES in codes:
-        return None
-    out: list[str] = []
-    for c in list_categories():
-        if str(c.get("code")) in codes:
-            ic = str(c.get("inventory_category") or "").strip() or "A"
-            if ic not in out:
-                out.append(ic)
-    return out
-
-
-def guard_inventory_category(user: dict, inventory_category: Optional[str]) -> str:
-    """校验库存类目访问权限，返回实际要用的库存类目。"""
-    ic = (inventory_category or "").strip() or "A"
-    if user.get("role") == "admin":
-        return ic
-    allowed = allowed_inventory_categories(user)
-    if allowed is None:
-        return ic
-    if not allowed:
-        raise HTTPException(status_code=403, detail="未配置品类权限")
-    if ic not in allowed:
-        raise HTTPException(status_code=403, detail=f"没有库存类目 {ic} 的权限")
-    return ic
-
-
-@app.get("/api/categories")
-def public_categories(
-    region_code: Optional[str] = Query(None, max_length=16),
-    _user: dict = Depends(current_user),
-    company: Optional[int] = Depends(company_scope),
-):
-    items = list_categories(region_code=region_code, company_id=company)
-    allowed = allowed_category_codes(_user)
-    if not unrestricted_categories(_user):
-        items = [c for c in items if str(c.get("code")) in (allowed or [])]
-    return {"items": items}
+def require_inventory_profile(company_id: Optional[int]) -> str:
+    profile = company_inventory_profile(company_id)
+    if not profile:
+        raise HTTPException(status_code=409, detail="当前公司库存流程尚未启用")
+    return profile
 
 
 # ==================== 店铺管理（每个用户登录自己的店铺） ====================
@@ -1432,95 +1344,27 @@ def public_regions(_user: dict = Depends(current_user), company: Optional[int] =
 
 
 @app.get("/api/regions/{code}/settings")
-def public_region_settings(
-    code: str,
-    category_code: Optional[str] = Query(None, max_length=16),
-    _user: dict = Depends(current_user),
-    company: Optional[int] = Depends(company_scope),
-):
+def public_region_settings(code: str, _user: dict = Depends(current_user), company: Optional[int] = Depends(company_scope)):
     try:
-        category_code = guard_category(_user, category_code)
-        return get_region_profile(code, category_code, company_id=company)
+        return get_region_profile(code, company_id=company)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @app.get("/api/settings")
-def get_public_settings(
-    region_code: Optional[str] = Query(None, max_length=16),
-    category_code: Optional[str] = Query(None, max_length=16),
-    _user: dict = Depends(current_user),
-    company: Optional[int] = Depends(company_scope),
-):
+def get_public_settings(region_code: Optional[str] = Query(None, max_length=16), _user: dict = Depends(current_user), company: Optional[int] = Depends(company_scope)):
     try:
-        category_code = guard_category(_user, category_code)
-        return get_region_profile(region_code, category_code, company_id=company)["settings"]
+        return get_region_profile(region_code, company_id=company)["settings"]
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
-@app.get("/api/inventory/categories")
-def inventory_categories(_user: dict = Depends(current_user)):
-    from app.services.inventory import inventory_categories as list_inventory_categories
-    return {"items": list_inventory_categories()}
-
-def ensure_category_config_owner(user: dict) -> None:
-    """库存类目定义是**全局配置**：只有管理员或「全部品类」的账号能改。
-
-    被授予「库存管理」但只限某几个品类的账号，不能新建/停用/删除库存类目——
-    那会影响到别的品类，等于绕过品类边界。
-    """
-    if not unrestricted_categories(user):
-        raise HTTPException(
-            status_code=403,
-            detail="库存类目属于全局配置，只有管理员或「全部品类」的账号可以维护",
-        )
-
-
-@app.get("/api/admin/inventory/categories")
-def admin_inventory_categories(_admin: dict = Depends(admin_access)):
-    return {"items": list_inventory_category_defs(True)}
-
-
-@app.post("/api/admin/inventory/categories", status_code=201)
-def admin_create_inventory_category(payload: InventoryCategoryCreateRequest, request: Request, _admin: dict = Depends(admin_access)):
-    ensure_category_config_owner(_admin)
-    key = payload.key.strip().upper()
-    if not key.replace("_", "").replace("-", "").isalnum():
-        raise HTTPException(status_code=400, detail="库存类目代码只能包含字母、数字、下划线或短横线")
-    try:
-        result = create_inventory_category_def(key, payload.label.strip(), payload.code_pattern, payload.price_max)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    audit.record(_admin, "inventory_category.create", "inventory_category", key, f"新增库存类目：{payload.label}", request)
-    return result
-
-
-@app.put("/api/admin/inventory/categories/{key}")
-def admin_update_inventory_category(key: str, payload: InventoryCategoryUpdateRequest, request: Request, _admin: dict = Depends(admin_access)):
-    ensure_category_config_owner(_admin)
-    try:
-        result = update_inventory_category_def(key.strip().upper(), payload.label.strip(), payload.code_pattern, payload.price_max, payload.enabled, payload.sort_order)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    audit.record(_admin, "inventory_category.update", "inventory_category", key, f"更新库存类目：{payload.label}", request)
-    return result
-
-
-@app.delete("/api/admin/inventory/categories/{key}")
-def admin_delete_inventory_category(key: str, request: Request, _admin: dict = Depends(admin_access)):
-    ensure_category_config_owner(_admin)
-    try:
-        delete_inventory_category_def(key.strip().upper())
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    audit.record(_admin, "inventory_category.delete", "inventory_category", key, "删除库存类目", request)
-    return {"message": "库存类目已删除", "key": key.strip().upper()}
-
-
 @app.get("/api/inventory")
-def get_inventory_status(inventory_category: Optional[str] = Query(None, max_length=16), _user: dict = Depends(current_user), company: Optional[int] = Depends(company_scope)):
-    return inventory_status(inventory_category or "A", company)
+def get_inventory_status(_user: dict = Depends(current_user), company: Optional[int] = Depends(company_scope)):
+    profile = company_inventory_profile(company)
+    if not profile:
+        return {"exists": False, "inventory_enabled": False, "sku_count": 0, "message": "该公司库存逻辑尚未启用"}
+    return {**inventory_status(profile, company), "inventory_enabled": True}
 
 
 @app.get("/api/inventory/items")
@@ -1534,12 +1378,16 @@ def list_inventory_items(
     row_max: Optional[int] = Query(None, ge=1),
     page: int = Query(1, ge=1),
     page_size: int = Query(30, ge=10, le=200),
-    inventory_category: Optional[str] = Query(None, max_length=16),
     user: dict = Depends(current_user),
     company: Optional[int] = Depends(company_scope),
 ):
-    inventory_category = guard_inventory_category(user, inventory_category)
-    catalog = load_price_catalog(category=inventory_category, company_id=company)
+    inventory_profile = company_inventory_profile(company)
+    if not inventory_profile:
+        raise HTTPException(status_code=409, detail="当前公司库存逻辑尚未启用")
+    try:
+        catalog = load_price_catalog(category=inventory_profile, company_id=company)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"{exc}，请联系管理员上传库存统计表") from exc
     items = filter_catalog_items(
         catalog,
         query=query,
@@ -1555,9 +1403,9 @@ def list_inventory_items(
 
 
 @app.post("/api/inventory/preview")
-async def stage_inventory_preview(request: Request, file: UploadFile = File(...), inventory_category: Optional[str] = Form(None), _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
-    from app.services.inventory import company_files_dir, resolve_profile
-    category = resolve_inventory_category(guard_inventory_category(_admin, inventory_category))
+async def stage_inventory_preview(request: Request, file: UploadFile = File(...), _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
+    from app.services.inventory import company_files_dir
+    category = require_inventory_profile(company)
     # 候选文件放在本公司目录下：两家公司同时上传也不会互相覆盖
     base = company_files_dir(company) or INVENTORY_DIR
     base.mkdir(parents=True, exist_ok=True)
@@ -1568,26 +1416,23 @@ async def stage_inventory_preview(request: Request, file: UploadFile = File(...)
     except Exception as exc:
         candidate.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail=f"库存表无法读取：{exc}") from exc
-    audit.record(_admin, "inventory.preview", "inventory", "库存统计表", f"上传[{category}类目]库存表待确认：{file.filename}，共 {state['sku_count']} 个 SKU", request)
+    audit.record(_admin, "inventory.preview", "inventory", "库存统计表", f"上传公司库存表待确认：{file.filename}，共 {state['sku_count']} 个 SKU", request)
     return {"message": "库存表已解析，请确认变更后应用", **state}
 
 
 @app.get("/api/inventory/pending")
 def get_pending_inventory(_admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
+    profile = company_inventory_profile(company)
+    if not profile:
+        return {"pending": None, "inventory_enabled": False}
     all_states = all_pending_uploads(company)
-    # 只暴露自己被授权库存类目的待确认任务，别把别的类目状态漏出来
-    # （None = 不限；[] = 一个品类都没配，过滤后自然为空）
-    allowed = allowed_inventory_categories(_admin)
-    if allowed is not None:
-        all_states = {key: state for key, state in all_states.items() if key in allowed}
-    pending = next((state for state in all_states.values() if state is not None), None)
-    return {"pending": pending, "all": all_states}
+    state = all_states.get(profile)
+    return {"pending": state, "inventory_enabled": True}
 
 
 @app.post("/api/inventory/pending/apply")
 def apply_pending_inventory(payload: InventoryApplyRequest, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
-    from app.services.inventory import resolve_profile
-    category = resolve_inventory_category(guard_inventory_category(_admin, payload.inventory_category))
+    category = require_inventory_profile(company)
     keep_skus = sorted({sku.strip().upper() for sku in payload.keep_skus if sku.strip()})
     skip_skus = sorted({sku.strip().upper() for sku in payload.skip_skus if sku.strip()})
     try:
@@ -1597,7 +1442,7 @@ def apply_pending_inventory(payload: InventoryApplyRequest, request: Request, _a
     merged = result["merged"]
     audit.record(
         _admin, "inventory.apply", "inventory", "库存统计表",
-        f"应用[{category}类目]库存表变更：共 {len(merged)} 个 SKU，保留旧值 {len(keep_skus)} 项，跳过新增 {len(skip_skus)} 项",
+        f"应用公司库存表变更：共 {len(merged)} 个 SKU，保留旧值 {len(keep_skus)} 项，跳过新增 {len(skip_skus)} 项",
         request,
     )
     return {
@@ -1611,20 +1456,19 @@ def apply_pending_inventory(payload: InventoryApplyRequest, request: Request, _a
 
 @app.post("/api/inventory/pending/discard")
 def discard_pending_inventory(request: Request, payload: Optional[InventoryApplyRequest] = None, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
-    category = None
-    if payload is not None and payload.inventory_category:
-        from app.services.inventory import resolve_profile
-        category = resolve_inventory_category(guard_inventory_category(_admin, payload.inventory_category))
+    category = company_inventory_profile(company)
+    if not category:
+        return {"message": "当前公司库存逻辑尚未启用", "discarded": False}
     discarded = discard_pending_upload(category, company)
     if discarded:
-        audit.record(_admin, "inventory.discard", "inventory", "库存统计表", f"取消[{category or 'A'}类目]待确认的库存上传", request)
+        audit.record(_admin, "inventory.discard", "inventory", "库存统计表", "取消公司待确认的库存上传", request)
     return {"message": "已取消上传" if discarded else "当前没有待确认的上传", "discarded": discarded}
 
 
 @app.post("/api/inventory")
-async def upload_inventory(request: Request, file: UploadFile = File(...), inventory_category: Optional[str] = Form(None), _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
-    from app.services.inventory import inventory_path_for, resolve_profile
-    category = resolve_inventory_category(guard_inventory_category(_admin, inventory_category))
+async def upload_inventory(request: Request, file: UploadFile = File(...), _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
+    from app.services.inventory import inventory_path_for
+    category = require_inventory_profile(company)
     destination = inventory_path_for(category, company)
     candidate = destination.with_name(f"库存统计表_{category}.candidate.xlsx")
     await save_upload(file, candidate)
@@ -1638,7 +1482,7 @@ async def upload_inventory(request: Request, file: UploadFile = File(...), inven
         raise HTTPException(status_code=400, detail=f"库存表无法读取：{exc}") from exc
     os.replace(candidate, destination)
     invalidate_cache(category, company)
-    audit.record(_admin, "inventory.upload", "inventory", "库存统计表", f"上传[{category}类目]库存表：{file.filename}", request)
+    audit.record(_admin, "inventory.upload", "inventory", "库存统计表", f"上传公司库存表：{file.filename}", request)
     return {"message": "库存表已更新，缓存将在下次查询时自动重建", **inventory_status(category, company)}
 
 
@@ -1696,14 +1540,12 @@ async def preview_bulk_activity(
     skc_rules: Optional[str] = Form(None),
     id_profit_rules: Optional[str] = Form(None),
     region_code: Optional[str] = Form(None),
-    category_code: Optional[str] = Form(None),
     page: int = Form(1, ge=1),
     page_size: int = Form(MAX_PREVIEW_ROWS, ge=1, le=MAX_PREVIEW_PAGE_SIZE),
     result_filter: Optional[str] = Form(None),
     _user: dict = Depends(current_user),
     company: Optional[int] = Depends(company_scope),
 ):
-    category_code = guard_category(_user, category_code)
     validate_excel(file)
     content = await file.read(MAX_UPLOAD_BYTES + 1)
     await file.close()
@@ -1711,24 +1553,12 @@ async def preview_bulk_activity(
         raise HTTPException(status_code=413, detail="上传文件超过服务器限制")
     if result_filter is not None and result_filter not in PREVIEW_RESULT_FILTERS:
         raise HTTPException(status_code=400, detail="result_filter 只能是 单品 / 套装 / 无法识别")
-    try:
-        category = await run_in_threadpool(lambda: get_category(category_code, company_id=company))
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    parse_config = parse_activity_rules(skc_rules, category_allowed_pieces(category))
+    profile = get_company_business_profile(company)
+    parse_config = parse_activity_rules(skc_rules, frozenset(profile["set_keys"]))
     parsed_id_profit_rules = parse_activity_id_profit_rules(id_profit_rules)
     try:
-        snapshot = await run_in_threadpool(lambda: region_snapshot(region_code, category_code, company_id=company))
-        return await run_in_threadpool(
-            preview_activity_workbook,
-            content,
-            parse_config,
-            snapshot["settings"],
-            parsed_id_profit_rules,
-            page,
-            page_size,
-            result_filter or None,
-        )
+        snapshot = await run_in_threadpool(lambda: region_snapshot(region_code, company_id=company))
+        return await run_in_threadpool(preview_activity_workbook, content, parse_config, snapshot["settings"], parsed_id_profit_rules, page, page_size, result_filter or None)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1741,14 +1571,12 @@ async def process_bulk_activity(
     skc_rules: Optional[str] = Form(None),
     id_profit_rules: Optional[str] = Form(None),
     region_code: Optional[str] = Form(None),
-    category_code: Optional[str] = Form(None),
     drop_unrecognized_skcs: Optional[str] = Form(None),
     # 未显式传值时默认删除全部无法识别的 SKC 所在行；显式传 false 才会保留
     drop_all_unrecognized: Optional[bool] = Form(None),
     user: dict = Depends(current_user),
     company: Optional[int] = Depends(company_scope),
 ):
-    category_code = guard_category(user, category_code)
     validate_excel(file)
     content = await file.read(MAX_UPLOAD_BYTES + 1)
     await file.close()
@@ -1756,11 +1584,8 @@ async def process_bulk_activity(
         raise HTTPException(status_code=413, detail="上传文件超过服务器限制")
 
     upload_name = file.filename or "报名活动.xlsx"
-    try:
-        category = await run_in_threadpool(lambda: get_category(category_code, company_id=company))
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    parse_config = parse_activity_rules(skc_rules, category_allowed_pieces(category))
+    business_profile = get_company_business_profile(company)
+    parse_config = parse_activity_rules(skc_rules, frozenset(business_profile["set_keys"]))
     parsed_id_profit_rules = parse_activity_id_profit_rules(id_profit_rules)
     drop_skcs = parse_activity_drop_skc_list(drop_unrecognized_skcs)
     if drop_all_unrecognized is not None:
@@ -1769,7 +1594,7 @@ async def process_bulk_activity(
         # 两个参数都不传 → 默认删除全部；显式传了 SKC 列表（即使是空数组）→ 按列表执行
         drop_everything = drop_unrecognized_skcs is None
     try:
-        snapshot = await run_in_threadpool(lambda: region_snapshot(region_code, category_code, company_id=company))
+        snapshot = await run_in_threadpool(lambda: region_snapshot(region_code, company_id=company))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if activity_task_manager.queue_full():
@@ -1795,7 +1620,7 @@ async def process_bulk_activity(
         drop_note = f"，删除{len(drop_skcs)}个无法识别的SKC所在行"
     else:
         drop_note = ""
-    audit.record(user, "activity.create", "activity_job", job["id"], f"提交批量报名活动：{upload_name}（区域 {snapshot['region']['code']} / 品类 {snapshot['category']['code']}）{drop_note}", request)
+    audit.record(user, "activity.create", "activity_job", job["id"], f"提交批量报名活动：{upload_name}（区域 {snapshot['region']['code']}）{drop_note}", request)
     return {
         **job,
         "download_url": f"/api/activities/{job['id']}/download",
@@ -1901,17 +1726,20 @@ def download_activity(job_id: str, user: dict = Depends(current_user)):
 
 
 @app.post("/api/inventory/rebuild")
-async def rebuild_inventory(request: Request, inventory_category: Optional[str] = Form(None), _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
-    category = resolve_inventory_category(guard_inventory_category(_admin, inventory_category))
+async def rebuild_inventory(request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
+    category = require_inventory_profile(company)
     invalidate_cache(category, company)
     catalog = await run_in_threadpool(lambda: load_price_catalog(category=category, company_id=company))
-    audit.record(_admin, "inventory.rebuild", "inventory", "price_cache", f"重建[{category}类目]库存缓存，共 {len(catalog)} 个 SKU", request)
+    audit.record(_admin, "inventory.rebuild", "inventory", "price_cache", f"重建公司库存缓存，共 {len(catalog)} 个 SKU", request)
     return {"message": "库存缓存已重建", "sku_count": len(catalog), **inventory_status(category, company)}
 
 
 @app.get("/api/admin/inventory")
-def admin_inventory_status(inventory_category: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
-    return inventory_status(guard_inventory_category(_admin, inventory_category), company)
+def admin_inventory_status(_admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
+    profile = company_inventory_profile(company)
+    if not profile:
+        return {"exists": False, "inventory_enabled": False, "sku_count": 0, "message": "该公司库存逻辑尚未启用"}
+    return {**inventory_status(profile, company), "inventory_enabled": True}
 
 
 @app.get("/api/admin/inventory/items")
@@ -1925,17 +1753,16 @@ def admin_inventory_items(
     row_max: Optional[int] = Query(None, ge=1),
     page: int = Query(1, ge=1),
     page_size: int = Query(30, ge=10, le=200),
-    inventory_category: Optional[str] = Query(None, max_length=16),
     _admin: dict = Depends(admin_access),
     company: Optional[int] = Depends(company_scope),
 ):
-    # 后台模块权限之外再按品类约束库存类目：只被授予「库存管理」的用户
-    # 只能看自己被授权品类对应的库存类目（Category.inventory_category 映射）。
-    inventory_category = guard_inventory_category(_admin, inventory_category)
+    inventory_profile = company_inventory_profile(company)
+    if not inventory_profile:
+        raise HTTPException(status_code=409, detail="当前公司库存逻辑尚未启用")
     # 还没上传库存表时给 404 + 说明，别把 FileNotFoundError 抛成 500：
     # 被授予「库存管理」后台权限的用户第一次进来就会撞上这个空状态。
     try:
-        catalog = load_price_catalog(category=inventory_category, company_id=company)
+        catalog = load_price_catalog(category=inventory_profile, company_id=company)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=f"{exc}，请先上传库存统计表") from exc
     items = filter_catalog_items(
@@ -1957,7 +1784,7 @@ def admin_create_inventory_item(payload: InventoryItemCreateRequest, request: Re
     normalized = payload.sku.strip().upper()
     if not normalized:
         raise HTTPException(status_code=400, detail="SKU 不能为空")
-    category = guard_inventory_category(_admin, payload.inventory_category)
+    category = require_inventory_profile(company)
     try:
         item = create_inventory_item(normalized, payload.price, payload.set_type.strip() or "单品", category, payload.manual_combo, company)
     except ValueError as exc:
@@ -1972,7 +1799,7 @@ def admin_update_inventory_item(sku: str, payload: InventoryItemUpdateRequest, r
     normalized = payload.sku.strip().upper()
     if not old_sku or not normalized:
         raise HTTPException(status_code=400, detail="SKU 不能为空")
-    category = guard_inventory_category(_admin, payload.inventory_category)
+    category = require_inventory_profile(company)
     try:
         item = update_inventory_item(old_sku, normalized, payload.price, payload.set_type.strip() or "单品", category, payload.manual_combo, company)
     except ValueError as exc:
@@ -1984,9 +1811,9 @@ def admin_update_inventory_item(sku: str, payload: InventoryItemUpdateRequest, r
 
 
 @app.delete("/api/admin/inventory/items/{sku}")
-def admin_delete_inventory_item(sku: str, request: Request, inventory_category: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
+def admin_delete_inventory_item(sku: str, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     normalized = sku.strip().upper()
-    category = guard_inventory_category(_admin, inventory_category)
+    category = require_inventory_profile(company)
     if not normalized or not delete_inventory_item(normalized, category, company):
         raise HTTPException(status_code=404, detail="库存 SKU 不存在")
     audit.record(_admin, "inventory.item_delete", "inventory_item", normalized, f"删除库存明细：{normalized}", request)
@@ -1998,8 +1825,9 @@ async def query_skus(request: SkuQueryRequest, _user: dict = Depends(current_use
     normalized = list(dict.fromkeys(sku.strip().upper() for sku in request.skus if sku.strip()))
     if not normalized:
         raise HTTPException(status_code=400, detail="请输入至少一个 SKU")
+    profile = require_inventory_profile(company)
     catalog = await run_in_threadpool(
-        lambda: load_price_catalog(category=request.inventory_category or "A", company_id=company)
+        lambda: load_price_catalog(category=profile, company_id=company)
     )
     results = []
     for sku in normalized:
@@ -2013,34 +1841,20 @@ def list_half_headcost(
     query: str = Query("", max_length=80),
     page: int = Query(1, ge=1),
     page_size: int = Query(30, ge=10, le=200),
-    category_code: Optional[str] = Query(None, max_length=16),
-    inventory_category: Optional[str] = Query(None, max_length=16),
     _user: dict = Depends(current_user),
     company: Optional[int] = Depends(company_scope),
 ):
-    category_code = guard_category(_user, category_code)
-    try:
-        category = get_category(category_code, company_id=company)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    inventory_key = resolve_inventory_category(inventory_category)
-    entries = load_entries(category["id"], inventory_key)
+    entries = load_entries(company)
     keyword = query.strip().upper()
-    items = [
-        {"sku": sku, "set_type": set_type}
-        for sku, set_type in sorted(entries.items())
-        if not keyword or keyword in sku.upper()
-    ]
+    items = [{"sku": sku, "set_type": value} for sku, value in sorted(entries.items()) if not keyword or keyword in sku.upper()]
     start = (page - 1) * page_size
-    return {"total": len(items), "items": items[start:start + page_size], "category": {"code": category["code"], "name": category["name"]}, "inventory_category": inventory_key}
+    return {"total": len(items), "items": items[start:start + page_size]}
 
 
 @app.post("/api/half-headcost/import")
 async def import_half_headcost(
     request: Request,
     file: UploadFile = File(...),
-    category_code: Optional[str] = Form(None),
-    inventory_category: Optional[str] = Form(None),
     _admin: dict = Depends(admin_access),
     company: Optional[int] = Depends(company_scope),
 ):
@@ -2049,38 +1863,21 @@ async def import_half_headcost(
     await file.close()
     if len(content) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="上传文件超过服务器限制")
-    # 后台模块权限之外再按品类收口：只被授予「库存管理」的用户
-    # 只能导入自己被授权品类（及其库存类目）的头程名单。
-    category_code = guard_category(_admin, category_code)
-    inventory_category = guard_inventory_category(_admin, inventory_category)
     try:
-        category = get_category(category_code, include_disabled=True, company_id=company)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    inventory_key = resolve_inventory_category(inventory_category)
-    try:
-        result = await run_in_threadpool(merge_upload, content, category["id"], inventory_key)
+        result = await run_in_threadpool(merge_upload, content, company)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    audit.record(_admin, "half_headcost.import", "half_headcost", category["code"], f"导入头程减半名单（品类 {category['code']}，库存类目 {inventory_key}）：{file.filename}（新增 {result['added']}）", request)
-    return {"message": "头程减半名单已合并", "inventory_category": inventory_key, **result}
+    audit.record(_admin, "half_headcost.import", "half_headcost", str(company), f"导入头程减半名单：{file.filename}（新增 {result['added']}）", request)
+    return {"message": "头程减半名单已合并", **result}
 
 
 @app.delete("/api/half-headcost/{sku}")
-def remove_half_headcost(sku: str, request: Request, category_code: Optional[str] = Query(None, max_length=16), inventory_category: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
+def remove_half_headcost(sku: str, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     normalized = sku.strip().upper()
-    # 删除同样按品类收口：越权的品类/库存类目直接 403，不静默改到别的类目上
-    category_code = guard_category(_admin, category_code)
-    inventory_category = guard_inventory_category(_admin, inventory_category)
-    try:
-        category = get_category(category_code, include_disabled=True, company_id=company)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    inventory_key = resolve_inventory_category(inventory_category)
-    if not delete_entry(normalized, category["id"], inventory_key):
+    if not delete_entry(normalized, company):
         raise HTTPException(status_code=404, detail="SKU 不在头程减半名单中")
-    audit.record(_admin, "half_headcost.delete", "half_headcost", normalized, f"从头程减半名单删除（品类 {category['code']}，库存类目 {inventory_key}）：{normalized}", request)
-    return {"message": "已删除", "sku": normalized, "inventory_category": inventory_key}
+    audit.record(_admin, "half_headcost.delete", "half_headcost", normalized, f"从头程减半名单删除：{normalized}", request)
+    return {"message": "已删除", "sku": normalized}
 
 
 
@@ -2089,46 +1886,27 @@ def admin_create_half_headcost(payload: HalfHeadcostCreateRequest, request: Requ
     normalized = payload.sku.strip().upper()
     if not normalized:
         raise HTTPException(status_code=400, detail="SKU 不能为空")
+    if company is None:
+        raise HTTPException(status_code=400, detail="请先选择公司")
+    existed = entry_exists(normalized, company)
     try:
-        category = get_category(guard_category(_admin, payload.category_code), include_disabled=True, company_id=company)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    inventory_key = resolve_inventory_category(guard_inventory_category(_admin, payload.inventory_category))
-    existed = entry_exists(normalized, category["id"], inventory_key)
-    try:
-        item = save_entry(normalized, payload.set_type, category["id"], inventory_key)
+        item = save_entry(normalized, payload.set_type, company)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    audit.record(
-        _admin,
-        "half_headcost.create",
-        "half_headcost",
-        normalized,
-        f"{'覆盖' if existed else '新增'}头程减半名单（品类 {category['code']}，库存类目 {inventory_key}）：{normalized}（{item['set_type']}）",
-        request,
-    )
-    message = "该 SKU 已存在，已覆盖类型" if existed else "头程减半名单已添加"
-    return {"message": message, "item": item, "category": {"code": category["code"], "name": category["name"]}, "inventory_category": inventory_key}
+    audit.record(_admin, "half_headcost.create", "half_headcost", normalized, f"{'覆盖' if existed else '新增'}公司头程减半名单：{normalized}（{item['set_type']}）", request)
+    return {"message": "该 SKU 已存在，已覆盖类型" if existed else "头程减半名单已添加", "item": item}
 
 
 @app.put("/api/admin/half-headcost/{sku}")
 def admin_update_half_headcost(sku: str, payload: HalfHeadcostUpdateRequest, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     normalized = sku.strip().upper()
-    if not normalized:
-        raise HTTPException(status_code=400, detail="SKU 不能为空")
-    try:
-        category = get_category(guard_category(_admin, payload.category_code), include_disabled=True, company_id=company)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    inventory_key = resolve_inventory_category(guard_inventory_category(_admin, payload.inventory_category))
-    if not entry_exists(normalized, category["id"], inventory_key):
+    if not normalized or company is None:
+        raise HTTPException(status_code=400, detail="SKU 或公司无效")
+    if not entry_exists(normalized, company):
         raise HTTPException(status_code=404, detail="SKU 不在头程减半名单中")
-    try:
-        item = save_entry(normalized, payload.set_type, category["id"], inventory_key)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    audit.record(_admin, "half_headcost.update", "half_headcost", normalized, f"更新头程减半名单（品类 {category['code']}，库存类目 {inventory_key}）：{normalized} → {item['set_type']}", request)
-    return {"message": "头程减半名单已更新", "item": item, "category": {"code": category["code"], "name": category["name"]}, "inventory_category": inventory_key}
+    item = save_entry(normalized, payload.set_type, company)
+    audit.record(_admin, "half_headcost.update", "half_headcost", normalized, f"更新公司头程减半名单：{normalized} → {item['set_type']}", request)
+    return {"message": "头程减半名单已更新", "item": item}
 
 
 def _weight_item(sku: str, weight_g: float) -> dict:
@@ -2140,34 +1918,20 @@ def list_weight_headcost(
     query: str = Query("", max_length=80),
     page: int = Query(1, ge=1),
     page_size: int = Query(30, ge=10, le=200),
-    category_code: Optional[str] = Query(None, max_length=16),
-    inventory_category: Optional[str] = Query(None, max_length=16),
     _user: dict = Depends(current_user),
     company: Optional[int] = Depends(company_scope),
 ):
-    category_code = guard_category(_user, category_code)
-    try:
-        category = get_category(category_code, company_id=company)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    inventory_key = resolve_inventory_category(inventory_category)
-    entries = load_weight_entries(category["id"], inventory_key)
+    entries = load_weight_entries(company)
     keyword = query.strip().upper()
-    items = [
-        _weight_item(sku, weight)
-        for sku, weight in sorted(entries.items())
-        if not keyword or keyword in sku.upper()
-    ]
+    items = [_weight_item(sku, weight) for sku, weight in sorted(entries.items()) if not keyword or keyword in sku.upper()]
     start = (page - 1) * page_size
-    return {"total": len(items), "items": items[start:start + page_size], "category": {"code": category["code"], "name": category["name"]}, "inventory_category": inventory_key}
+    return {"total": len(items), "items": items[start:start + page_size]}
 
 
 @app.post("/api/weight-headcost/import")
 async def import_weight_headcost(
     request: Request,
     file: UploadFile = File(...),
-    category_code: Optional[str] = Form(None),
-    inventory_category: Optional[str] = Form(None),
     _admin: dict = Depends(admin_access),
     company: Optional[int] = Depends(company_scope),
 ):
@@ -2176,84 +1940,50 @@ async def import_weight_headcost(
     await file.close()
     if len(content) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="上传文件超过服务器限制")
-    # 后台模块权限之外再按品类收口：只被授予「库存管理」的用户
-    # 只能导入自己被授权品类（及其库存类目）的头程名单。
-    category_code = guard_category(_admin, category_code)
-    inventory_category = guard_inventory_category(_admin, inventory_category)
     try:
-        category = get_category(category_code, include_disabled=True, company_id=company)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    inventory_key = resolve_inventory_category(inventory_category)
-    try:
-        result = await run_in_threadpool(merge_weight_upload, content, category["id"], inventory_key)
+        result = await run_in_threadpool(merge_weight_upload, content, company)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    audit.record(_admin, "weight_headcost.import", "weight_headcost", category["code"], f"导入克重计算头程名单（品类 {category['code']}，库存类目 {inventory_key}）：{file.filename}（新增 {result['added']}，更新 {result['updated']}）", request)
-    return {"message": "克重计算头程名单已合并", "inventory_category": inventory_key, **result}
+    audit.record(_admin, "weight_headcost.import", "weight_headcost", str(company), f"导入公司克重名单：{file.filename}（新增 {result['added']}，更新 {result['updated']}）", request)
+    return {"message": "克重计算头程名单已合并", **result}
 
 
 @app.delete("/api/weight-headcost/{sku}")
-def remove_weight_headcost(sku: str, request: Request, category_code: Optional[str] = Query(None, max_length=16), inventory_category: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
+def remove_weight_headcost(sku: str, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     normalized = sku.strip().upper()
-    # 删除同样按品类收口：越权的品类/库存类目直接 403，不静默改到别的类目上
-    category_code = guard_category(_admin, category_code)
-    inventory_category = guard_inventory_category(_admin, inventory_category)
-    try:
-        category = get_category(category_code, include_disabled=True, company_id=company)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    inventory_key = resolve_inventory_category(inventory_category)
-    if not delete_weight_entry(normalized, category["id"], inventory_key):
+    if not delete_weight_entry(normalized, company):
         raise HTTPException(status_code=404, detail="编号不在克重计算头程名单中")
-    audit.record(_admin, "weight_headcost.delete", "weight_headcost", normalized, f"从克重计算头程名单删除（品类 {category['code']}，库存类目 {inventory_key}）：{normalized}", request)
-    return {"message": "已删除", "sku": normalized, "inventory_category": inventory_key}
+    audit.record(_admin, "weight_headcost.delete", "weight_headcost", normalized, f"从公司克重名单删除：{normalized}", request)
+    return {"message": "已删除", "sku": normalized}
 
 
 @app.post("/api/admin/weight-headcost", status_code=201)
 def admin_create_weight_headcost(payload: WeightHeadcostCreateRequest, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     normalized = payload.sku.strip().upper()
-    if not normalized:
-        raise HTTPException(status_code=400, detail="编号不能为空")
+    if not normalized or company is None:
+        raise HTTPException(status_code=400, detail="编号或公司无效")
+    existed = weight_entry_exists(normalized, company)
     try:
-        category = get_category(guard_category(_admin, payload.category_code), include_disabled=True, company_id=company)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    inventory_key = resolve_inventory_category(guard_inventory_category(_admin, payload.inventory_category))
-    existed = weight_entry_exists(normalized, category["id"], inventory_key)
-    try:
-        item = save_weight_entry(normalized, payload.weight_g, category["id"], inventory_key)
+        item = save_weight_entry(normalized, payload.weight_g, company)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    audit.record(
-        _admin,
-        "weight_headcost.create",
-        "weight_headcost",
-        normalized,
-        f"{'覆盖' if existed else '新增'}克重计算头程名单（品类 {category['code']}，库存类目 {inventory_key}）：{normalized}（{item['weight_g']}g）",
-        request,
-    )
-    return {"message": "该编号已存在，已覆盖克重" if existed else "克重计算头程名单已添加", "item": item, "category": {"code": category["code"], "name": category["name"]}, "inventory_category": inventory_key}
+    audit.record(_admin, "weight_headcost.create", "weight_headcost", normalized, f"{'覆盖' if existed else '新增'}公司克重名单：{normalized}（{item['weight_g']}g）", request)
+    return {"message": "该编号已存在，已覆盖克重" if existed else "克重计算头程名单已添加", "item": item}
 
 
 @app.put("/api/admin/weight-headcost/{sku}")
 def admin_update_weight_headcost(sku: str, payload: WeightHeadcostUpdateRequest, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     normalized = sku.strip().upper()
-    if not normalized:
-        raise HTTPException(status_code=400, detail="编号不能为空")
-    try:
-        category = get_category(guard_category(_admin, payload.category_code), include_disabled=True, company_id=company)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    inventory_key = resolve_inventory_category(guard_inventory_category(_admin, payload.inventory_category))
-    if not weight_entry_exists(normalized, category["id"], inventory_key):
+    if not normalized or company is None:
+        raise HTTPException(status_code=400, detail="编号或公司无效")
+    if not weight_entry_exists(normalized, company):
         raise HTTPException(status_code=404, detail="编号不在克重计算头程名单中")
     try:
-        item = save_weight_entry(normalized, payload.weight_g, category["id"], inventory_key)
+        item = save_weight_entry(normalized, payload.weight_g, company)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    audit.record(_admin, "weight_headcost.update", "weight_headcost", normalized, f"更新克重计算头程名单（品类 {category['code']}，库存类目 {inventory_key}）：{normalized} → {item['weight_g']}g", request)
-    return {"message": "克重计算头程名单已更新", "item": item, "category": {"code": category["code"], "name": category["name"]}, "inventory_category": inventory_key}
+    audit.record(_admin, "weight_headcost.update", "weight_headcost", normalized, f"更新公司克重名单：{normalized} → {item['weight_g']}g", request)
+    return {"message": "克重计算头程名单已更新", "item": item}
 
 
 @app.post("/api/tasks", status_code=202)
@@ -2263,7 +1993,6 @@ async def create_task(
     delivery: UploadFile = File(...),
     half_headcost: Optional[UploadFile] = File(None),
     region_code: Optional[str] = Form(None),
-    category_code: Optional[str] = Form(None),
     user: dict = Depends(current_user),
     company: Optional[int] = Depends(company_scope),
 ):
@@ -2275,12 +2004,12 @@ async def create_task(
         validate_excel(half_headcost)
     try:
         # 快照按当前公司取：任务执行时用这份快照，不会因为管理员切了公司而算错成本
-        snapshot = await run_in_threadpool(lambda: region_snapshot(region_code, category_code, company_id=company))
+        snapshot = await run_in_threadpool(lambda: region_snapshot(region_code, company_id=company))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    bound_inventory = (snapshot.get("category", {}) or {}).get("inventory_category") or "A"
+    bound_inventory = require_inventory_profile(company)
     if not inventory_path_for(bound_inventory, company).exists():
-        raise HTTPException(status_code=409, detail=f"服务器尚未配置{bound_inventory}类目库存统计表")
+        raise HTTPException(status_code=409, detail="服务器尚未配置公司库存统计表")
     task = task_manager.create(
         sales.filename or "销售订单.xlsx",
         delivery.filename or "派送订单.xlsx",
@@ -2297,7 +2026,7 @@ async def create_task(
     except Exception:
         raise
     task_manager.queue(task["id"])
-    audit.record(user, "task.create", "task", task["id"], f"提交订单计算（区域 {snapshot['region']['code']} / 品类 {snapshot['category']['code']}）", request)
+    audit.record(user, "task.create", "task", task["id"], f"提交订单计算（区域 {snapshot['region']['code']}）", request)
     return task_manager.get(task["id"], user["id"])
 
 
@@ -2466,15 +2195,7 @@ def _resolve_permission_group_snapshot(group_id: int, company_id: int, group: Op
     company = get_company(int(company_id))
     if company is None or company.get("status") != "active":
         raise HTTPException(status_code=400, detail="用户归属公司不存在或已停用")
-    snapshot = permissions.normalize_permission_group(group["permissions"])
-    # 权限组全局共享；用户只能获得该公司当前启用的品类权限。
-    allowed_categories = {
-        str(category.get("code"))
-        for category in list_categories(company_id=company_id)
-    }
-    if "*" not in snapshot["categories"]:
-        snapshot["categories"] = [code for code in snapshot["categories"] if code in allowed_categories]
-    return snapshot
+    return permissions.normalize_permission_group(group["permissions"])
 
 
 def _normalized_permission_group_payload(payload: PermissionGroupCreateRequest) -> tuple[str, str, dict]:
@@ -2560,6 +2281,40 @@ def admin_update_company(company_id: int, payload: CompanyUpdateRequest, request
     return company
 
 
+@app.get("/api/admin/company-business-profile")
+def admin_get_company_business_profile(
+    company_id: Optional[int] = Query(None, ge=1),
+    _admin: dict = Depends(admin_access),
+    current_company: Optional[int] = Depends(company_scope),
+):
+    target = company_id or current_company
+    if target is None:
+        raise HTTPException(status_code=400, detail="请先选择公司")
+    try:
+        return get_company_business_profile(target)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.put("/api/admin/company-business-profile")
+def admin_update_company_business_profile(
+    payload: CompanyBusinessProfileRequest,
+    request: Request,
+    company_id: Optional[int] = Query(None, ge=1),
+    current_company: Optional[int] = Depends(company_scope),
+    admin: dict = Depends(admin_access),
+):
+    target = company_id or current_company
+    if target is None or get_company(target) is None:
+        raise HTTPException(status_code=400, detail="请选择有效公司")
+    try:
+        updated = update_company_business_profile(target, payload.profile, payload.set_types)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    audit.record(admin, "company.business_profile.update", "company", str(target), f"更新公司业务档案：{updated['profile_label']}", request)
+    return updated
+
+
 @app.delete("/api/admin/companies/{company_id}")
 def admin_delete_company(company_id: int, request: Request, admin: dict = Depends(admin_access)):
     try:
@@ -2572,8 +2327,7 @@ def admin_delete_company(company_id: int, request: Request, admin: dict = Depend
 
 @app.get("/api/admin/users")
 def admin_users(_admin: dict = Depends(admin_access)):
-    """用户列表。每项带权限快照：区分「未配置（走默认）」与「显式全关」，
-    并把品类通配符翻译成 `categories_all`，前端不需要知道哨兵与 `*`。"""
+    """用户列表。每项带权限快照：区分「未配置（走默认）」与「显式全关」。"""
     return {"items": [{**user, **permissions.snapshot_for_admin(user)} for user in list_users()]}
 
 
@@ -2697,7 +2451,6 @@ def approve_user(
                 company_id=company_id,
                 modules=snapshot["modules"],
                 store_modules=snapshot["store_modules"],
-                categories=snapshot["categories"],
                 admin_modules=permissions.admin_modules_for_storage(snapshot["admin_modules"]),
             )
             permission_group_name = permission_group["name"]
@@ -2731,17 +2484,15 @@ def disable_user(user_id: int, request: Request, _admin: dict = Depends(admin_ac
 def admin_bulk_update_users(payload: AdminUserBulkUpdateRequest, request: Request, _admin: dict = Depends(admin_access)):
     """批量改资料 / 状态 / 权限。
 
-    权限字段和模块权限面板同构：`modules` / `store_modules` 传空数组 = 显式全关，
-    `categories` 传 `["*"]` = 全部品类。
+    权限字段和模块权限面板同构：`modules` / `store_modules` 传空数组 = 显式全关。
     """
     fields = payload.model_fields_set
-    permission_fields = {"modules", "store_modules", "categories", "admin_modules"}
+    permission_fields = {"modules", "store_modules", "admin_modules"}
     approval_group_id = payload.permission_group_id if payload.status == "approved" else None
     if payload.permission_group_id is not None and approval_group_id is None:
         raise HTTPException(status_code=400, detail="权限组只能用于审核通过待审核用户")
     if not fields.intersection({"display_name", "note", "status", "store_access", "company_id", "permission_group_id"} | permission_fields):
         raise HTTPException(status_code=400, detail="请至少选择一个要批量修改的字段")
-    known_categories = {str(c.get("code")) for c in list_categories()}
     try:
         if approval_group_id is not None:
             if _admin.get("role") != "admin":
@@ -2764,7 +2515,7 @@ def admin_bulk_update_users(payload: AdminUserBulkUpdateRequest, request: Reques
             for user in target_users.values():
                 target_company = company_id if company_id is not None else user.get("company_id")
                 if target_company is None:
-                    raise HTTPException(status_code=400, detail="用户没有归属公司，无法校验权限组品类")
+                    raise HTTPException(status_code=400, detail="用户没有归属公司")
                 if target_company not in resolved_groups:
                     resolved_groups[target_company] = _resolve_permission_group_snapshot(approval_group_id, int(target_company), permission_group)
             try:
@@ -2791,7 +2542,6 @@ def admin_bulk_update_users(payload: AdminUserBulkUpdateRequest, request: Reques
             store_access=payload.store_access if "store_access" in fields else None,
             modules=permissions.modules_for_storage(payload.modules) if "modules" in fields else None,
             store_modules=permissions.store_modules_for_storage(payload.store_modules) if "store_modules" in fields else None,
-            categories=permissions.normalize_categories(payload.categories, known_categories) if "categories" in fields else None,
             admin_modules=permissions.admin_modules_for_storage(payload.admin_modules) if "admin_modules" in fields else None,
             company_id=payload.company_id if "company_id" in fields else None,
         )
@@ -2849,11 +2599,6 @@ def admin_update_user(user_id: int, payload: AdminUserUpdateRequest, request: Re
     # 模块权限：只传了的才改，未传保持原样；空列表 = 显式全关（写哨兵，不退化成默认）
     modules = permissions.modules_for_storage(payload.modules) if "modules" in fields else None
     store_modules = permissions.store_modules_for_storage(payload.store_modules) if "store_modules" in fields else None
-    # 品类权限：接受真实存在的品类 code 与通配符 `*`，去重保序；空列表 = 没有任何品类
-    categories = None
-    if "categories" in fields:
-        known = {str(c.get("code")) for c in list_categories()}
-        categories = permissions.normalize_categories(payload.categories, known)
     # 后台管理权限：空列表 = 没有任何后台权限（不走哨兵）；`*` = 全部可下放模块。
     # `users` / `system` 在 normalize 里被过滤，防止借「用户管理」给自己提权。
     admin_modules = permissions.admin_modules_for_storage(payload.admin_modules) if "admin_modules" in fields else None
@@ -2866,7 +2611,6 @@ def admin_update_user(user_id: int, payload: AdminUserUpdateRequest, request: Re
         store_access=store_access,
         modules=modules,
         store_modules=store_modules,
-        categories=categories,
         admin_modules=admin_modules,
         company_id=payload.company_id if "company_id" in fields else None,
     )
@@ -2880,8 +2624,6 @@ def admin_update_user(user_id: int, payload: AdminUserUpdateRequest, request: Re
         changed.append("password")
     if fields.intersection({"modules", "store_modules"}):
         changed.append("权限")
-    if "categories" in fields:
-        changed.append("品类权限")
     if "admin_modules" in fields:
         changed.append("后台权限")
     if "company_id" in fields:
@@ -2912,111 +2654,44 @@ def admin_delete_user(user_id: int, request: Request, _admin: dict = Depends(adm
 
 
 @app.get("/api/admin/settings")
-def admin_get_settings(
-    region_code: Optional[str] = Query(None, max_length=16),
-    category_code: Optional[str] = Query(None, max_length=16),
-    _admin: dict = Depends(admin_access),
-    company: Optional[int] = Depends(company_scope),
-):
+def admin_get_settings(region_code: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     try:
-        category_code = guard_category(_admin, category_code)
-        return get_region_profile(region_code, category_code, include_disabled=True, company_id=company)["settings"]
+        return get_region_profile(region_code, include_disabled=True, company_id=company)["settings"]
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @app.put("/api/admin/settings")
-def admin_update_settings(
-    payload: SettingsPayload,
-    request: Request,
-    region_code: Optional[str] = Query(None, max_length=16),
-    category_code: Optional[str] = Query(None, max_length=16),
-    admin: dict = Depends(admin_access),
-    company: Optional[int] = Depends(company_scope),
-):
+def admin_update_settings(payload: SettingsPayload, request: Request, region_code: Optional[str] = Query(None, max_length=16), admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     try:
-        category_code = guard_category(admin, category_code)
-        profile = get_region_profile(region_code, category_code, include_disabled=True, company_id=company)
-        updated = update_region(profile["code"], {**profile, "settings": payload.model_dump()}, admin["id"], category_code=profile["category"]["code"], company_id=company)
-        audit.record(admin, "settings.update", "region", f"{profile['code']}/{profile['category']['code']}", "更新成本参数", request)
+        profile = get_region_profile(region_code, include_disabled=True, company_id=company)
+        updated = update_region(profile["code"], {**profile, "settings": payload.model_dump()}, admin["id"], company_id=company)
+        audit.record(admin, "settings.update", "region", profile["code"], "更新公司区域成本参数", request)
         return updated["settings"]
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@app.get("/api/admin/categories")
-def admin_categories(_admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
-    return {"items": list_categories(include_disabled=True, company_id=company), "template_types": TEMPLATE_TYPES}
-
-
-@app.post("/api/admin/categories", status_code=201)
-def admin_create_category(payload: CategoryCreateRequest, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
-    try:
-        category = create_category(payload.model_dump(), _admin["id"], company_id=company)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    audit.record(_admin, "category.create", "category", category["code"], f"新增品类 {category['name']}（模版 {category['template_label']}）", request)
-    return category
-
-
-@app.put("/api/admin/categories/{code}")
-def admin_update_category(code: str, payload: CategoryUpdateRequest, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
-    try:
-        category = update_category(code, payload.model_dump(), _admin["id"], company_id=company)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    audit.record(_admin, "category.update", "category", category["code"], f"更新品类 {category['name']}", request)
-    return category
-
-
-@app.delete("/api/admin/categories/{code}")
-def admin_delete_category(code: str, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
-    try:
-        delete_category(code, company_id=company)
-        audit.record(_admin, "category.delete", "category", code.strip().upper(), "删除品类及其配置", request)
-        return {"message": "品类已删除", "code": code.strip().upper()}
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@app.post("/api/admin/region-configs/backfill")
-def admin_backfill_region_configs(request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
-    """给「区域 × 品类」补齐缺失的成本/活动配置行（先建品类、后加区域时会缺）。"""
-    result = backfill_region_configs(company)
-    audit.record(_admin, "region_config.backfill", "settings", f"company/{company or 'default'}", f"补齐区域配置 {result['created']} 条", request)
-    return result
-
-
 @app.get("/api/admin/activity-settings/skc-rules")
-def admin_get_activity_skc_rules(category_code: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
-    try:
-        category = get_category(category_code, include_disabled=True, company_id=company)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    return category_skc_rules(category)
+def admin_get_activity_skc_rules(_admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
+    profile = get_company_business_profile(company)
+    rules = normalize_parse_config(get_activity_skc_rules(company), allowed_pieces=frozenset(profile["set_keys"]))
+    return rules or business_profile_defaults(profile["profile"], profile["set_types"])["activity"]["default_skc_rules"]
 
 
 @app.put("/api/admin/activity-settings/skc-rules")
-def admin_update_activity_skc_rules(
-    payload: ActivitySkuRulesPayload,
-    request: Request,
-    category_code: Optional[str] = Query(None, max_length=16),
-    _admin: dict = Depends(admin_access),
-    company: Optional[int] = Depends(company_scope),
-):
+def admin_update_activity_skc_rules(payload: ActivitySkuRulesPayload, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     try:
-        category = get_category(category_code, include_disabled=True, company_id=company)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    try:
-        rules = normalize_parse_config(payload.model_dump(), allowed_pieces=category_allowed_pieces(category))
+        profile = get_company_business_profile(company)
+        rules = normalize_parse_config(payload.model_dump(), allowed_pieces=frozenset(profile["set_keys"]))
         if rules is None:
             raise ValueError("默认SKC识别规则不能为空")
-        saved = save_activity_skc_rules(rules, category["code"], company)
-        audit.record(_admin, "activity_rules.update", "settings", f"skc_rules/{category['code']}", "更新默认SKC识别规则", request)
+        saved = save_activity_skc_rules(rules, company_id=company)
+        audit.record(_admin, "activity_rules.update", "settings", f"company/{company}", "更新公司默认 SKC 识别规则", request)
         return saved
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
 
 @app.get("/api/admin/regions")
 def admin_regions(_admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
@@ -3024,10 +2699,9 @@ def admin_regions(_admin: dict = Depends(admin_access), company: Optional[int] =
 
 
 @app.get("/api/admin/regions/{code}")
-def admin_region(code: str, category_code: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
+def admin_region(code: str, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     try:
-        category_code = guard_category(_admin, category_code)
-        return get_region_profile(code, category_code, include_disabled=True, company_id=company)
+        return get_region_profile(code, include_disabled=True, company_id=company)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -3043,9 +2717,9 @@ def admin_create_region(payload: RegionCreateRequest, request: Request, admin: d
 
 
 @app.put("/api/admin/regions/{code}")
-def admin_update_region(code: str, payload: RegionUpdateRequest, request: Request, category_code: Optional[str] = Query(None, max_length=16), admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
+def admin_update_region(code: str, payload: RegionUpdateRequest, request: Request, admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     try:
-        region = update_region(code, payload.model_dump(), admin["id"], category_code=category_code, company_id=company)
+        region = update_region(code, payload.model_dump(), admin["id"], company_id=company)
         audit.record(admin, "region.update", "region", region["code"], "更新区域配置", request)
         return region
     except (TypeError, ValueError) as exc:

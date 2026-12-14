@@ -37,6 +37,8 @@ def _alembic(env: dict, *args: str) -> subprocess.CompletedProcess:
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
 
 

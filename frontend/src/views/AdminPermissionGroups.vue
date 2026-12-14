@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { Delete, Edit, Plus, Refresh } from '@element-plus/icons-vue'
-import { deletePermissionGroup, getAdminCategories, getPermissionCatalog, getPermissionGroups } from '../api'
+import { deletePermissionGroup, getPermissionCatalog, getPermissionGroups } from '../api'
 import type { PermissionGroup } from '../api'
 import type { PermissionCatalog } from '../types'
 import { confirmAction, notifyError, notifySuccess } from '../feedback'
@@ -10,7 +10,6 @@ import PermissionEditor from '../components/PermissionEditor.vue'
 
 const groups = ref<PermissionGroup[]>([])
 const catalog = ref<PermissionCatalog | null>(null)
-const categories = ref<Array<{ code: string; name: string }>>([])
 const loading = ref(false)
 const editorVisible = ref(false)
 const editing = ref<PermissionGroup | null>(null)
@@ -18,14 +17,9 @@ const editing = ref<PermissionGroup | null>(null)
 async function load() {
   loading.value = true
   try {
-    const [groupRows, permissionCatalog, categoryPage] = await Promise.all([
-      getPermissionGroups(),
-      getPermissionCatalog(),
-      getAdminCategories(),
-    ])
+    const [groupRows, permissionCatalog] = await Promise.all([getPermissionGroups(), getPermissionCatalog()])
     groups.value = groupRows
     catalog.value = permissionCatalog
-    categories.value = (categoryPage.items || []).filter((item) => item.enabled).map((item) => ({ code: item.code, name: item.name }))
   } catch (error) {
     notifyError(error)
   } finally {
@@ -61,8 +55,7 @@ async function editorSaved() {
 function permissionSummary(group: PermissionGroup): string {
   const p = group.permissions
   const count = p.modules.length + p.store_modules.length + p.admin_modules.length
-  const categoryText = p.categories.includes('*') ? '全部品类' : `${p.categories.length} 个品类`
-  return `${count} 项权限 · ${categoryText}`
+  return `${count} 项权限`
 }
 
 onMounted(load)
@@ -71,7 +64,7 @@ onMounted(load)
 <template>
   <div class="admin-page">
     <section class="section-band">
-      <AdminPageHeader title="权限组" description="保存常用的功能与品类权限组合；套用到用户后是独立快照，后续修改权限组不会改动已有用户。">
+      <AdminPageHeader title="权限组" description="保存常用的功能权限组合；套用到用户后是独立快照，后续修改权限组不会改动已有用户。">
         <template #actions>
           <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
           <el-button type="primary" :icon="Plus" @click="openCreate">新建权限组</el-button>
@@ -107,7 +100,6 @@ onMounted(load)
       :group="editing"
       :users="[]"
       :catalog="catalog"
-      :categories="categories"
       @saved="editorSaved"
     />
   </div>

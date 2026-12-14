@@ -1,18 +1,12 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
+import { onMounted, ref } from 'vue'
 import { Delete, Edit, Plus, Search, Upload } from '@element-plus/icons-vue'
 import type { UploadFile } from 'element-plus'
-import { createWeightHeadcost, deleteWeightHeadcost, getCategories, getWeightHeadcost, importWeightHeadcost, updateWeightHeadcost } from '../api'
+import { createWeightHeadcost, deleteWeightHeadcost, getWeightHeadcost, importWeightHeadcost, updateWeightHeadcost } from '../api'
 import { confirmAction, notifyError, notifySuccess } from '../feedback'
-import type { CategorySummary, WeightHeadcostItem } from '../types'
+import type { WeightHeadcostItem } from '../types'
 
-// 作为「库存管理」页的标签内容使用。
-// 库存类目由页面顶部的切换器统一控制（父级传入），此处不再单独提供选择器。
-const props = defineProps<{ inventoryCategory: string }>()
-
-const businessCategories = ref<CategorySummary[]>([])
-// 由库存类目反查对应品类：顶部的切换器因此可以完整控制本名单
-const categoryCode = ref('')
+// 公司级克重计算头程名单，不按业务品类拆分。
 
 const query = ref('')
 const items = ref<WeightHeadcostItem[]>([])
@@ -29,24 +23,10 @@ const editingSku = ref('')
 const form = ref({ sku: '', weight_g: 0 })
 const previewHeadcost = ref(0)
 
-function resolveCategoryCode() {
-  const match = businessCategories.value.find((item) => (item.inventory_category || 'A') === props.inventoryCategory)
-  categoryCode.value = match?.code || ''
-}
-
-async function loadBusinessCategories() {
-  try {
-    businessCategories.value = await getCategories()
-  } catch {
-    businessCategories.value = []
-  }
-  resolveCategoryCode()
-}
-
 async function load() {
   loading.value = true
   try {
-    const data = await getWeightHeadcost(query.value, page.value, pageSize, categoryCode.value || undefined, props.inventoryCategory)
+    const data = await getWeightHeadcost(query.value, page.value, pageSize)
     items.value = data.items
     total.value = data.total
   } catch (error) {
@@ -110,7 +90,7 @@ async function saveEntry() {
     }
     saving.value = true
     try {
-      const data = await createWeightHeadcost({ sku, weight_g: weightG, category_code: categoryCode.value || undefined, inventory_category: props.inventoryCategory })
+      const data = await createWeightHeadcost({ sku, weight_g: weightG })
       notifySuccess(data.message || '克重计算头程名单已添加')
       dialogVisible.value = false
       page.value = 1
@@ -125,7 +105,7 @@ async function saveEntry() {
   if (!editingSku.value) return
   saving.value = true
   try {
-    const data = await updateWeightHeadcost(editingSku.value, { weight_g: weightG, category_code: categoryCode.value || undefined, inventory_category: props.inventoryCategory })
+    const data = await updateWeightHeadcost(editingSku.value, { weight_g: weightG })
     notifySuccess(data.message || '克重计算头程名单已更新')
     dialogVisible.value = false
     editingSku.value = ''
@@ -141,7 +121,7 @@ async function handleImportFile(file: UploadFile) {
   if (!file.raw) return
   uploading.value = true
   try {
-    const result = await importWeightHeadcost(file.raw, categoryCode.value || undefined, props.inventoryCategory)
+    const result = await importWeightHeadcost(file.raw)
     notifySuccess(`提取 ${result.incoming} 个，新增 ${result.added} 个，更新 ${result.updated} 个，当前共 ${result.total} 个`)
     page.value = 1
     await load()
@@ -155,7 +135,7 @@ async function handleImportFile(file: UploadFile) {
 async function remove(item: WeightHeadcostItem) {
   if (!await confirmAction(`从克重计算头程名单删除 ${item.sku}？`, '确认删除')) return
   try {
-    await deleteWeightHeadcost(item.sku, categoryCode.value || undefined, props.inventoryCategory)
+    await deleteWeightHeadcost(item.sku)
     notifySuccess('已删除')
     await load()
   } catch (error) {
@@ -163,16 +143,7 @@ async function remove(item: WeightHeadcostItem) {
   }
 }
 
-watch(() => props.inventoryCategory, () => {
-  resolveCategoryCode()
-  page.value = 1
-  void load()
-})
-
-onMounted(async () => {
-  await loadBusinessCategories()
-  void load()
-})
+onMounted(() => { void load() })
 
 defineExpose({ reload })
 </script>
@@ -204,7 +175,7 @@ defineExpose({ reload })
       <div class="subpage-title">
         <div>
           <h2>克重计算头程</h2>
-          <p>共 {{ total }} 个编号（{{ inventoryCategory }} 类目），头程 = 克重 × 0.017，支持导入、单条添加与编辑</p>
+          <p>共 {{ total }} 个编号，头程 = 克重 × 0.017，支持导入、单条添加与编辑</p>
         </div>
       </div>
     </div>

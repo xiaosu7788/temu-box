@@ -26,7 +26,7 @@ Temu-Box 是 Temu 订单成本计算、库存管理和批量报名活动处理�
 | 改店铺管理（登录、客服、商品） | [`AGENTS.md`](AGENTS.md)「店铺管理模块」→ `backend/app/services/store_*.py` |
 | 改 bridge（上游 Node 服务） | [`bridge/README.md`](bridge/README.md)（补丁清单）+ [`AGENTS.md`](AGENTS.md)「店铺管理模块」 |
 | 加数据库字段 / 改表结构 | [`docs/context/DECISIONS.md`](docs/context/DECISIONS.md) D3 → [`docs/context/RISKS.md`](docs/context/RISKS.md) R5 → `backend/migrations/versions/` |
-| 改用户权限、品类权限 | [`docs/context/DECISIONS.md`](docs/context/DECISIONS.md) D1 / D2 → `backend/app/services/permissions.py` |
+| 改用户/后台权限 | [`AGENTS.md`](AGENTS.md)「其他领域」→ `backend/app/services/permissions.py`；公司数据域见 `backend/app/services/auth.py` |
 | 改前端页面或组件 | `frontend/src/views/`、`frontend/src/components/` |
 | 改前端反馈（消息/确认框） | `frontend/src/feedback.ts`（`check:feedback` 会拦截裸 `confirm`） |
 | 跑测试 | [`AGENTS.md`](AGENTS.md)「常用命令」 |

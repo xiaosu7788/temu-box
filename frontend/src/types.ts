@@ -1,21 +1,12 @@
 export interface InventoryStatus {
-  path: string
   exists: boolean
   cache_exists: boolean
   cache_valid: boolean
   sku_count: number
   size: number | null
   modified_at: string | null
-}
-
-export interface InventoryCategory {
-  key: string
-  label: string
-  mode?: string
-  code_pattern?: string | null
-  price_max?: number
-  enabled?: boolean
-  sort_order?: number
+  /** 公司未配置库存解析逻辑时为 false；解析器标识不向前端公开。 */
+  inventory_enabled?: boolean
 }
 
 export interface InventoryDiffItem {
@@ -26,7 +17,6 @@ export interface InventoryDiffItem {
 export interface InventoryPreview {
   uploaded_at: string
   sku_count: number
-  inventory_category?: string
   diff: {
     changed: InventoryDiffItem[]
     added: InventoryDiffItem[]
@@ -62,8 +52,6 @@ export interface TaskItem {
   download_ready: boolean
   region_code: string
   region_name: string
-  category_code: string
-  category_name: string
   config_version: number
 }
 
@@ -213,8 +201,6 @@ export interface ActivityTaskItem {
   download_ready: boolean
   region_code: string
   region_name: string
-  category_code: string
-  category_name: string
   config_version: number
 }
 
@@ -233,8 +219,6 @@ export interface User {
   modules?: string[]
   /** 店铺管理二级模块权限 */
   store_modules?: string[]
-  /** 品类权限（Category.code）：空 = 没有任何品类 */
-  categories?: string[]
   /** 后台管理权限（/admin 页面 key）：空 = 没有任何后台权限 */
   admin_modules?: string[]
   /** 所属公司（数据域）：决定能访问哪家公司的业务数据；null = 未分配 */
@@ -246,8 +230,6 @@ export interface User {
   /** 是否被管理员显式配置过（false = 还按默认策略生效） */
   modules_configured?: boolean
   store_modules_configured?: boolean
-  /** 品类范围是否「全部品类（含以后新增）」 */
-  categories_all?: boolean
   /** 后台权限是否「全部可下放模块」 */
   admin_modules_all?: boolean
   /** 实际生效的模块（未配置时是默认值） */
@@ -288,7 +270,6 @@ export interface PermissionCatalog {
   /** 不可下放的模块 key（users / system / companies）：只能 role=admin 使用 */
   admin_only: string[]
   templates: PermissionTemplate[]
-  all_categories: string
   defaults: { modules: string[]; store_modules: string[] }
 }
 
@@ -1038,46 +1019,24 @@ export interface RegionSummary {
   sort_order: number
 }
 
-export type CategoryTemplateType = 'set_based' | 'no_set' | 'custom_set'
+export type BusinessProfileType = 'set_based' | 'no_set' | 'custom_set'
 
-export interface CategoryBrief {
-  id: number
-  code: string
-  name: string
-  template_type: CategoryTemplateType
-  template_label: string
+export interface BusinessProfile {
+  company_id: number
+  profile: BusinessProfileType
+  profile_label: string
   set_types: number[]
-}
-
-export interface CategorySummary extends CategoryBrief {
-  // null = 全部区域开放；数组 = 开放的区域代码列表
-  allowed_regions: string[] | null
-  // 绑定的库存类目（A/B...；null = 默认 A）
-  inventory_category?: string | null
-  enabled: boolean
-  is_default: boolean
-  sort_order: number
-  created_at?: string | null
-  updated_at?: string | null
-}
-
-export interface TemplateTypeInfo {
-  label: string
-  description: string
-  customizable: boolean
-}
-
-export interface CategoryPage {
-  items: CategorySummary[]
-  template_types: Record<CategoryTemplateType, TemplateTypeInfo>
+  order_types: string[]
+  set_keys: number[]
 }
 
 export interface RegionProfile extends RegionSummary {
+  company_id: number
+  business_profile: BusinessProfile
   order_strategy: string
   activity_strategy: string
   order_version: number
   activity_version: number
-  category: CategoryBrief
   settings: AppSettings
 }
 

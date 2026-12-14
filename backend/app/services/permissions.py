@@ -1,19 +1,4 @@
-"""模块权限：一级模块 + 店铺管理下的二级模块。
-
-## 三种状态必须区分清楚
-
-- **未配置**：`users.modules` 是空数组（历史数据、刚注册的账号）。生效值按默认
-  策略给（除店铺外全开），否则新加中间件时所有人都会被 403 挡住。
-- **显式无权限**：存哨兵 `["none"]`。管理员在「用户管理」把模块全部关掉时写这个值，
-  生效值为空数组 —— 和品类的「空 = 无权限」保持一致，不能悄悄给回默认。
-- **已授权**：正常 key 列表。
-
-写入永远走 `modules_for_storage` / `store_modules_for_storage`：传空列表 = 显式无权限，
-由服务端转成哨兵，所以 API 调用方不需要知道哨兵的存在。
-
-品类权限用 `ALL_CATEGORIES = "*"` 表示「全部品类（含以后新增）」；空数组仍然是
-「没有任何品类权限」（见 DECISIONS D1）。
-"""
+"""模块权限：一级模块 + 店铺管理下的二级模块。公司归属是业务数据边界。"""
 
 from __future__ import annotations
 
@@ -24,9 +9,6 @@ from app.tool_catalog import TOOLS, tool_module_key
 
 # 哨兵：显式「一个都不给」。它不是合法 key，normalize 时特殊处理。
 NONE_MARKER = "none"
-
-# 品类权限通配符：全部品类，包含之后新建的品类。
-ALL_CATEGORIES = "*"
 
 # 一级模块。key 与前端菜单/路由保持一致；group/desc 供权限面板分组与说明。
 MODULES = [
@@ -188,13 +170,6 @@ ADMIN_MODULES = [
         "group": "业务配置",
         "parent": "inventory",
         "desc": "后台「库存管理」里的克重计算头程标签页：查看、导入、增删",
-    },
-    {
-        "key": "categories",
-        "label": "品类管理",
-        "path": "/admin/categories",
-        "group": "业务配置",
-        "desc": "品类、站点映射、品类计算参数",
     },
     {
         "key": "regions",
@@ -417,12 +392,10 @@ ADMIN_PATH_MODULES = (
     ("/api/admin/weight-headcost", "weight_headcost"),
     # 后台库存页的上传/预览/重建与头程导入走的是不带 admin 前缀的老路径，
     # 但依赖同样是 admin_access。不登记这里，被授权用户会被当成「未登记路径」403。
-    # 注意：`/api/inventory/categories`、`/api/inventory/items`(GET)、`/api/inventory/status`
-    # 是**用户端**接口（current_user），不走 admin_access，登记不会影响它们。
+    # 注意：`/api/inventory/items` (GET) 是用户端接口（current_user），不走 admin_access。
     ("/api/inventory", "inventory"),
     ("/api/half-headcost", "half_headcost"),
     ("/api/weight-headcost", "weight_headcost"),
-    ("/api/admin/categories", "categories"),
     ("/api/admin/regions", "regions"),
     ("/api/admin/region-configs", "settings"),
     ("/api/admin/settings", "settings"),
@@ -474,8 +447,8 @@ def headcost_access_for(path: str) -> Optional[tuple[str, str]]:
 def normalize_admin_modules(value) -> list[str]:
     """过滤非法 key 并去重；`*` 单独保留。`ADMIN_ONLY_KEYS` 永远不能写进来。"""
     items = [str(x).strip() for x in (value or []) if str(x).strip()]
-    if ALL_CATEGORIES in items:
-        return [ALL_CATEGORIES]
+    if "*" in items:
+        return ["*"]
     return [k for k in ADMIN_MODULE_KEYS if k in items and k not in ADMIN_ONLY_KEYS]
 
 
@@ -497,7 +470,7 @@ def admin_modules_of(user: dict) -> list[str]:
     if (user.get("role") or "") == "admin":
         return list(ADMIN_MODULE_KEYS)
     raw = _as_list(user.get("admin_modules"))
-    if ALL_CATEGORIES in raw:
+    if "*" in raw:
         return list(GRANTABLE_ADMIN_KEYS)
     return [k for k in ADMIN_MODULE_KEYS if k in raw and k not in ADMIN_ONLY_KEYS]
 
@@ -522,7 +495,6 @@ def catalog() -> dict:
         "admin_modules": ADMIN_MODULES,
         "admin_only": list(ADMIN_ONLY_KEYS),
         "templates": TEMPLATES,
-        "all_categories": ALL_CATEGORIES,
         "defaults": {
             "modules": list(DEFAULT_USER_MODULES),
             "store_modules": list(STORE_MODULE_KEYS),
@@ -541,14 +513,9 @@ def apply_to_form(user: dict) -> dict:
 
 
 def snapshot_for_admin(user: dict) -> dict:
-    """给后台「用户管理」列表用的权限快照。
-
-    和 `apply_to_form` 的区别：这里要区分「未配置（走默认）」和「显式全关」，
-    并把品类通配符翻译成 `categories_all`，前端不需要知道哨兵与 `*` 的存在。
-    """
+    """给后台「用户管理」列表用的权限快照。"""
     raw_modules = user.get("modules")
     raw_store = user.get("store_modules")
-    raw_categories = _as_list(user.get("categories"))
     raw_admin = _as_list(user.get("admin_modules"))
     store_enabled = "store" in modules_of(user)
     return {
@@ -556,10 +523,8 @@ def snapshot_for_admin(user: dict) -> dict:
         "store_modules": [] if has_none_marker(raw_store) else normalize_store_modules(_as_list(raw_store)),
         "modules_configured": bool(_as_list(raw_modules)),
         "store_modules_configured": bool(_as_list(raw_store)),
-        "categories": [c for c in raw_categories if c != ALL_CATEGORIES],
-        "categories_all": ALL_CATEGORIES in raw_categories,
-        "admin_modules": [k for k in raw_admin if k != ALL_CATEGORIES],
-        "admin_modules_all": ALL_CATEGORIES in raw_admin,
+        "admin_modules": [k for k in raw_admin if k != "*"],
+        "admin_modules_all": "*" in raw_admin,
         "effective_modules": modules_of(user),
         "effective_store_modules": store_modules_of(user) if store_enabled else [],
         "effective_admin_modules": admin_modules_of(user),
@@ -567,8 +532,8 @@ def snapshot_for_admin(user: dict) -> dict:
     }
 
 
-def normalize_permission_group(value, known_categories: Optional[set[str]] = None) -> dict:
-    """权限组只保存四个权限范围的逻辑快照，不保存 users 表的哨兵值。"""
+def normalize_permission_group(value) -> dict:
+    """权限组只保存模块权限的逻辑快照，不保存 users 表的哨兵值。"""
     if not isinstance(value, dict):
         raise ValueError("权限组权限格式不正确")
     modules = set(normalize_modules(value.get("modules")))
@@ -587,33 +552,8 @@ def normalize_permission_group(value, known_categories: Optional[set[str]] = Non
                 admin_modules.discard(item["key"])
             else:
                 admin_modules.add(parent)
-    raw_categories = value.get("categories", [])
-    if not isinstance(raw_categories, list) or len(raw_categories) > 100:
-        raise ValueError("权限组品类范围最多可包含 100 项")
-    if any(len(str(code).strip()) > 40 for code in raw_categories):
-        raise ValueError("品类代码长度不能超过 40 个字符")
-    if any(not str(code).strip() for code in raw_categories):
-        raise ValueError("权限组品类代码不能为空")
     return {
         "modules": normalize_modules(list(modules)),
         "store_modules": normalize_store_modules(list(store_modules)),
-        "categories": normalize_categories(raw_categories, known_categories),
         "admin_modules": normalize_admin_modules(list(admin_modules)),
     }
-
-
-def normalize_categories(value, known: Optional[set[str]] = None) -> list[str]:
-    """品类权限归一化：允许 `*`，其余必须是已知品类 code。"""
-    out: list[str] = []
-    for code in value or []:
-        code = str(code).strip()
-        if not code:
-            continue
-        if code != ALL_CATEGORIES and known is not None and code not in known:
-            continue
-        if code not in out:
-            out.append(code)
-    # 有通配符时不必再列具体品类
-    if ALL_CATEGORIES in out:
-        return [ALL_CATEGORIES]
-    return out

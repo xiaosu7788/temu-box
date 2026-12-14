@@ -6,7 +6,6 @@ import {
   bulkUpdateAdminUsers,
   deleteAdminUser,
   getAdminUsers,
-  getCategories,
   getCompanies,
   getMe,
   getPermissionCatalog,
@@ -38,9 +37,6 @@ const permissionVisible = ref(false)
 const permissionUsers = ref<User[]>([])
 const catalog = ref<PermissionCatalog | null>(null)
 
-/** 可供分配的品类（管理员接口一次拿全量） */
-const categoryOptions = ref<Array<{ code: string; name: string }>>([])
-
 /** 公司分组（数据域）：绑定后该用户只能访问本公司的业务数据 */
 const companyOptions = ref<Company[]>([])
 
@@ -70,9 +66,8 @@ function approvalGroupSuffix(): string {
 
 function approvalGroupSummary(group: PermissionGroup): string {
   const modules = group.permissions.modules.length + group.permissions.store_modules.length
-  const categoryText = group.permissions.categories.includes('*') ? '全部品类' : `${group.permissions.categories.length} 项品类`
   const adminText = group.permissions.admin_modules.length ? ` · ${group.permissions.admin_modules.length} 个后台页面` : ''
-  return `${modules} 项权限 · ${categoryText}${adminText}`
+  return `${modules} 项权限${adminText}`
 }
 
 function companyNameOf(id: number | null): string {
@@ -140,7 +135,7 @@ const keyword = ref('')
 const statusFilter = ref<'all' | 'pending' | 'approved' | 'rejected'>('all')
 /** 公司筛选：'all' = 全部；'none' = 未分配公司；数字 = 指定公司 */
 const companyFilter = ref<'all' | 'none' | number>('all')
-const permFilter = ref<'all' | 'no_modules' | 'no_categories' | 'store'>('all')
+const permFilter = ref<'all' | 'no_modules' | 'store'>('all')
 
 const moduleLabels = computed(() => {
   const map: Record<string, string> = {}
@@ -167,18 +162,11 @@ function storeTag(user: User): string {
   return subs.map((key) => storeLabels.value[key] || key).slice(0, 2).join(' · ')
 }
 
-function categoryText(user: User): string {
-  if (user.categories_all) return '全部品类'
-  const count = (user.categories ?? []).length
-  return count ? `${count} 个品类` : '未配置品类'
-}
-
 /** 后台管理权限的中文名（列表里只显示前 1~2 个，多了显示数量） */
 const adminLabels: Record<string, string> = {
   monitoring: '系统监控',
   tasks: '任务记录',
   inventory: '库存管理',
-  categories: '品类管理',
   regions: '区域设置',
   settings: '成本参数',
   activity: '活动设置',
@@ -218,10 +206,6 @@ const filteredUsers = computed(() => {
       if (user.role === 'admin') return false
       if (effectiveModules(user).length) return false
     }
-    if (permFilter.value === 'no_categories') {
-      if (user.role === 'admin') return false
-      if (user.categories_all || (user.categories ?? []).length) return false
-    }
     if (permFilter.value === 'store') {
       if (user.role !== 'admin' && !effectiveModules(user).includes('store')) return false
     }
@@ -234,20 +218,18 @@ const stats = computed(() => {
   return {
     total: normal.length,
     pending: normal.filter((user) => user.status === 'pending').length,
-    noCategory: normal.filter((user) => !user.categories_all && !(user.categories ?? []).length).length,
     store: normal.filter((user) => effectiveModules(user).includes('store')).length,
   }
 })
 
 /** 指标卡既是概览也是快捷筛选：点一下就把表格过滤到对应人群 */
-function applyQuickFilter(key: 'all' | 'pending' | 'noCategory' | 'store') {
+function applyQuickFilter(key: 'all' | 'pending' | 'store') {
   statusFilter.value = key === 'pending' ? 'pending' : 'all'
-  permFilter.value = key === 'noCategory' ? 'no_categories' : key === 'store' ? 'store' : 'all'
+  permFilter.value = key === 'store' ? 'store' : 'all'
 }
 
 const activeQuickFilter = computed(() => {
   if (statusFilter.value === 'pending' && permFilter.value === 'all') return 'pending'
-  if (statusFilter.value === 'all' && permFilter.value === 'no_categories') return 'noCategory'
   if (statusFilter.value === 'all' && permFilter.value === 'store') return 'store'
   if (statusFilter.value === 'all' && permFilter.value === 'all') return 'all'
   return ''
@@ -288,16 +270,6 @@ async function loadCurrentUser() {
     currentUserId.value = (await getMe()).id
   } catch {
     currentUserId.value = null
-  }
-}
-
-/** 拉品类列表（/api/categories 已按当前用户过滤，管理员是全量） */
-async function loadCategoryOptions() {
-  try {
-    const list = await getCategories()
-    categoryOptions.value = (list || []).map((c) => ({ code: c.code, name: c.name || c.code }))
-  } catch {
-    categoryOptions.value = []
   }
 }
 
@@ -344,7 +316,6 @@ function openPermissions(target: User | User[]) {
   permissionUsers.value = Array.isArray(target) ? target : [target]
   permissionVisible.value = true
   if (!catalog.value) void loadCatalog()
-  if (!categoryOptions.value.length) void loadCategoryOptions()
 }
 
 async function onPermissionsSaved() {
@@ -410,8 +381,7 @@ async function saveUser() {
       ...(editForm.company_id ? { company_id: editForm.company_id } : {}),
     })
     Object.assign(editing.value, updated)
-    // 列表里的对象也要同步：openEdit 读的是 users 里的那一份，
-    // 只更新 editing 的话，重新打开弹窗看到的还是旧值（品类权限勾选丢失就是这么来的）
+    // 同步列表中的用户对象，避免重新打开资料弹窗时读到旧值。
     const idx = users.value.findIndex((u) => u.id === targetId)
     if (idx >= 0) users.value[idx] = { ...users.value[idx], ...updated }
     editDialogVisible.value = false
@@ -525,7 +495,6 @@ function handleBulkCommand(command: string) {
 onMounted(() => {
   void load()
   void loadCatalog()
-  void loadCategoryOptions()
   void loadCompanyOptions()
   void loadCurrentUser()
 })
@@ -533,7 +502,7 @@ onMounted(() => {
 
 <template>
   <section class="section-band admin-subpage admin-users-page">
-    <AdminPageHeader title="用户管理" description="审核账号、配置功能权限与品类范围——权限点「权限」单独设置，和账号资料分开">
+    <AdminPageHeader title="用户管理" description="审核账号与配置功能权限——权限点「权限」单独设置，和账号资料分开">
       <template #actions>
         <div class="user-toolbar">
         <el-tag v-if="selectedIds.length" type="primary" effect="plain">已选 {{ selectedIds.length }} 人</el-tag>
@@ -572,13 +541,6 @@ onMounted(() => {
           <span class="admin-stat-card__label">待审核</span>
         </span>
       </button>
-      <button type="button" class="admin-stat-card" :class="{ active: activeQuickFilter === 'noCategory' }" @click="applyQuickFilter('noCategory')">
-        <span class="admin-stat-card__icon is-red"><el-icon><CloseBold /></el-icon></span>
-        <span class="admin-stat-card__body">
-          <strong class="admin-stat-card__value">{{ stats.noCategory }}</strong>
-          <span class="admin-stat-card__label">未配品类</span>
-        </span>
-      </button>
       <button type="button" class="admin-stat-card" :class="{ active: activeQuickFilter === 'store' }" @click="applyQuickFilter('store')">
         <span class="admin-stat-card__icon is-green"><el-icon><Shop /></el-icon></span>
         <span class="admin-stat-card__body">
@@ -609,11 +571,10 @@ onMounted(() => {
       <el-select v-model="permFilter" class="filter-select" aria-label="按权限筛选">
         <el-option label="全部权限" value="all" />
         <el-option label="无任何模块" value="no_modules" />
-        <el-option label="未配置品类" value="no_categories" />
         <el-option label="已开通店铺" value="store" />
       </el-select>
       <template #stats>
-        共 {{ stats.total }} 人 · 待审核 {{ stats.pending }} · 未配品类 {{ stats.noCategory }} · 店铺 {{ stats.store }}
+        共 {{ stats.total }} 人 · 待审核 {{ stats.pending }} · 店铺 {{ stats.store }}
       </template>
     </AdminFilterBar>
 
@@ -662,9 +623,6 @@ onMounted(() => {
               <span v-if="scope.row.modules_configured === false" class="perm-pill perm-pill--dim">按默认</span>
             </div>
             <div class="perm-sub">
-              <span :class="{ 'perm-warn': !scope.row.categories_all && !(scope.row.categories ?? []).length }">
-                {{ categoryText(scope.row) }}
-              </span>
               <span v-if="storeTag(scope.row)" class="perm-sub-sep">· {{ storeTag(scope.row) }}</span>
               <span v-if="adminTag(scope.row)" class="perm-sub-sep perm-sub-admin">· {{ adminTag(scope.row) }}</span>
             </div>
@@ -717,7 +675,6 @@ onMounted(() => {
       :allow-groups="isAdminUser"
       :users="permissionUsers"
       :catalog="catalog"
-      :categories="categoryOptions"
       @saved="onPermissionsSaved"
     />
 
@@ -738,7 +695,7 @@ onMounted(() => {
           </el-select>
           <p class="perm-hint">公司即数据域：绑定后该用户只能访问这家公司的业务数据。留空表示未分配。</p>
         </el-form-item>
-        <p class="perm-hint">功能权限和品类范围在列表的「权限」里设置。</p>
+        <p class="perm-hint">功能权限和店铺子模块在列表的「权限」里设置。</p>
       </el-form>
       <template #footer>
         <el-button @click="editDialogVisible = false">取消</el-button>
@@ -749,7 +706,7 @@ onMounted(() => {
     <el-dialog v-model="companyDialogVisible" title="换绑公司" width="min(460px, calc(100vw - 32px))" :close-on-click-modal="false" destroy-on-close>
       <p class="bulk-summary">
         把 <strong>{{ companyTarget?.username }}</strong> 绑定到哪家公司？
-        换绑后该账号只能看到新公司的品类、区域、成本参数与库存。
+        换绑后该账号只能访问新公司的区域、成本参数、库存和任务数据。
       </p>
       <el-form label-position="top">
         <el-form-item label="所属公司">
@@ -965,7 +922,7 @@ onMounted(() => {
   color: var(--text-placeholder);
 }
 
-/* 后台权限在列表里要能一眼看到，用主色区分于品类/店铺 */
+/* 后台权限在列表里要一眼可辨，用主色突出 */
 .perm-sub-admin {
   color: var(--primary);
 }

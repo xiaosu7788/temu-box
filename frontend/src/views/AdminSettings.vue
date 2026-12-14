@@ -1,24 +1,21 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { useRouter } from 'vue-router'
 import { Delete, Plus, Refresh, Select } from '@element-plus/icons-vue'
-import { errorMessage, getAdminCategories, getAdminRegions, getAdminSettings, saveAdminSettings } from '../api'
+import { errorMessage, getAdminRegions, getAdminSettings, saveAdminSettings } from '../api'
 import { confirmAction, notifyError, notifySuccess } from '../feedback'
-import type { ActivityIdType, AppSettings, CategorySummary, RegionSummary } from '../types'
+import type { ActivityIdType, AppSettings, RegionSummary } from '../types'
 import AdminPageHeader from '../components/AdminPageHeader.vue'
 
-const route = useRoute()
 const router = useRouter()
 const loading = ref(false)
 const saving = ref(false)
 const loaded = ref(false)
 const loadError = ref('')
 /** 加载失败是因为缺配置时，给出该去哪一页补齐 */
-const emptyTarget = ref<'' | 'categories' | 'regions'>('')
+const emptyTarget = ref<'' | 'regions'>('')
 const regions = ref<RegionSummary[]>([])
-const categories = ref<CategorySummary[]>([])
 const regionCode = ref('')
-const categoryCode = ref('')
 const settings = reactive<AppSettings>({
   order: {
     headcost: { '单品': 5, '4件套': 5, '5件套': 5, '6件套': 5, '8件套': 10, '10件套': 10, '12件套': 15 },
@@ -42,13 +39,12 @@ const settings = reactive<AppSettings>({
   },
 })
 const baseline = ref('')
-const lastScope = ref({ region: '', category: '' })
+const lastScope = ref({ region: '' })
 /** 保存按钮必须反映「有没有改动」：原来一直亮着，管理员不知道自己改没改过 */
 const dirty = computed(() => loaded.value && JSON.stringify(settings) !== baseline.value)
 
 const orderTypes = computed(() => Object.keys(settings.order.headcost))
 const setTypes = computed(() => Object.keys(settings.activity.set_prices).sort((left, right) => Number(left) - Number(right)))
-const currentCategory = computed(() => categories.value.find((item) => item.code === categoryCode.value))
 const idRuleTypes: ActivityIdType[] = ['SPU', 'SKC', 'SKU']
 
 async function load() {
@@ -57,9 +53,9 @@ async function load() {
   emptyTarget.value = ''
   loaded.value = false
   try {
-    Object.assign(settings, await getAdminSettings(regionCode.value, categoryCode.value))
+    Object.assign(settings, await getAdminSettings(regionCode.value))
     baseline.value = JSON.stringify(settings)
-    lastScope.value = { region: regionCode.value, category: categoryCode.value }
+    lastScope.value = { region: regionCode.value }
     loaded.value = true
   } catch (error) {
     loadError.value = errorMessage(error)
@@ -71,7 +67,7 @@ async function load() {
 async function save() {
   saving.value = true
   try {
-    Object.assign(settings, await saveAdminSettings(settings, regionCode.value, categoryCode.value))
+    Object.assign(settings, await saveAdminSettings(settings, regionCode.value))
     baseline.value = JSON.stringify(settings)
     notifySuccess('成本参数已保存')
   } catch (error) {
@@ -97,12 +93,11 @@ function removeIdProfitRule(index: number) {
   settings.activity.id_profit_rules.splice(index, 1)
 }
 
-/** 切换区域/品类会重新拉参数，未保存的改动要确认，避免静默丢失 */
+/** 切换区域会重新加载公司参数；未保存的修改需要显式确认。 */
 async function onScopeChange() {
-  const next = { region: regionCode.value, category: categoryCode.value }
-  if (dirty.value && !await confirmAction('当前参数有未保存的修改，切换区域或品类后会丢失。确定切换吗？', '未保存的修改')) {
+  const next = { region: regionCode.value }
+  if (dirty.value && !await confirmAction('当前参数有未保存的修改，切换区域后会丢失。确定切换吗？', '未保存的修改')) {
     regionCode.value = lastScope.value.region
-    categoryCode.value = lastScope.value.category
     return
   }
   lastScope.value = next
@@ -113,22 +108,10 @@ async function bootstrap() {
   loadError.value = ''
   emptyTarget.value = ''
   try {
-    const [regionItems, categoryPage] = await Promise.all([getAdminRegions(), getAdminCategories()])
-    regions.value = regionItems
-    categories.value = categoryPage.items
-    const requestedRegion = String(route.query.region || '')
-    regionCode.value = regions.value.some((item) => item.code === requestedRegion) ? requestedRegion : (regions.value.find((item) => item.is_default) || regions.value[0])?.code || ''
-    const requestedCategory = String(route.query.category || '')
-    categoryCode.value = categories.value.some((item) => item.code === requestedCategory) ? requestedCategory : (categories.value.find((item) => item.is_default) || categories.value[0])?.code || ''
-    // 成本参数按「区域 × 品类」存：缺任何一个都没法加载。
-    // 之前这里是静默跳过，页面就永远停在骨架屏上（切到还没配置的新公司时必然撞上）。
-    if (!categories.value.length) {
-      loadError.value = '这家公司还没有品类。成本参数按品类维护，请先在「品类管理」新建一个品类。'
-      emptyTarget.value = 'categories'
-      return
-    }
+    regions.value = await getAdminRegions()
+    regionCode.value = (regions.value.find((item) => item.is_default) || regions.value[0])?.code || ''
     if (!regions.value.length) {
-      loadError.value = '这家公司还没有区域。成本参数按区域 × 品类维护，请先在「区域设置」新建一个区域。'
+      loadError.value = '这家公司还没有区域，请先在「区域设置」新增区域。'
       emptyTarget.value = 'regions'
       return
     }
@@ -149,29 +132,18 @@ onMounted(bootstrap)
           <el-select v-model="regionCode" class="admin-region-select" placeholder="选择区域" @change="onScopeChange">
             <el-option v-for="region in regions" :key="region.code" :label="region.name" :value="region.code" />
           </el-select>
-          <el-select v-model="categoryCode" class="admin-region-select" placeholder="选择品类" @change="onScopeChange">
-            <el-option v-for="category in categories" :key="category.code" :label="category.name" :value="category.code">
-              <span>{{ category.name }}</span><small style="float: right; color: var(--el-text-color-secondary); font-size: 12px;">{{ category.template_label }}</small>
-            </el-option>
-          </el-select>
           <el-button :icon="Refresh" :loading="loading" @click="onScopeChange">刷新</el-button>
           <el-tag v-if="dirty" type="warning" size="small" effect="plain">有未保存修改</el-tag>
           <el-button type="primary" :icon="Select" :loading="saving" :disabled="!loaded || !dirty" @click="save">保存全部参数</el-button>
         </template>
       </AdminPageHeader>
 
-      <el-alert v-if="currentCategory && currentCategory.template_type !== 'set_based'" type="info" :closable="false" show-icon class="settings-template-alert" :title="`当前品类「${currentCategory.name}」为${currentCategory.template_label}，表单档位已按品类模版显示`" :description="currentCategory.template_type === 'no_set' ? '该品类仅单品档位：订单头程为统一单价，活动价只按单品底价计算。' : `自定义套装档位：${currentCategory.set_types.map((item) => `${item}件套`).join('、')}。`" />
       <el-skeleton v-if="!loaded && !loadError" :rows="8" animated />
       <div v-else-if="loadError" class="settings-load-error">
         <p>{{ loadError }}</p>
         <div class="settings-load-error__actions">
           <el-button
-            v-if="emptyTarget === 'categories'"
-            type="primary"
-            @click="router.push('/admin/categories')"
-          >去品类管理</el-button>
-          <el-button
-            v-else-if="emptyTarget === 'regions'"
+            v-if="emptyTarget === 'regions'"
             type="primary"
             @click="router.push('/admin/regions')"
           >去区域设置</el-button>
@@ -197,9 +169,3 @@ onMounted(bootstrap)
     </section>
   </div>
 </template>
-
-<style scoped>
-.settings-template-alert {
-  margin-bottom: 16px;
-}
-</style>

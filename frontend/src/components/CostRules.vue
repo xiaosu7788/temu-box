@@ -4,7 +4,7 @@ import { ArrowDown, ArrowUp, InfoFilled, Refresh, SetUp } from '@element-plus/ic
 import { errorMessage, getSettings } from '../api'
 import type { AppSettings } from '../types'
 
-const props = defineProps<{ mode: 'order' | 'activity'; regionCode: string; categoryCode?: string }>()
+const props = defineProps<{ mode: 'order' | 'activity'; regionCode: string }>()
 const settings = ref<AppSettings | null>(null)
 const loading = ref(false)
 const loadError = ref('')
@@ -33,7 +33,7 @@ async function load() {
   loading.value = true
   loadError.value = ''
   try {
-    settings.value = await getSettings(props.regionCode, props.categoryCode)
+    settings.value = await getSettings(props.regionCode)
   } catch (error) {
     loadError.value = errorMessage(error)
   } finally {
@@ -41,7 +41,7 @@ async function load() {
   }
 }
 
-watch(() => [props.regionCode, props.categoryCode], ([region]) => { if (region) void load() })
+watch(() => props.regionCode, (region) => { if (region) void load() })
 onMounted(() => { if (props.regionCode) void load() })
 </script>
 

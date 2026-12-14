@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { Delete, Edit, Filter, More, Plus, Refresh, Search, Upload } from '@element-plus/icons-vue'
+import { Delete, Edit, Filter, Plus, Refresh, Search, Upload } from '@element-plus/icons-vue'
 import { canAdminModule, isAdminUser } from '../permissions'
 import type { UploadFile } from 'element-plus'
-import { applyPendingInventory, createInventoryCategory, createInventoryItem, deleteInventoryItem, discardPendingInventory, getAdminInventory, getAdminInventoryItems, getCategories, getInventoryCategories, getPendingInventory, previewInventory, rebuildInventory, updateInventoryCategory, updateInventoryItem } from '../api'
+import { applyPendingInventory, createInventoryItem, deleteInventoryItem, discardPendingInventory, getAdminInventory, getAdminInventoryItems, getPendingInventory, previewInventory, rebuildInventory, updateInventoryItem } from '../api'
 import type { InventoryItemFilters } from '../api'
 import { confirmAction, notifyError, notifySuccess } from '../feedback'
-import type { InventoryCategory, InventoryDiffItem, InventoryPreview, InventoryStatus, SkuResult } from '../types'
+import type { InventoryDiffItem, InventoryPreview, InventoryStatus, SkuResult } from '../types'
 import AdminHalfHeadcost from './AdminHalfHeadcost.vue'
 import AdminWeightHeadcost from './AdminWeightHeadcost.vue'
 import InventoryTopbar from '../components/InventoryTopbar.vue'
@@ -40,14 +40,7 @@ const itemSaving = ref(false)
 const itemForm = ref({ sku: '', price: null as number | null, set_type: '单品', manual_combo: false })
 const itemFormMode = ref<'create' | 'edit'>('create')
 
-const inventoryCategories = ref<InventoryCategory[]>([{ key: 'A', label: 'A类目' }])
-const inventoryCategory = ref('A')
-
-const categoryDialogVisible = ref(false)
-const categorySaving = ref(false)
-const categoryFormMode = ref<'create' | 'edit'>('create')
-const editingCategory = ref<InventoryCategory | null>(null)
-const categoryForm = ref({ key: '', label: '', code_pattern: '', price_max: 100 })
+const inventoryEnabled = computed(() => status.value?.inventory_enabled !== false)
 
 // query 为唯一搜索框：同时匹配 SKU 与类型
 const filters = ref<InventoryItemFilters>({ query: '' })
@@ -66,127 +59,6 @@ const activeFilterCount = computed(() => {
     .filter((v) => v !== '' && v !== null && v !== undefined).length
 })
 
-
-function openInventoryCategoryDialog() {
-  categoryFormMode.value = 'create'
-  editingCategory.value = null
-  categoryForm.value = { key: '', label: '', code_pattern: '', price_max: 100 }
-  categoryDialogVisible.value = true
-}
-
-function openEditCategoryDialog(cat: InventoryCategory) {
-  categoryFormMode.value = 'edit'
-  editingCategory.value = cat
-  categoryForm.value = {
-    key: cat.key,
-    label: cat.label,
-    code_pattern: cat.code_pattern ?? '',
-    price_max: cat.price_max ?? 100,
-  }
-  categoryDialogVisible.value = true
-}
-
-async function saveInventoryCategory() {
-  const label = categoryForm.value.label.trim()
-  if (!label) {
-    notifyError(new Error('请输入库存类目名称'))
-    return
-  }
-  categorySaving.value = true
-  try {
-    if (categoryFormMode.value === 'edit' && editingCategory.value) {
-      const key = editingCategory.value.key
-      const updated = await updateInventoryCategory(key, {
-        label,
-        code_pattern: categoryForm.value.code_pattern.trim() || null,
-        price_max: categoryForm.value.price_max,
-        enabled: editingCategory.value.enabled ?? true,
-        sort_order: editingCategory.value.sort_order ?? 100,
-      })
-      inventoryCategories.value = inventoryCategories.value.map((item) => (item.key === key ? updated : item))
-      notifySuccess('库存类目已更新')
-    } else {
-      const key = categoryForm.value.key.trim().toUpperCase()
-      if (!key) {
-        notifyError(new Error('请输入库存类目代码'))
-        return
-      }
-      const created = await createInventoryCategory({
-        key,
-        label,
-        code_pattern: categoryForm.value.code_pattern.trim() || null,
-        price_max: categoryForm.value.price_max,
-      })
-      inventoryCategories.value = [...inventoryCategories.value, created]
-      inventoryCategory.value = created.key
-      notifySuccess('库存类目已创建')
-    }
-    categoryDialogVisible.value = false
-    await load()
-  } catch (error) {
-    notifyError(error)
-  } finally {
-    categorySaving.value = false
-  }
-}
-
-async function loadCategories() {
-  try {
-    const items = await getInventoryCategories()
-    if (items.length) inventoryCategories.value = items
-  } catch {
-    // 回退为仅 A 类目
-  }
-}
-
-/**
- * 可操作的库存类目范围。
- *
- * 管理员 / 「全部品类」= null（不限）；受限账号由 `GET /api/categories`
- * （服务端已按品类权限过滤）推导出对应的库存类目集合。
- * 后端对每个库存接口都做了同样的校验，这里只是别把无权类目摆到用户面前。
- */
-const allowedInventoryKeys = ref<Set<string> | null>(null)
-
-async function loadCategoryScope() {
-  if (isAdminUser.value) {
-    allowedInventoryKeys.value = null
-    return
-  }
-  try {
-    const categories = await getCategories()
-    allowedInventoryKeys.value = new Set(
-      categories.map((item) => String(item.inventory_category || 'A')),
-    )
-  } catch {
-    allowedInventoryKeys.value = null
-  }
-}
-
-const visibleCategories = computed(() =>
-  allowedInventoryKeys.value
-    ? inventoryCategories.value.filter((item) => allowedInventoryKeys.value!.has(item.key))
-    : inventoryCategories.value,
-)
-
-/** 当前选中的类目若不在可操作范围内，落到第一个可选类目 */
-function syncSelectedCategory() {
-  const list = visibleCategories.value
-  if (!list.length) return
-  if (!list.some((item) => item.key === inventoryCategory.value)) {
-    inventoryCategory.value = list[0].key
-  }
-}
-
-function categoryLabel(key: string) {
-  return inventoryCategories.value.find((item) => item.key === key)?.label ?? key
-}
-
-function switchCategory(key: string) {
-  inventoryCategory.value = key
-  page.value = 1
-  void load()
-}
 
 /** 顶栏刷新按钮：按当前标签刷新对应内容 */
 function refreshActiveTab() {
@@ -222,7 +94,6 @@ async function saveItem() {
     sku: itemForm.value.sku.trim(),
     price: itemForm.value.price,
     set_type: itemForm.value.set_type.trim() || '单品',
-    inventory_category: inventoryCategory.value,
     manual_combo: itemForm.value.manual_combo,
   }
   if (!payload.sku) {
@@ -254,13 +125,14 @@ function formatSize(size: number | null) {
 }
 
 async function refreshStatus() {
-  status.value = await getAdminInventory(inventoryCategory.value)
+  status.value = await getAdminInventory()
 }
 
 async function loadItems() {
+  if (!inventoryEnabled.value || !status.value?.exists) return
   itemsLoading.value = true
   try {
-    const data = await getAdminInventoryItems(filters.value, page.value, pageSize, inventoryCategory.value)
+    const data = await getAdminInventoryItems(filters.value, page.value, pageSize)
     items.value = data.items
     total.value = data.total
     const sheets = data.items.map((i) => i.source_sheet).filter((s): s is string => Boolean(s))
@@ -274,7 +146,13 @@ async function loadItems() {
 
 async function load() {
   try {
-    await Promise.all([refreshStatus(), loadItems()])
+    await refreshStatus()
+    if (inventoryEnabled.value && status.value?.exists) {
+      await loadItems()
+    } else {
+      items.value = []
+      total.value = 0
+    }
   } catch (error) {
     notifyError(error)
   }
@@ -295,7 +173,7 @@ async function handleInventoryFile(file: UploadFile) {
   if (!file.raw) return
   previewLoading.value = true
   try {
-    const data = await previewInventory(file.raw, inventoryCategory.value)
+    const data = await previewInventory(file.raw)
     pendingPreview.value = data
     openPreviewDialog()
     notifySuccess('库存表已解析，请确认变更')
@@ -407,14 +285,12 @@ function openPreviewDialog() {
 }
 
 async function checkPendingUpload() {
+  if (!inventoryEnabled.value) return
   try {
     const data = await getPendingInventory()
-    const all = data.all ?? {}
-    // 优先显示当前类目，其次任意有待确认的类目
-    const target = all[inventoryCategory.value] ?? Object.values(all).find((state) => state !== null) ?? null
+    const target = data.pending
     if (target) {
       pendingPreview.value = target
-      inventoryCategory.value = target.inventory_category ?? inventoryCategory.value
       openPreviewDialog()
     }
   } catch {
@@ -426,12 +302,10 @@ async function applyPreview() {
   if (!pendingPreview.value) return
   applying.value = true
   try {
-    const category = pendingPreview.value.inventory_category ?? inventoryCategory.value
-    const data = await applyPendingInventory([...keepSkus.value], [...skipSkus.value], category)
+    const data = await applyPendingInventory([...keepSkus.value], [...skipSkus.value])
     notifySuccess(`${data.message}：共 ${data.sku_count} 个 SKU，保留旧值 ${data.kept} 项，跳过 ${data.skipped} 项`)
     previewDialogVisible.value = false
     pendingPreview.value = null
-    inventoryCategory.value = category
     page.value = 1
     await load()
   } catch (error) {
@@ -444,8 +318,7 @@ async function applyPreview() {
 async function discardPreview() {
   applying.value = true
   try {
-    const category = pendingPreview.value?.inventory_category ?? inventoryCategory.value
-    await discardPendingInventory(category)
+    await discardPendingInventory()
     notifySuccess('已取消本次上传')
     previewDialogVisible.value = false
     pendingPreview.value = null
@@ -457,11 +330,11 @@ async function discardPreview() {
 }
 
 async function rebuild() {
-  // 重建会以 Excel 为准重写该类目明细，并清空排除名单，故需二次确认
-  if (!await confirmAction('重建缓存会重新解析库存统计表，并以 Excel 为准覆盖当前类目的库存明细（手动添加/编辑的记录将丢失，已删除的 SKU 会重新出现）。是否继续？', '确认重建缓存')) return
+  // 重建会以 Excel 为准重写公司库存明细，并清空排除名单，故需二次确认
+  if (!await confirmAction('重建缓存会重新解析库存统计表，并以 Excel 为准覆盖当前公司的库存明细（手动添加/编辑的记录将丢失，已删除的 SKU 会重新出现）。是否继续？', '确认重建缓存')) return
   loading.value = true
   try {
-    await rebuildInventory(inventoryCategory.value)
+    await rebuildInventory()
     notifySuccess('库存缓存已重建')
     page.value = 1
     await load()
@@ -476,7 +349,7 @@ async function remove(item: SkuResult) {
   try {
     if (!await confirmAction(`删除库存明细 ${item.sku}？删除后会从当前库存查询中隐藏。`, '确认删除')) return
     deleting.value = item.sku
-    await deleteInventoryItem(item.sku, inventoryCategory.value)
+    await deleteInventoryItem(item.sku)
     notifySuccess('库存明细已删除')
     await load()
   } catch (error) {
@@ -486,11 +359,7 @@ async function remove(item: SkuResult) {
   }
 }
 
-onMounted(async () => {
-  // 先确定可操作范围，再拉类目列表：避免受限账号先请求到无权类目的数据
-  await loadCategoryScope()
-  await loadCategories()
-  syncSelectedCategory()
+onMounted(() => {
   void load()
   void checkPendingUpload()
 })
@@ -500,26 +369,23 @@ onMounted(async () => {
   <div class="admin-page admin-inventory-page admin-inventory-page--fixed">
     <!-- 页面标题行现在在内容区顶部，全局顶栏恢复成面包屑/搜索/版本/用户，与其他后台页面一致 -->
     <InventoryTopbar :admin="isAdminUser">
-      <el-select :model-value="inventoryCategory" class="inventory-category-select" title="库存类目" @change="switchCategory">
-        <el-option v-for="cat in visibleCategories" :key="cat.key" :value="cat.key" :label="cat.label" />
-      </el-select>
       <el-button :icon="Refresh" :loading="loading" @click="refreshActiveTab">刷新</el-button>
     </InventoryTopbar>
 
     <el-alert
-      v-if="activeTab === 'inventory' && !visibleCategories.length"
+      v-if="activeTab === 'inventory' && !inventoryEnabled"
       class="inventory-scope-alert"
-      type="warning"
+      type="info"
       :closable="false"
       show-icon
-      title="没有可管理的库存类目"
-      description="后台权限已开通，但账号还没有授权任何品类，因此看不到库存数据。请让管理员在「用户管理 → 权限 → 品类范围」里配置。"
+      title="该公司尚未启用库存逻辑"
+      description="该公司尚未接入库存逻辑；启用前需先确定库存数据来源与解析规则。"
     />
 
     <el-tabs v-model="activeTab" class="inventory-tabs inventory-tabs--fixed admin-inventory-tabs">
       <el-tab-pane name="inventory" label="库存数据">
       <!-- 搜索与操作统一放在卡片外，和切换器同层；状态信息并入「库存明细」副标题 -->
-      <div class="inventory-toolbar">
+      <div v-if="inventoryEnabled" class="inventory-toolbar">
         <el-input
           v-model="filters.query"
           clearable
@@ -539,16 +405,7 @@ onMounted(async () => {
             <el-button type="primary" :icon="Upload" :loading="previewLoading">更新库存表</el-button>
           </el-upload>
           <el-button type="success" :icon="Plus" @click="openCreateDialog">添加库存</el-button>
-          <el-dropdown trigger="click" hide-on-click>
-            <el-button :icon="More">更多操作</el-button>
-            <template #dropdown>
-              <el-dropdown-menu>
-                <el-dropdown-item :icon="Plus" @click="openInventoryCategoryDialog">新建类目</el-dropdown-item>
-                <el-dropdown-item :icon="Edit" :disabled="!inventoryCategories.length" @click="openEditCategoryDialog(inventoryCategories.find((c) => c.key === inventoryCategory)!)">编辑类目</el-dropdown-item>
-                <el-dropdown-item :icon="Refresh" divided @click="rebuild">重建缓存</el-dropdown-item>
-              </el-dropdown-menu>
-            </template>
-          </el-dropdown>
+          <el-button :icon="Refresh" @click="rebuild">重建缓存</el-button>
         </div>
       </div>
 
@@ -583,7 +440,7 @@ onMounted(async () => {
         </div>
       </div>
 
-      <section class="section-band admin-inventory-data-panel">
+      <section v-if="inventoryEnabled" class="section-band admin-inventory-data-panel">
       <div class="section-heading">
         <div class="subpage-title">
           <div>
@@ -631,10 +488,10 @@ onMounted(async () => {
     </section>
       </el-tab-pane>
       <el-tab-pane v-if="canHalf" name="half-headcost" label="头程减半名单">
-        <AdminHalfHeadcost ref="halfHeadcostRef" :inventory-category="inventoryCategory" />
+        <AdminHalfHeadcost ref="halfHeadcostRef" />
       </el-tab-pane>
       <el-tab-pane v-if="canWeight" name="weight-headcost" label="克重计算头程">
-        <AdminWeightHeadcost ref="weightHeadcostRef" :inventory-category="inventoryCategory" />
+        <AdminWeightHeadcost ref="weightHeadcostRef" />
       </el-tab-pane>
     </el-tabs>
 
@@ -650,10 +507,10 @@ onMounted(async () => {
       <template #footer><el-button @click="itemDialogVisible = false">取消</el-button><el-button type="primary" :loading="itemSaving" @click="saveItem">保存</el-button></template>
     </el-dialog>
 
-    <el-dialog v-model="previewDialogVisible" :title="`确认库存表变更（${categoryLabel(pendingPreview?.inventory_category ?? inventoryCategory)}）`" width="min(880px, 94vw)" :close-on-click-modal="false">
+    <el-dialog v-model="previewDialogVisible" title="确认公司库存表变更" width="min(880px, 94vw)" :close-on-click-modal="false">
       <div v-if="pendingPreview" class="inventory-preview">
         <el-alert type="info" :closable="false">
-          【{{ categoryLabel(pendingPreview.inventory_category ?? inventoryCategory) }}】上传于 {{ pendingPreview.uploaded_at }}，新表共 {{ pendingPreview.sku_count }} 个 SKU。默认应用全部变更，勾选条目可逐项调整。
+          上传于 {{ pendingPreview.uploaded_at }}，新表共 {{ pendingPreview.sku_count }} 个 SKU。默认应用全部变更，勾选条目可逐项调整。
         </el-alert>
         <el-alert
           v-if="protectedItems.length"
@@ -725,21 +582,6 @@ onMounted(async () => {
       <template #footer>
         <el-button :loading="applying" @click="discardPreview">取消上传</el-button>
         <el-button type="primary" :loading="applying" @click="applyPreview">确认应用</el-button>
-      </template>
-    </el-dialog>
-    <el-dialog v-model="categoryDialogVisible" :title="categoryFormMode === 'create' ? '新建库存类目' : '编辑库存类目'" width="min(520px, 92vw)">
-      <el-form label-position="top">
-        <el-form-item label="类目代码" required>
-          <el-input v-model="categoryForm.key" maxlength="16" :disabled="categoryFormMode === 'edit'" placeholder="例如 B、C" />
-          <div v-if="categoryFormMode === 'edit'" class="field-hint">类目代码创建后不可修改</div>
-        </el-form-item>
-        <el-form-item label="类目名称" required><el-input v-model="categoryForm.label" maxlength="80" placeholder="例如 B类目" /></el-form-item>
-        <el-form-item label="SKU 编码正则"><el-input v-model="categoryForm.code_pattern" maxlength="255" placeholder="留空使用通用编码模式" /></el-form-item>
-        <el-form-item label="货值上限"><el-input-number v-model="categoryForm.price_max" :min="0.01" :max="1000000" :precision="2" controls-position="right" /></el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="categoryDialogVisible = false">取消</el-button>
-        <el-button type="primary" :loading="categorySaving" @click="saveInventoryCategory">{{ categoryFormMode === 'create' ? '创建' : '保存' }}</el-button>
       </template>
     </el-dialog>
   </div>
