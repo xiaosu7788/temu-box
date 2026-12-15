@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { Delete, Download, EditPen, Picture, Refresh, Search, Setting, UploadFilled, VideoPlay } from '@element-plus/icons-vue'
-import { cancelImageJob, controlImageBatch, createImageBatch, createImageJob, deleteImageJob, getImageAvailability, getImageBatch, getImageJobs, getImageUsage, retryImageJob, uploadImageReference } from '../api'
-import type { ImageBatch, ImageJob, ImageUsage } from '../api'
-import { notifyError, notifySuccess } from '../feedback'
+import { Delete, Download, Picture, Refresh, Search, Setting, UploadFilled, VideoPlay } from '@element-plus/icons-vue'
+import { cancelImageJob, controlImageBatch, createImageBatch, createImageJob, createImagePreset, deleteImageJob, deleteImagePreset, getImageAvailability, getImageBatch, getImageJobs, getImagePresets, getImageUsage, retryImageJob, updateImagePreset, uploadImageReference } from '../api'
+import type { ImageBatch, ImageJob, ImagePreset, ImagePresetPayload, ImageUsage } from '../api'
+import { confirmAction, notifyError, notifySuccess, promptText } from '../feedback'
 
 const availability = ref<any>(null)
 const usage = ref<ImageUsage | null>(null)
@@ -22,6 +22,9 @@ const batchCounts = ref<number[]>([])
 const batch = ref<ImageBatch | null>(null)
 const batchControlPending = ref(false)
 const activeResult = ref<ImageJob | null>(null)
+const presets = ref<ImagePreset[]>([])
+const selectedPresetId = ref('')
+const presetLoading = ref(false)
 const references = ref<Array<{ id: string; url: string; filename: string; mime: string }>>([])
 const mask = ref<{ id: string; url: string; filename: string; mime: string } | null>(null)
 const draggingReferenceId = ref<string | null>(null)
@@ -39,6 +42,7 @@ const activeJobs = computed(() => jobs.value.filter((job) => ['queued', 'running
 const resultCount = computed(() => jobs.value.reduce((total, job) => total + job.assets.length, 0))
 const batchFinishedJobs = computed(() => batch.value?.completed_jobs || 0)
 const batchProgress = computed(() => batch.value?.prompts.length ? Math.round(batchFinishedJobs.value / batch.value.prompts.length * 100) : 0)
+const selectedPreset = computed(() => presets.value.find((item) => item.id === selectedPresetId.value) || null)
 
 watch(batchPrompts, (prompts) => {
   batchCounts.value = prompts.map((_item, index) => batchCounts.value[index] || count.value)
@@ -53,6 +57,10 @@ async function loadAvailability() {
 
 async function loadUsage() {
   try { usage.value = await getImageUsage() } catch (error) { notifyError(error) }
+}
+
+async function loadPresets() {
+  try { presets.value = await getImagePresets() } catch (error) { notifyError(error) }
 }
 
 async function loadJobs() {
@@ -117,6 +125,101 @@ function onPaste(event: ClipboardEvent) {
   event.preventDefault()
   void uploadReference(file)
 }
+
+function presetPayload(name: string): ImagePresetPayload {
+  return {
+    name,
+    prompt: prompt.value.trim(),
+    negative_prompt: negativePrompt.value,
+    model: model.value,
+    size: size.value,
+    quality: quality.value,
+    output_format: outputFormat.value,
+    count: count.value,
+  }
+}
+
+function savedPresetPayload(preset: ImagePreset, name = preset.name): ImagePresetPayload {
+  return {
+    name,
+    prompt: preset.prompt,
+    negative_prompt: preset.negative_prompt,
+    model: preset.model,
+    size: preset.size,
+    quality: preset.quality,
+    output_format: preset.output_format,
+    count: preset.count,
+  }
+}
+
+async function savePreset() {
+  if (!prompt.value.trim()) return notifyError(new Error('请输入提示词后再保存预设'))
+  const name = await promptText('保存当前提示词与生成参数', '保存生图预设', { placeholder: '例如：白底产品主图' })
+  if (!name) return
+  presetLoading.value = true
+  try {
+    const item = await createImagePreset(presetPayload(name))
+    presets.value = [item, ...presets.value.filter((preset) => preset.id !== item.id)]
+    selectedPresetId.value = item.id
+    notifySuccess('生图预设已保存')
+  } catch (error) { notifyError(error) } finally { presetLoading.value = false }
+}
+
+async function updateSelectedPreset() {
+  const preset = selectedPreset.value
+  if (!preset || preset.system) return
+  presetLoading.value = true
+  try {
+    const item = await updateImagePreset(preset.id, presetPayload(preset.name))
+    presets.value = presets.value.map((saved) => saved.id === item.id ? item : saved)
+    notifySuccess(`已更新预设「${item.name}」`)
+  } catch (error) { notifyError(error) } finally { presetLoading.value = false }
+}
+
+async function renameSelectedPreset() {
+  const preset = selectedPreset.value
+  if (!preset || preset.system) return
+  const name = await promptText('修改预设名称', '重命名生图预设', {
+    initialValue: preset.name,
+    placeholder: '输入预设名称',
+    validate: (value) => value.length <= 80 || '预设名称不能超过 80 个字符',
+  })
+  if (!name || name === preset.name) return
+  presetLoading.value = true
+  try {
+    const item = await updateImagePreset(preset.id, savedPresetPayload(preset, name))
+    presets.value = presets.value.map((saved) => saved.id === item.id ? item : saved)
+    notifySuccess(`已重命名为「${item.name}」`)
+  } catch (error) { notifyError(error) } finally { presetLoading.value = false }
+}
+
+function applyPreset(id: string) {
+  const preset = presets.value.find((item) => item.id === id)
+  if (!preset) return
+  prompt.value = preset.prompt
+  negativePrompt.value = preset.negative_prompt
+  model.value = preset.model || model.value
+  size.value = preset.size
+  quality.value = preset.quality
+  outputFormat.value = preset.output_format
+  count.value = preset.count
+}
+
+async function removePreset() {
+  const preset = selectedPreset.value
+  if (!preset || preset.system) return
+  if (!await confirmAction(`删除生图预设「${preset.name}」？`, '确认删除')) return
+  presetLoading.value = true
+  try {
+    await deleteImagePreset(preset.id)
+    presets.value = presets.value.filter((item) => item.id !== preset.id)
+    selectedPresetId.value = ''
+    notifySuccess('生图预设已删除')
+  } catch (error) { notifyError(error) } finally { presetLoading.value = false }
+}
+
+function assetUrls(job: ImageJob) { return job.assets.map((asset) => asset.url) }
+function assetIndex(job: ImageJob, asset: ImageJob['assets'][number]) { return job.assets.findIndex((item) => item.id === asset.id) }
 
 async function submit() {
   const prompts = batchMode.value ? batchPrompts.value : [prompt.value.trim()]
@@ -215,6 +318,7 @@ onMounted(async () => {
   window.addEventListener('paste', onPaste)
   await loadAvailability()
   await loadJobs()
+  await loadPresets()
   try {
     batch.value = await getImageBatch()
     if (batch.value) mergeBatchJobs(batch.value)
@@ -272,6 +376,20 @@ onBeforeUnmount(() => { if (timer) window.clearInterval(timer); if (batchTimer) 
           <el-input v-model="prompt" type="textarea" :rows="8" resize="none" maxlength="8000" placeholder="描述你想要生成的画面，例如：极简白底的产品摄影，柔和侧光，高清细节…" />
           <el-input v-model="negativePrompt" class="negative-prompt" placeholder="负面提示词（可选）" />
         </div>
+        <div class="studio-block studio-preset-block">
+          <div class="studio-label-row"><label>我的预设</label><span>只保存提示词和生成参数</span></div>
+          <div class="preset-select-row">
+            <el-select v-model="selectedPresetId" clearable filterable placeholder="选择系统或我的预设" @change="applyPreset">
+              <el-option v-for="preset in presets" :key="preset.id" :label="`${preset.system ? '系统 · ' : ''}${preset.name}`" :value="preset.id" />
+            </el-select>
+            <el-button :loading="presetLoading" @click="savePreset">保存当前</el-button>
+          </div>
+          <div v-if="selectedPreset && !selectedPreset.system" class="preset-actions">
+            <el-button :loading="presetLoading" @click="updateSelectedPreset">更新</el-button>
+            <el-button :loading="presetLoading" @click="renameSelectedPreset">重命名</el-button>
+            <el-button :loading="presetLoading" link type="danger" @click="removePreset">删除</el-button>
+          </div>
+        </div>
         <div class="studio-block">
           <div class="studio-label-row"><label>生成设置</label><span>按当前渠道能力自动适配</span></div>
           <div class="studio-form-grid">
@@ -316,12 +434,12 @@ onBeforeUnmount(() => { if (timer) window.clearInterval(timer); if (batchTimer) 
           <article v-for="job in jobs" :key="job.id" class="result-job-card" :class="`is-${job.status}`">
             <div class="result-job-head"><el-tag size="small" :type="job.status === 'succeeded' ? 'success' : job.status === 'failed' ? 'danger' : job.status === 'cancelled' ? 'info' : 'warning'">{{ job.status === 'succeeded' ? '已完成' : job.status === 'failed' ? '失败' : job.status === 'cancelled' ? '已取消' : job.status === 'running' ? '生成中' : '排队中' }}</el-tag><span>{{ new Date(job.created_at).toLocaleString() }}</span></div>
             <template v-if="job.assets.length">
-              <div class="result-images"><button v-for="asset in job.assets" :key="asset.id" type="button" @click="activeResult = job"><img :src="asset.url" alt="生成结果" /></button></div>
+              <div class="result-images"><el-image v-for="asset in job.assets" :key="asset.id" class="result-image-preview" :src="asset.url" :preview-src-list="assetUrls(job)" :initial-index="assetIndex(job, asset)" fit="contain" preview-teleported><template #error><div class="image-preview-error">加载失败</div></template></el-image></div>
               <p v-if="job.outputs.some((output) => output.status === 'failed' || output.status === 'cancelled')" class="result-output-warning">{{ job.outputs.filter((output) => output.status === 'failed' || output.status === 'cancelled').length }} 张图片未生成</p>
             </template>
             <div v-else class="result-placeholder"><el-icon><Picture /></el-icon><span v-if="job.status === 'running'">正在生成图片…</span><span v-else-if="job.status === 'queued'">等待执行</span><span v-else>{{ job.error_message || '暂无结果' }}</span><el-progress v-if="['queued', 'running'].includes(job.status)" :percentage="job.progress || 20" :show-text="false" /></div>
             <p class="result-prompt">{{ job.prompt }}</p>
-            <div class="result-job-actions"><el-button v-if="['queued', 'running'].includes(job.status)" link type="warning" @click="cancel(job)">取消</el-button><el-button v-if="job.status === 'failed' || job.status === 'cancelled'" link type="primary" @click="retry(job)">重试</el-button><el-button link type="danger" :icon="Delete" @click="remove(job)">删除</el-button></div>
+            <div class="result-job-actions"><el-button v-if="job.assets.length" link type="primary" @click="activeResult = job">详情</el-button><el-button v-if="['queued', 'running'].includes(job.status)" link type="warning" @click="cancel(job)">取消</el-button><el-button v-if="job.status === 'failed' || job.status === 'cancelled'" link type="primary" @click="retry(job)">重试</el-button><el-button link type="danger" :icon="Delete" @click="remove(job)">删除</el-button></div>
           </article>
           <el-empty v-if="!loading && !jobs.length" description="还没有生图任务" />
         </div>
@@ -369,6 +487,9 @@ onBeforeUnmount(() => { if (timer) window.clearInterval(timer); if (batchTimer) 
 .studio-form-grid label { display: grid; gap: 6px; }
 .studio-form-grid :deep(.el-select) { width: 100%; }
 .studio-submit-block { display: grid; gap: 14px; border-bottom: 0; }
+.preset-select-row, .preset-actions { display: flex; align-items: center; gap: 8px; }
+.preset-select-row .el-select { min-width: 0; flex: 1; }
+.preset-actions > .el-button { flex: 1; }
 .studio-switch-row, .studio-count-row { justify-content: space-between; color: var(--text-regular); font-size: 13px; }
 .batch-count-list { display: grid; gap: 8px; max-height: 220px; overflow: auto; }
 .batch-count-row { display: grid; grid-template-columns: minmax(0, 1fr) 110px; align-items: center; gap: 10px; }
@@ -391,9 +512,10 @@ onBeforeUnmount(() => { if (timer) window.clearInterval(timer); if (batchTimer) 
 .result-job-card { min-width: 0; overflow: hidden; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 9px; }
 .result-job-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 10px 8px; color: var(--text-muted); font-size: 11px; }
 .result-images { display: grid; grid-template-columns: repeat(2, 1fr); gap: 4px; padding: 0 8px; }
-.result-images button { padding: 0; overflow: hidden; background: none; border: 0; border-radius: 5px; cursor: pointer; }
-.result-images img { display: block; width: 100%; max-height: 320px; object-fit: contain; background: var(--surface-subtle); transition: transform .2s; }
-.result-images button:hover img { transform: scale(1.03); }
+.result-image-preview { display: block; width: 100%; height: auto; max-height: 320px; overflow: hidden; border-radius: 5px; background: var(--surface-subtle); cursor: zoom-in; }
+.result-image-preview :deep(img) { display: block; width: 100%; height: auto; max-height: 320px; transition: transform .2s; }
+.result-image-preview:hover :deep(img) { transform: scale(1.03); }
+.image-preview-error { display: grid; height: 100%; place-items: center; color: var(--text-muted); font-size: 12px; }
 .result-output-warning { margin: 0 10px 8px; }
 .result-placeholder { min-height: 150px; display: grid; place-items: center; align-content: center; gap: 10px; padding: 14px; color: var(--text-muted); font-size: 12px; text-align: center; }
 .result-placeholder .el-progress { width: 80%; }

@@ -29,7 +29,7 @@ from openpyxl import load_workbook  # noqa: F401  # 保持后端依赖按现有�
 from sqlalchemy import func, or_, select
 
 from app.config import IMAGE_RESULTS_DIR, IMAGE_UPLOADS_DIR, IMAGE_WORKER_ENABLED, IMAGE_STORAGE_MODE, REDIS_URL
-from app.database import ImageAsset, ImageChannel, ImageJob, ImageJobAttempt, ImageJobBatch, ImageJobOutput, ImageUpload, SessionLocal, User
+from app.database import ImageAsset, ImageChannel, ImageJob, ImageJobAttempt, ImageJobBatch, ImageJobOutput, ImagePreset, ImageUpload, SessionLocal, User
 from app.services import credential_cipher, image_queue, image_storage
 
 logger = logging.getLogger("temubox.image_studio")
@@ -46,9 +46,42 @@ IMAGE_UPLOAD_MAX_BYTES = 20 * 1024 * 1024
 IMAGE_REFERENCE_TOTAL_MAX_BYTES = 40 * 1024 * 1024
 IMAGE_RESULT_MAX_BYTES = 20 * 1024 * 1024
 IMAGE_UPSTREAM_RESPONSE_MAX_BYTES = 100 * 1024 * 1024
+IMAGE_PRESET_NAME_MAX = 80
 IMAGE_ALLOWED_MIME = {"image/png", "image/jpeg", "image/webp"}
 IMAGE_FORMAT_MIME = {"png": "image/png", "jpeg": "image/jpeg", "webp": "image/webp"}
 IMAGE_MIME_SUFFIX = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}
+SYSTEM_PRESETS = (
+    {
+        "id": "system:realistic",
+        "name": "写实摄影",
+        "prompt": "写实摄影风格，真实材质与自然光影，构图清晰，细节丰富。",
+        "negative_prompt": "模糊，失焦，低分辨率，过度锐化，失真",
+    },
+    {
+        "id": "system:illustration",
+        "name": "精致插画",
+        "prompt": "精致商业插画，造型简洁，色彩协调，线条清晰，细节完整。",
+        "negative_prompt": "模糊，杂乱构图，脏污色块，断裂线条，低分辨率",
+    },
+    {
+        "id": "system:product",
+        "name": "电商产品图",
+        "prompt": "电商产品主图，主体完整居中，干净纯色背景，柔和棚拍布光，准确呈现产品材质与细节。",
+        "negative_prompt": "水印，杂乱背景，主体裁切，错误结构，模糊，低分辨率",
+    },
+    {
+        "id": "system:portrait",
+        "name": "人物肖像",
+        "prompt": "自然真实的人物肖像，表情放松，肤色自然，柔和光线，背景简洁。",
+        "negative_prompt": "面部变形，五官错位，额外肢体，过度磨皮，模糊，低分辨率",
+    },
+    {
+        "id": "system:poster",
+        "name": "活动海报",
+        "prompt": "商业活动海报视觉，主体突出，层次明确，色彩有吸引力，留出清晰的文字排版空间。",
+        "negative_prompt": "文字乱码，元素拥挤，主体不清，低分辨率，模糊",
+    },
+)
 _JOB_LOCK = threading.Lock()
 _RUNNING: set[str] = set()
 
@@ -230,6 +263,116 @@ def _channel_dict(row: ImageChannel, include_secret: bool = False) -> dict:
         except credential_cipher.CredentialError:
             result["api_key"] = ""
     return result
+
+
+def _preset_dict(row: ImagePreset) -> dict:
+    return {
+        "id": row.id,
+        "system": False,
+        "name": row.name,
+        "prompt": row.prompt or "",
+        "negative_prompt": row.negative_prompt or "",
+        "model": row.model or "",
+        "size": row.size or "1:1",
+        "quality": row.quality or "auto",
+        "output_format": row.output_format or "png",
+        "count": int(row.count or 1),
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+    }
+
+
+def _normalize_preset(payload: dict) -> dict:
+    if not isinstance(payload, dict):
+        raise ImageStudioError("预设参数无效。", "IMAGE_PRESET_INVALID")
+    name = str(payload.get("name") or "").strip()
+    if not name:
+        raise ImageStudioError("请输入预设名称。", "IMAGE_PRESET_NAME_REQUIRED")
+    if len(name) > IMAGE_PRESET_NAME_MAX:
+        raise ImageStudioError(f"预设名称不能超过 {IMAGE_PRESET_NAME_MAX} 个字符。", "IMAGE_PRESET_NAME_TOO_LONG")
+    prompt = str(payload.get("prompt") or "").strip()
+    if not prompt:
+        raise ImageStudioError("请输入提示词后再保存预设。", "IMAGE_PROMPT_REQUIRED")
+    if len(prompt) > IMAGE_PROMPT_MAX:
+        raise ImageStudioError("提示词超过长度限制。", "IMAGE_PROMPT_TOO_LONG")
+    normalized = normalize_request({
+        "prompt": prompt,
+        "negative_prompt": payload.get("negative_prompt"),
+        "model": payload.get("model"),
+        "size": payload.get("size"),
+        "quality": payload.get("quality"),
+        "output_format": payload.get("output_format"),
+        "count": payload.get("count", 1),
+        # 预设只保存生成参数，不能把历史上传对象带入后续任务。
+        "references": [],
+        "mask_upload_id": None,
+    })
+    return {"name": name, **{key: normalized[key] for key in (
+        "prompt", "negative_prompt", "model", "size", "quality", "output_format", "count",
+    )}}
+
+
+def list_presets(owner_id: int) -> list[dict]:
+    with SessionLocal() as session:
+        rows = session.scalars(
+            select(ImagePreset)
+            .where(ImagePreset.owner_id == int(owner_id))
+            .order_by(ImagePreset.updated_at.desc(), ImagePreset.created_at.desc())
+        ).all()
+        system_presets = [
+            {
+                "id": preset["id"],
+                "system": True,
+                "name": preset["name"],
+                "prompt": preset["prompt"],
+                "negative_prompt": preset["negative_prompt"],
+                "model": "",
+                "size": "1:1",
+                "quality": "auto",
+                "output_format": "png",
+                "count": 1,
+                "created_at": None,
+                "updated_at": None,
+            }
+            for preset in SYSTEM_PRESETS
+        ]
+        return system_presets + [_preset_dict(row) for row in rows]
+
+
+def save_preset(owner_id: int, payload: dict, preset_id: Optional[str] = None) -> dict:
+    normalized = _normalize_preset(payload)
+    with SessionLocal.begin() as session:
+        _lock_owner(session, owner_id)
+        row = session.get(ImagePreset, preset_id) if preset_id else None
+        if preset_id and row is None:
+            raise ImageStudioError("生图预设不存在。", "IMAGE_PRESET_NOT_FOUND")
+        if row is not None and row.owner_id != int(owner_id):
+            raise ImageStudioError("生图预设不存在。", "IMAGE_PRESET_NOT_FOUND")
+        duplicate = session.scalar(select(ImagePreset).where(
+            ImagePreset.owner_id == int(owner_id),
+            ImagePreset.name == normalized["name"],
+            ImagePreset.id != preset_id if preset_id else True,
+        ))
+        if duplicate is not None:
+            raise ImageStudioError("已有同名生图预设，请换一个名称。", "IMAGE_PRESET_NAME_EXISTS")
+        if row is None:
+            row = ImagePreset(id=uuid.uuid4().hex, owner_id=int(owner_id), **normalized)
+            session.add(row)
+        else:
+            for key, value in normalized.items():
+                setattr(row, key, value)
+            row.updated_at = now()
+        session.flush()
+        return _preset_dict(row)
+
+
+def delete_preset(preset_id: str, owner_id: int) -> bool:
+    with SessionLocal.begin() as session:
+        row = session.get(ImagePreset, preset_id)
+        if row is None or row.owner_id != int(owner_id):
+            return False
+        session.delete(row)
+        return True
 
 
 def list_channels() -> list[dict]:

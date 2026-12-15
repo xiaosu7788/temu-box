@@ -160,7 +160,7 @@ def _module_rule(path: str, method: str) -> Optional[tuple[str, Optional[str]]]:
                 return ("store", "create")
             return ("store", "goods")
         return ("store", None)
-    if path.startswith(("/api/image/", "/api/image-jobs", "/api/image-batches", "/api/image-uploads", "/api/images/")):
+    if path.startswith(("/api/image/", "/api/image-jobs", "/api/image-batches", "/api/image-presets", "/api/image-uploads", "/api/images/")):
         return ("image", None)
     if path.startswith("/api/inventory"):
         return ("inventory", None)
@@ -2909,6 +2909,34 @@ def image_availability(_user: dict = Depends(current_user)):
 @app.get("/api/image/usage")
 def image_usage(user: dict = Depends(current_user)):
     return image_studio.usage(user["id"])
+
+
+@app.get("/api/image-presets")
+def image_presets(user: dict = Depends(current_user)):
+    return {"items": image_studio.list_presets(user["id"])}
+
+
+@app.post("/api/image-presets", status_code=201)
+def create_image_preset(payload: dict, user: dict = Depends(current_user)):
+    try:
+        return image_studio.save_preset(user["id"], payload)
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+
+
+@app.put("/api/image-presets/{preset_id}")
+def update_image_preset(preset_id: str, payload: dict, user: dict = Depends(current_user)):
+    try:
+        return image_studio.save_preset(user["id"], payload, preset_id=preset_id)
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+
+
+@app.delete("/api/image-presets/{preset_id}")
+def delete_image_preset(preset_id: str, user: dict = Depends(current_user)):
+    if not image_studio.delete_preset(preset_id, user["id"]):
+        raise HTTPException(status_code=404, detail="生图预设不存在")
+    return {"message": "生图预设已删除", "id": preset_id}
 
 
 @app.post("/api/image-uploads", status_code=201)

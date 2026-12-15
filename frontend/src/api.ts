@@ -131,6 +131,51 @@ export async function getImageUsage() {
   return data
 }
 
+export interface ImagePreset {
+  id: string
+  system: boolean
+  name: string
+  prompt: string
+  negative_prompt: string
+  model: string
+  size: string
+  quality: string
+  output_format: string
+  count: number
+  created_at: string | null
+  updated_at: string | null
+}
+
+export interface ImagePresetPayload {
+  name: string
+  prompt: string
+  negative_prompt: string
+  model: string
+  size: string
+  quality: string
+  output_format: string
+  count: number
+}
+
+export async function getImagePresets() {
+  const { data } = await http.get<{ items: ImagePreset[] }>('/image-presets')
+  return data.items
+}
+
+export async function createImagePreset(payload: ImagePresetPayload) {
+  const { data } = await http.post<ImagePreset>('/image-presets', payload)
+  return data
+}
+
+export async function updateImagePreset(id: string, payload: ImagePresetPayload) {
+  const { data } = await http.put<ImagePreset>(`/image-presets/${encodeURIComponent(id)}`, payload)
+  return data
+}
+
+export async function deleteImagePreset(id: string) {
+  await http.delete(`/image-presets/${encodeURIComponent(id)}`)
+}
+
 export async function uploadImageReference(file: File) {
   const form = new FormData()
   form.append('file', file)

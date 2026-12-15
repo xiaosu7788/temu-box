@@ -401,6 +401,7 @@ def has_store_module(user: dict, key: str) -> bool:
 # 未列出的路径一律返回 None，调用方必须拒绝（宁可 403 也不要默认放行）。
 ADMIN_PATH_MODULES = (
     ("/api/admin/image", "image"),
+    ("/api/image-presets", "image"),
     ("/api/image-jobs", "image"),
     ("/api/image-batches", "image"),
     ("/api/image-channels", "image"),

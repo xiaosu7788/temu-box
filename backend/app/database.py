@@ -221,6 +221,26 @@ class ImageChannel(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
+class ImagePreset(Base):
+    """用户保存的生图参数模板，不保存历史图片。"""
+
+    __tablename__ = "image_presets"
+    __table_args__ = (UniqueConstraint("owner_id", "name", name="uq_image_preset_owner_name"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(80), nullable=False)
+    prompt: Mapped[str] = mapped_column(Text, default="", server_default="")
+    negative_prompt: Mapped[str] = mapped_column(Text, default="", server_default="")
+    model: Mapped[str] = mapped_column(String(200), default="", server_default="")
+    size: Mapped[str] = mapped_column(String(32), default="1:1", server_default="1:1")
+    quality: Mapped[str] = mapped_column(String(16), default="auto", server_default="auto")
+    output_format: Mapped[str] = mapped_column(String(8), default="png", server_default="png")
+    count: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
 class ImageJob(Base):
     """用户可见的生图任务；实际执行由 image_studio 的后台线程完成。"""
 
