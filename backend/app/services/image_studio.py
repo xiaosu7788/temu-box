@@ -7,10 +7,14 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
+import ipaddress
 import io
 import json
 import logging
 import os
+import socket
+import ssl
 import threading
 import urllib.error
 import urllib.request
@@ -19,6 +23,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from openpyxl import load_workbook  # noqa: F401  # 保持后端依赖按现有项目方式加载
 from sqlalchemy import select
@@ -34,8 +39,13 @@ IMAGE_REFERENCE_MAX = 8
 IMAGE_COUNT_MAX = 4
 IMAGE_BATCH_MAX = 10
 IMAGE_TIMEOUT_SECONDS = 20 * 60
+IMAGE_UPLOAD_MAX_BYTES = 20 * 1024 * 1024
+IMAGE_REFERENCE_TOTAL_MAX_BYTES = 40 * 1024 * 1024
+IMAGE_RESULT_MAX_BYTES = 20 * 1024 * 1024
+IMAGE_UPSTREAM_RESPONSE_MAX_BYTES = 100 * 1024 * 1024
 IMAGE_ALLOWED_MIME = {"image/png", "image/jpeg", "image/webp"}
 IMAGE_FORMAT_MIME = {"png": "image/png", "jpeg": "image/jpeg", "webp": "image/webp"}
+IMAGE_MIME_SUFFIX = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}
 _JOB_LOCK = threading.Lock()
 _RUNNING: set[str] = set()
 
@@ -60,6 +70,49 @@ def _json(value, fallback):
 
 def _safe_text(value: object, max_length: int) -> str:
     return str(value or "").strip()[:max_length]
+
+
+def _sniff_image_mime(content: bytes) -> Optional[str]:
+    if content.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if content.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _load_image_upload(owner_id: int, upload_id: str) -> dict:
+    upload = get_upload(upload_id, owner_id)
+    if not upload:
+        raise ImageStudioError("参考图不存在或无权访问。", "IMAGE_REFERENCE_INVALID")
+    try:
+        content = image_storage.read_bytes(upload["path"])
+    except Exception as exc:  # noqa: BLE001 - storage backends expose different SDK exceptions
+        logger.warning("参考图对象读取失败：%s", type(exc).__name__)
+        raise ImageStudioError("参考图内容暂时无法读取。", "IMAGE_REFERENCE_MISSING") from exc
+    actual_mime = _sniff_image_mime(content)
+    if len(content) > IMAGE_UPLOAD_MAX_BYTES or actual_mime != upload["mime"]:
+        raise ImageStudioError("参考图格式或大小不受支持。", "IMAGE_REFERENCE_INVALID")
+    return {
+        "bytes": content,
+        "mime": actual_mime,
+        "filename": f"reference.{IMAGE_MIME_SUFFIX[actual_mime]}",
+    }
+
+
+def _load_job_images(owner_id: int, params: dict) -> tuple[list[dict], Optional[dict]]:
+    references = [_load_image_upload(owner_id, upload_id) for upload_id in params.get("references", [])]
+    mask_id = params.get("mask_upload_id")
+    mask = _load_image_upload(owner_id, mask_id) if mask_id else None
+    total_bytes = sum(len(reference["bytes"]) for reference in references)
+    if mask:
+        total_bytes += len(mask["bytes"])
+    if total_bytes > IMAGE_REFERENCE_TOTAL_MAX_BYTES:
+        raise ImageStudioError("参考图与遮罩合计不能超过 40 MB。", "IMAGE_REFERENCE_TOO_LARGE")
+    if mask:
+        mask["filename"] = f"mask.{IMAGE_MIME_SUFFIX[mask['mime']]}"
+    return references, mask
 
 
 def _normalize_size(value: object) -> str:
@@ -612,7 +665,8 @@ def _run_job(job_id: str, claimed: bool = False) -> None:
         if channel.provider == "fake":
             outputs = [("image/png", _fake_png(*_dimensions(params.get("size", "1:1")), params.get("prompt", ""), index)) for index in range(int(params.get("count", 1)))]
         else:
-            outputs = _openai_outputs(channel, params)
+            references, mask = _load_job_images(row.owner_id, params)
+            outputs = _openai_outputs(channel, params, references, mask)
         if not any(outputs):
             raise ImageStudioError("上游没有返回图片。", "IMAGE_UPSTREAM_EMPTY")
         if claimed:
@@ -667,43 +721,201 @@ def _run_job(job_id: str, claimed: bool = False) -> None:
         _wake_job(next_batch_job_id)
 
 
-def _openai_outputs(channel: ImageChannel, params: dict) -> list[Optional[tuple[str, bytes]]]:
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, file_pointer, code, message, headers, new_url):
+        return None
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host: str, port: int, address: str, timeout: int) -> None:
+        self._address = address
+        super().__init__(host, port, timeout=timeout, context=ssl.create_default_context())
+
+    def connect(self) -> None:
+        raw_socket = socket.create_connection((self._address, self.port), timeout=self.timeout)
+        self.sock = self._context.wrap_socket(raw_socket, server_hostname=self.host)
+
+
+def _multipart_body(params: dict, references: list[dict], mask: Optional[dict]) -> tuple[str, bytes]:
+    boundary = f"temubox-{uuid.uuid4().hex}"
+    parts: list[bytes] = []
+    fields = {
+        "model": params["model"] or "",
+        "prompt": params["prompt"],
+        "n": str(params["count"]),
+        "size": params["size"],
+        "quality": params["quality"],
+        "output_format": params["output_format"],
+    }
+    for name, value in fields.items():
+        parts.extend((
+            f"--{boundary}\r\n".encode(),
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode(),
+            str(value).encode("utf-8"),
+            b"\r\n",
+        ))
+    for index, reference in enumerate(references, start=1):
+        parts.extend((
+            f"--{boundary}\r\n".encode(),
+            f'Content-Disposition: form-data; name="image[]"; filename="reference-{index}.{IMAGE_MIME_SUFFIX[reference["mime"]]}"\r\n'.encode(),
+            f'Content-Type: {reference["mime"]}\r\n\r\n'.encode(),
+            reference["bytes"],
+            b"\r\n",
+        ))
+    if mask:
+        parts.extend((
+            f"--{boundary}\r\n".encode(),
+            f'Content-Disposition: form-data; name="mask"; filename="mask.{IMAGE_MIME_SUFFIX[mask["mime"]]}"\r\n'.encode(),
+            f'Content-Type: {mask["mime"]}\r\n\r\n'.encode(),
+            mask["bytes"],
+            b"\r\n",
+        ))
+    parts.append(f"--{boundary}--\r\n".encode())
+    return boundary, b"".join(parts)
+
+
+def _public_addresses(host: str, port: int, resolver=None) -> list[str]:
+    resolve = resolver or socket.getaddrinfo
+    try:
+        records = resolve(host, port, type=socket.SOCK_STREAM)
+        addresses = list(dict.fromkeys(record[4][0] for record in records))
+        if not addresses or any(not ipaddress.ip_address(address).is_global for address in addresses):
+            raise ValueError("non-public address")
+        return addresses
+    except (OSError, TypeError, ValueError) as exc:
+        raise ImageStudioError("上游图片结果地址不安全或无法解析。", "IMAGE_RESULT_URL_UNSAFE") from exc
+
+
+def _download_result_url(value: str, resolver=None, connection_factory=None) -> tuple[str, bytes]:
+    current_url = value
+    create_connection = connection_factory or _PinnedHTTPSConnection
+    for redirect_count in range(4):
+        try:
+            parsed = urlsplit(current_url)
+            host = parsed.hostname
+            port = parsed.port or 443
+        except ValueError as exc:
+            raise ImageStudioError("上游图片结果地址无效。", "IMAGE_RESULT_URL_UNSAFE") from exc
+        if parsed.scheme != "https" or not host or parsed.username or parsed.password or parsed.fragment:
+            raise ImageStudioError("上游图片结果地址不安全。", "IMAGE_RESULT_URL_UNSAFE")
+        addresses = _public_addresses(host, port, resolver)
+        request_target = urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
+        response = None
+        connection = None
+        connection_error: Optional[Exception] = None
+        for address in addresses:
+            connection = create_connection(host, port, address, 30)
+            try:
+                connection.request("GET", request_target, headers={"Accept": "image/png,image/jpeg,image/webp", "Connection": "close"})
+                response = connection.getresponse()
+                break
+            except (OSError, http.client.HTTPException) as exc:
+                connection_error = exc
+                connection.close()
+                connection = None
+        if response is None or connection is None:
+            raise ImageStudioError("无法读取上游图片结果。", "IMAGE_RESULT_FETCH_FAILED") from connection_error
+        try:
+            if response.status in {301, 302, 303, 307, 308}:
+                location = response.getheader("Location")
+                if not location or redirect_count >= 3:
+                    raise ImageStudioError("上游图片结果重定向无效。", "IMAGE_RESULT_URL_UNSAFE")
+                current_url = urljoin(current_url, location)
+                continue
+            if response.status != 200:
+                raise ImageStudioError("上游图片结果下载失败。", "IMAGE_RESULT_FETCH_FAILED")
+            content_length = response.getheader("Content-Length")
+            if content_length and int(content_length) > IMAGE_RESULT_MAX_BYTES:
+                raise ImageStudioError("上游图片结果超过大小限制。", "IMAGE_RESULT_TOO_LARGE")
+            content = response.read(IMAGE_RESULT_MAX_BYTES + 1)
+            if len(content) > IMAGE_RESULT_MAX_BYTES:
+                raise ImageStudioError("上游图片结果超过大小限制。", "IMAGE_RESULT_TOO_LARGE")
+            mime = _sniff_image_mime(content)
+            if mime is None:
+                raise ImageStudioError("上游返回内容不是受支持的图片。", "IMAGE_RESULT_INVALID")
+            return mime, content
+        except ValueError as exc:
+            raise ImageStudioError("上游图片结果头无效。", "IMAGE_RESULT_INVALID") from exc
+        finally:
+            response.close()
+            connection.close()
+    raise ImageStudioError("上游图片结果重定向过多。", "IMAGE_RESULT_URL_UNSAFE")
+
+
+def _openai_outputs(channel: ImageChannel, params: dict, references: Optional[list[dict]] = None, mask: Optional[dict] = None) -> list[Optional[tuple[str, bytes]]]:
     if not channel.base_url:
         raise ImageStudioError("渠道未配置 Base URL。", "IMAGE_CHANNEL_INVALID")
     key = ""
     if channel.api_key_ciphertext:
         key = credential_cipher.decrypt(channel.api_key_ciphertext)
-    endpoint = channel.base_url.rstrip("/") + "/images/generations"
-    body = json.dumps({"model": channel.model, "prompt": params["prompt"], "n": params["count"], "size": params["size"], "quality": params["quality"], "output_format": params["output_format"]}).encode()
-    request = urllib.request.Request(endpoint, data=body, headers={"Content-Type": "application/json", **({"Authorization": f"Bearer {key}"} if key else {})}, method="POST")
-    try:
-        with urllib.request.urlopen(request, timeout=120) as response:
-            payload = json.loads(response.read(20 * 1024 * 1024).decode("utf-8"))
-    except (OSError, ValueError, urllib.error.URLError) as exc:
-        raise ImageStudioError("上游生图请求失败。", "IMAGE_UPSTREAM_FAILED") from exc
-    outputs: list[Optional[tuple[str, bytes]]] = []
-    data_items = payload.get("data", []) if isinstance(payload, dict) else []
-    if not isinstance(data_items, list):
-        data_items = []
-    for item in data_items[: int(params["count"])]:
-        if not isinstance(item, dict):
-            outputs.append(None)
-            continue
-        if item.get("b64_json"):
-            try:
-                outputs.append((IMAGE_FORMAT_MIME.get(params["output_format"], "image/png"), base64.b64decode(item["b64_json"], validate=True)))
-            except (ValueError, base64.binascii.Error):
-                outputs.append(None)
-        elif item.get("url"):
-            try:
-                with urllib.request.urlopen(str(item["url"]), timeout=60) as response:
-                    data = response.read(20 * 1024 * 1024)
-                outputs.append((response.headers.get_content_type() if response.headers.get_content_type() in IMAGE_ALLOWED_MIME else "image/png", data))
-            except OSError as exc:
-                logger.warning("上游第 %s 张图片下载失败：%s", len(outputs) + 1, type(exc).__name__)
-                outputs.append(None)
+    request_params = {**params, "model": params.get("model") or channel.model}
+    references = references or []
+    is_edit = bool(references or mask)
+    endpoint = channel.base_url.rstrip("/") + ("/images/edits" if is_edit else "/images/generations")
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    def request_once(request_params: dict) -> list[Optional[tuple[str, bytes]]]:
+        request_headers = dict(headers)
+        if is_edit:
+            boundary, body = _multipart_body(request_params, references, mask)
+            request_headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
         else:
-            outputs.append(None)
+            body = json.dumps({
+                "model": request_params["model"],
+                "prompt": request_params["prompt"],
+                "n": request_params["count"],
+                "size": request_params["size"],
+                "quality": request_params["quality"],
+                "output_format": request_params["output_format"],
+            }).encode()
+            request_headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(endpoint, data=body, headers=request_headers, method="POST")
+        try:
+            opener = urllib.request.build_opener(_NoRedirectHandler())
+            with opener.open(request, timeout=120) as response:
+                payload_body = response.read(IMAGE_UPSTREAM_RESPONSE_MAX_BYTES + 1)
+            if len(payload_body) > IMAGE_UPSTREAM_RESPONSE_MAX_BYTES:
+                raise ImageStudioError("上游生图响应超过大小限制。", "IMAGE_UPSTREAM_TOO_LARGE")
+            payload = json.loads(payload_body.decode("utf-8"))
+        except ImageStudioError:
+            raise
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            raise ImageStudioError("上游生图请求失败。", "IMAGE_UPSTREAM_FAILED") from exc
+        outputs: list[Optional[tuple[str, bytes]]] = []
+        data_items = payload.get("data", []) if isinstance(payload, dict) else []
+        if not isinstance(data_items, list):
+            data_items = []
+        for item in data_items[: int(request_params["count"])]:
+            if not isinstance(item, dict):
+                outputs.append(None)
+                continue
+            if item.get("b64_json"):
+                try:
+                    content = base64.b64decode(item["b64_json"], validate=True)
+                    mime = _sniff_image_mime(content)
+                    outputs.append((mime, content) if mime and len(content) <= IMAGE_RESULT_MAX_BYTES else None)
+                except (ValueError, base64.binascii.Error):
+                    outputs.append(None)
+            elif item.get("url"):
+                try:
+                    outputs.append(_download_result_url(str(item["url"])))
+                except (ImageStudioError, OSError, http.client.HTTPException) as exc:
+                    logger.warning("上游图片下载失败：%s", type(exc).__name__)
+                    outputs.append(None)
+            else:
+                outputs.append(None)
+        return outputs + [None] * max(0, int(request_params["count"]) - len(outputs))
+
+    target_count = int(params["count"])
+    outputs = request_once({**request_params, "count": target_count})[:target_count]
+    missing_indices = [index for index, output in enumerate(outputs) if output is None]
+    for index in missing_indices[: max(0, target_count - 1)]:
+        try:
+            replacement = request_once({**request_params, "count": 1})
+        except ImageStudioError as exc:
+            logger.warning("上游第 %s 张图片补提失败：%s", index + 1, exc.code)
+            continue
+        if replacement and replacement[0] is not None:
+            outputs[index] = replacement[0]
     if not any(outputs):
         raise ImageStudioError("上游没有返回图片。", "IMAGE_UPSTREAM_EMPTY")
     return outputs
@@ -759,7 +971,7 @@ def delete_job(job_id: str, owner_id: Optional[int] = None) -> bool:
 
 
 def upload_reference(owner_id: int, content: bytes, filename: str, mime: str) -> dict:
-    if mime not in IMAGE_ALLOWED_MIME or len(content) > 20 * 1024 * 1024:
+    if mime not in IMAGE_ALLOWED_MIME or len(content) > IMAGE_UPLOAD_MAX_BYTES or _sniff_image_mime(content) != mime:
         raise ImageStudioError("参考图格式或大小不受支持。", "IMAGE_UPLOAD_INVALID")
     upload_id = uuid.uuid4().hex
     suffix = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}[mime]

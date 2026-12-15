@@ -1,8 +1,10 @@
+import base64
+import json
 import time
 
-import json
+import pytest
 
-from app.database import ImageJob, ImageJobAttempt, ImageJobBatch, ImageJobOutput, SessionLocal, create_user
+from app.database import ImageChannel, ImageJob, ImageJobAttempt, ImageJobBatch, ImageJobOutput, SessionLocal, create_user
 from app.services.auth import hash_password
 from app.services import image_queue, image_studio
 
@@ -196,7 +198,7 @@ def test_image_job_keeps_partial_output_slots_aligned(monkeypatch):
     monkeypatch.setattr(
         image_studio,
         "_openai_outputs",
-        lambda _channel, _params: [None, ("image/png", image_studio._fake_png(1024, 1024, "第二张成功", 1))],
+        lambda _channel, _params, _references=None, _mask=None: [None, ("image/png", image_studio._fake_png(1024, 1024, "第二张成功", 1))],
     )
     monkeypatch.setattr(image_studio, "_spawn", lambda _job_id: None)
     job_id = None
@@ -215,3 +217,182 @@ def test_image_job_keeps_partial_output_slots_aligned(monkeypatch):
                 session.query(ImageJobOutput).filter(ImageJobOutput.job_id == job_id).delete(synchronize_session=False)
                 session.query(ImageJobAttempt).filter(ImageJobAttempt.job_id == job_id).delete(synchronize_session=False)
         image_studio.delete_channel(channel["id"])
+
+
+def test_reference_images_are_loaded_for_owner_and_sent_as_multipart(monkeypatch):
+    user = create_user("image_reference_owner", hash_password("ImageReferenceOwner12345"), status="approved")
+    other_user = create_user("image_reference_other", hash_password("ImageReferenceOther12345"), status="approved")
+    channel = image_studio.save_channel({
+        "name": "参考图测试渠道",
+        "provider": "openai-compatible",
+        "base_url": "https://images.example.test/v1",
+        "model": "reference-model",
+        "priority": 1,
+    })
+    reference_bytes = image_studio._fake_png(2, 2, "reference", 1)
+    reference = image_studio.upload_reference(user["id"], reference_bytes, "reference.png", "image/png")
+    monkeypatch.setattr(image_studio, "_spawn", lambda _job_id: None)
+    seen = {}
+
+    def provider_request(_channel, _params, references, mask):
+        seen["references"] = references
+        seen["mask"] = mask
+        return [("image/png", image_studio._fake_png(2, 2, "result", 1))]
+
+    monkeypatch.setattr(image_studio, "_openai_outputs", provider_request)
+    first_job_id = None
+    other_job_id = None
+    try:
+        job = image_studio.create_job(user["id"], {"prompt": "用参考图编辑", "references": [reference["id"]]})
+        first_job_id = job["id"]
+        image_studio._run_job(first_job_id)
+        assert seen["references"][0]["bytes"] == reference_bytes
+        assert seen["references"][0]["mime"] == "image/png"
+        assert seen["mask"] is None
+        assert image_studio.get_job(first_job_id, user["id"])["status"] == "succeeded"
+
+        other_job = image_studio.create_job(other_user["id"], {"prompt": "尝试引用其他用户图片", "references": [reference["id"]]})
+        other_job_id = other_job["id"]
+        image_studio._run_job(other_job_id)
+        result = image_studio.get_job(other_job_id, other_user["id"])
+        assert result["status"] == "failed"
+        assert result["error_code"] == "IMAGE_REFERENCE_INVALID"
+    finally:
+        for job_id, owner_id in ((first_job_id, user["id"]), (other_job_id, other_user["id"])):
+            if job_id:
+                image_studio.delete_job(job_id, owner_id)
+        image_studio.delete_channel(channel["id"])
+
+
+def test_openai_reference_request_uses_edit_multipart(monkeypatch):
+    png = image_studio._fake_png(2, 2, "reference", 1)
+    upstream_image = base64.b64encode(png).decode("ascii")
+    seen = {}
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self, _limit):
+            return json.dumps({"data": [{"b64_json": upstream_image}]}).encode()
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            seen["request"] = request
+            seen["timeout"] = timeout
+            return FakeResponse()
+
+    monkeypatch.setattr(image_studio.urllib.request, "build_opener", lambda *_handlers: FakeOpener())
+    channel = ImageChannel(base_url="https://images.example.test/v1", model="channel-model")
+    result = image_studio._openai_outputs(
+        channel,
+        {"model": "selected-model", "prompt": "编辑产品图", "count": 1, "size": "1:1", "quality": "high", "output_format": "png"},
+        [{"bytes": png, "mime": "image/png", "filename": "ignored-client-name.png"}],
+    )
+
+    request = seen["request"]
+    content_type = request.get_header("Content-type")
+    body = request.data
+    assert request.full_url == "https://images.example.test/v1/images/edits"
+    assert content_type.startswith("multipart/form-data; boundary=")
+    assert b'name="image[]"; filename="reference-1.png"' in body
+    assert b'name="model"\r\n\r\nselected-model' in body
+    assert png in body
+    assert result == [("image/png", png)]
+
+
+def test_openai_partial_results_are_topped_up_within_request_budget(monkeypatch):
+    png = image_studio._fake_png(2, 2, "partial top-up", 1)
+    encoded = base64.b64encode(png).decode("ascii")
+    request_counts = []
+
+    class FakeResponse:
+        def __init__(self, result):
+            self.result = result
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self, _limit):
+            return json.dumps({"data": self.result}).encode()
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            request_counts.append(json.loads(request.data.decode())["n"])
+            response_data = [[{"b64_json": encoded}], [{"b64_json": encoded}], []][len(request_counts) - 1]
+            return FakeResponse(response_data)
+
+    monkeypatch.setattr(image_studio.urllib.request, "build_opener", lambda *_handlers: FakeOpener())
+    result = image_studio._openai_outputs(
+        ImageChannel(base_url="https://images.example.test/v1", model="top-up-model"),
+        {"prompt": "三张结果", "count": 3, "size": "1:1", "quality": "auto", "output_format": "png"},
+    )
+
+    assert request_counts == [3, 1, 1]
+    assert [output is not None for output in result] == [True, True, False]
+
+
+def test_image_result_download_pins_public_ip_and_blocks_private_redirects():
+    png = b"\x89PNG\r\n\x1a\n"
+    addresses = []
+
+    class FakeResponse:
+        def __init__(self, status=200, location=None):
+            self.status = status
+            self.location = location
+
+        def getheader(self, name):
+            return self.location if name == "Location" else None
+
+        def read(self, _limit):
+            return png
+
+        def close(self):
+            pass
+
+    class FakeConnection:
+        def __init__(self, host, port, address, _timeout, response=None):
+            addresses.append((host, port, address))
+            self.response = response or FakeResponse()
+
+        def request(self, *_args, **_kwargs):
+            pass
+
+        def getresponse(self):
+            return self.response
+
+        def close(self):
+            pass
+
+    def resolver(host, port, **_kwargs):
+        address = "127.0.0.1" if host == "127.0.0.1" else "8.8.8.8"
+        return [(2, 1, 6, "", (address, port))]
+
+    mime, content = image_studio._download_result_url(
+        "https://images.example.test/result.png",
+        resolver=resolver,
+        connection_factory=FakeConnection,
+    )
+    assert (mime, content) == ("image/png", png)
+    assert addresses == [("images.example.test", 443, "8.8.8.8")]
+
+    addresses.clear()
+
+    def redirect_connection(host, port, address, timeout):
+        response = FakeResponse(302, "https://127.0.0.1/private.png")
+        return FakeConnection(host, port, address, timeout, response)
+
+    with pytest.raises(image_studio.ImageStudioError) as error:
+        image_studio._download_result_url(
+            "https://images.example.test/redirect.png",
+            resolver=resolver,
+            connection_factory=redirect_connection,
+        )
+    assert error.value.code == "IMAGE_RESULT_URL_UNSAFE"
+    assert addresses == [("images.example.test", 443, "8.8.8.8")]
