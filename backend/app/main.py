@@ -160,7 +160,7 @@ def _module_rule(path: str, method: str) -> Optional[tuple[str, Optional[str]]]:
                 return ("store", "create")
             return ("store", "goods")
         return ("store", None)
-    if path.startswith(("/api/image/", "/api/image-jobs", "/api/image-uploads", "/api/images/")):
+    if path.startswith(("/api/image/", "/api/image-jobs", "/api/image-batches", "/api/image-uploads", "/api/images/")):
         return ("image", None)
     if path.startswith("/api/inventory"):
         return ("inventory", None)
@@ -2938,6 +2938,36 @@ def image_jobs(
     user: dict = Depends(current_user),
 ):
     return image_studio.list_jobs(user["id"], query, status, limit)
+
+
+@app.get("/api/image-batches")
+def image_batches(user: dict = Depends(current_user)):
+    return {"batch": image_studio.get_batch(None, user["id"])}
+
+
+@app.post("/api/image-batches", status_code=202)
+def create_image_batch(request: Request, payload: dict, user: dict = Depends(current_user)):
+    try:
+        key = request.headers.get("Idempotency-Key", "")[:160]
+        return {"batch": image_studio.create_batch(user["id"], payload, key)}
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+
+
+@app.get("/api/image-batches/{batch_id}")
+def get_image_batch(batch_id: str, user: dict = Depends(current_user)):
+    batch = image_studio.get_batch(batch_id, user["id"])
+    if not batch:
+        raise HTTPException(status_code=404, detail="生图批次不存在")
+    return {"batch": batch}
+
+
+@app.post("/api/image-batches/{batch_id}/control")
+def control_image_batch(batch_id: str, payload: dict, user: dict = Depends(current_user)):
+    try:
+        return {"batch": image_studio.control_batch(batch_id, user["id"], str(payload.get("action", "")))}
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
 
 
 @app.post("/api/image-jobs", status_code=202)

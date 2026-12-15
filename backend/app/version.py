@@ -17,8 +17,9 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-VERSION_FILE = Path(os.environ.get("TEMUBOX_VERSION_FILE", "/app/VERSION"))
-CHANGELOG_FILE = Path(os.environ.get("TEMUBOX_CHANGELOG_FILE", "/app/CHANGELOG.md"))
+_RUNTIME_ROOT = Path("/app") if os.name != "nt" else REPO_ROOT
+VERSION_FILE = Path(os.environ.get("TEMUBOX_VERSION_FILE", _RUNTIME_ROOT / "VERSION"))
+CHANGELOG_FILE = Path(os.environ.get("TEMUBOX_CHANGELOG_FILE", _RUNTIME_ROOT / "CHANGELOG.md"))
 
 # 接口最多返回多少个版本的日志
 MAX_VERSIONS = 20

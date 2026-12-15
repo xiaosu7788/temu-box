@@ -21,9 +21,10 @@ from pathlib import Path
 from typing import Optional
 
 from openpyxl import load_workbook  # noqa: F401  # 保持后端依赖按现有项目方式加载
+from sqlalchemy import select
 
 from app.config import IMAGE_RESULTS_DIR, IMAGE_UPLOADS_DIR, IMAGE_WORKER_ENABLED, IMAGE_STORAGE_MODE, REDIS_URL
-from app.database import ImageAsset, ImageChannel, ImageJob, ImageUpload, SessionLocal
+from app.database import ImageAsset, ImageChannel, ImageJob, ImageJobAttempt, ImageJobBatch, ImageJobOutput, ImageUpload, SessionLocal
 from app.services import credential_cipher, image_queue, image_storage
 
 logger = logging.getLogger("temubox.image_studio")
@@ -252,6 +253,29 @@ def _choose_channel(session) -> ImageChannel:
 
 def _job_dict(session, row: ImageJob) -> dict:
     assets = session.query(ImageAsset).filter(ImageAsset.job_id == row.id, ImageAsset.deleted_at.is_(None)).order_by(ImageAsset.sort_order).all()
+    outputs = session.scalars(select(ImageJobOutput).where(ImageJobOutput.job_id == row.id).order_by(ImageJobOutput.request_index)).all()
+    output_by_index = {output.request_index: output for output in outputs}
+    asset_by_index = {asset.sort_order: asset for asset in assets}
+    output_slots = []
+    for index in range(row.requested_images or 1):
+        output = output_by_index.get(index)
+        asset = asset_by_index.get(index)
+        if output:
+            output_slots.append({
+                "request_index": index,
+                "status": output.status,
+                "asset_id": output.asset_id,
+                "error_message": output.error_message,
+            })
+        else:
+            output_status = "succeeded" if asset else "cancelled" if row.status == "cancelled" else "failed" if row.status in {"failed", "timed_out", "succeeded"} else "pending"
+            output_error = row.error_message if row.status in {"failed", "timed_out"} else "上游未返回该图片。" if row.status == "succeeded" and not asset else None
+            output_slots.append({
+                "request_index": index,
+                "status": output_status,
+                "asset_id": asset.id if asset else None,
+                "error_message": output_error,
+            })
     return {
         "id": row.id,
         "status": row.status,
@@ -271,11 +295,218 @@ def _job_dict(session, row: ImageJob) -> dict:
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
         "started_at": row.started_at.isoformat() if row.started_at else None,
         "finished_at": row.finished_at.isoformat() if row.finished_at else None,
+        "outputs": output_slots,
         "assets": [
             {"id": asset.id, "url": f"/api/images/{asset.id}", "mime": asset.mime, "bytes": asset.bytes, "width": asset.width, "height": asset.height, "sort_order": asset.sort_order, "actual_params": _json(asset.actual_params_json, {}), "revised_prompt": asset.revised_prompt}
             for asset in assets
         ],
     }
+
+
+def _batch_dict(session, batch: ImageJobBatch) -> dict:
+    job_ids = session.scalars(
+        select(ImageJob.id)
+        .where(ImageJob.owner_id == batch.owner_id, ImageJob.params_json.like(f'%"batch_id": "{batch.id}"%'), ImageJob.deleted_at.is_(None))
+    ).all()
+    jobs = [session.get(ImageJob, job_id) for job_id in job_ids]
+    jobs = [job for job in jobs if job is not None]
+    jobs.sort(key=lambda job: int(_json(job.params_json, {}).get("batch_index", 0)))
+    prompts = _json(batch.prompts_json, [])
+    return {
+        "id": batch.id,
+        "status": batch.status,
+        "prompts": prompts,
+        "prompt_counts": _json(batch.prompt_counts_json, []),
+        "next_index": batch.next_index,
+        "created_jobs": batch.created_jobs,
+        "completed_jobs": batch.completed_jobs,
+        "last_error": batch.last_error,
+        "created_at": batch.created_at.isoformat() if batch.created_at else None,
+        "updated_at": batch.updated_at.isoformat() if batch.updated_at else None,
+        "finished_at": batch.finished_at.isoformat() if batch.finished_at else None,
+        "jobs": [_job_dict(session, job) for job in jobs],
+    }
+
+
+def _create_next_batch_job(session, batch: ImageJobBatch) -> Optional[str]:
+    prompts = _json(batch.prompts_json, [])
+    counts = _json(batch.prompt_counts_json, [])
+    if batch.status != "active" or batch.next_index >= len(prompts):
+        if batch.next_index >= len(prompts) and batch.status == "active":
+            batch.status, batch.finished_at, batch.updated_at = "completed", now(), now()
+        return None
+    index = batch.next_index
+    params = _json(batch.params_json, {})
+    params["prompt"] = prompts[index]
+    params["count"] = counts[index] if index < len(counts) else params.get("count", 1)
+    normalized = normalize_request(params)
+    channel = _choose_channel(session)
+    job_id = uuid.uuid4().hex
+    normalized.update({"batch_id": batch.id, "batch_index": index + 1, "batch_size": len(prompts)})
+    session.add(ImageJob(
+        id=job_id,
+        owner_id=batch.owner_id,
+        request_key=f"batch:{batch.id}:{index}",
+        prompt=normalized["prompt"],
+        negative_prompt=normalized["negative_prompt"],
+        params_json=json.dumps(normalized, ensure_ascii=False),
+        provider=channel.provider,
+        channel_id=channel.id,
+        model=normalized["model"] or channel.model,
+        requested_images=normalized["count"],
+        progress=0,
+    ))
+    for request_index in range(normalized["count"]):
+        session.add(ImageJobOutput(id=uuid.uuid4().hex, job_id=job_id, request_index=request_index))
+    session.flush()
+    batch.next_index += 1
+    batch.created_jobs += 1
+    batch.updated_at = now()
+    return job_id
+
+
+def _advance_batch_after_job(session, job: ImageJob) -> Optional[str]:
+    params = _json(job.params_json, {})
+    batch_id = params.get("batch_id")
+    if not batch_id:
+        return None
+    batch = session.scalar(select(ImageJobBatch).where(ImageJobBatch.id == batch_id).with_for_update())
+    if batch is None or batch.status in {"cancelled", "completed"}:
+        return None
+    batch.completed_jobs += 1
+    if batch.status != "active":
+        return None
+    try:
+        next_job_id = _create_next_batch_job(session, batch)
+    except ImageStudioError as exc:
+        batch.status, batch.last_error, batch.finished_at, batch.updated_at = "failed", str(exc)[:500], now(), now()
+        return None
+    return next_job_id
+
+
+def _wake_job(job_id: Optional[str]) -> None:
+    if not job_id:
+        return
+    if IMAGE_WORKER_ENABLED and REDIS_URL:
+        image_queue.enqueue(job_id)
+    else:
+        _spawn(job_id)
+
+
+def _ensure_job_outputs(session, job: ImageJob) -> None:
+    existing = set(session.scalars(select(ImageJobOutput.request_index).where(ImageJobOutput.job_id == job.id)).all())
+    for request_index in range(job.requested_images or 1):
+        if request_index not in existing:
+            session.add(ImageJobOutput(id=uuid.uuid4().hex, job_id=job.id, request_index=request_index))
+
+
+def _cancel_job_row(session, job: ImageJob) -> None:
+    job.status, job.progress, job.finished_at, job.updated_at = "cancelled", 100, now(), now()
+    job.worker_id, job.lease_until = None, None
+    attempts = session.scalars(select(ImageJobAttempt).where(ImageJobAttempt.job_id == job.id, ImageJobAttempt.status == "running")).all()
+    for attempt in attempts:
+        attempt.status, attempt.last_upstream_status, attempt.finished_at, attempt.updated_at = "cancelled", "cancelled", now(), now()
+    outputs = session.scalars(select(ImageJobOutput).where(ImageJobOutput.job_id == job.id, ImageJobOutput.status == "pending")).all()
+    for output in outputs:
+        output.status, output.error_message, output.updated_at = "cancelled", "任务已取消。", now()
+
+
+def create_batch(owner_id: int, payload: dict, request_key: str = "") -> dict:
+    prompts = payload.get("prompts")
+    if not isinstance(prompts, list):
+        raise ImageStudioError("批量提示词格式无效。", "IMAGE_BATCH_INVALID")
+    prompts = [_safe_text(item, IMAGE_PROMPT_MAX) for item in prompts]
+    prompts = [item for item in prompts if item]
+    if not prompts or len(prompts) > IMAGE_BATCH_MAX:
+        raise ImageStudioError(f"批量提示词必须为 1–{IMAGE_BATCH_MAX} 条。", "IMAGE_BATCH_INVALID")
+    counts = payload.get("prompt_counts") or [payload.get("count", 1)] * len(prompts)
+    if not isinstance(counts, list) or len(counts) != len(prompts):
+        raise ImageStudioError("批量张数与提示词数量不一致。", "IMAGE_BATCH_INVALID")
+    common = {key: value for key, value in payload.items() if key not in {"prompts", "prompt_counts", "prompt"}}
+    normalized_requests = [normalize_request({**common, "prompt": prompt, "count": count}) for prompt, count in zip(prompts, counts)]
+    prompt_counts = [item["count"] for item in normalized_requests]
+    normalized = dict(normalized_requests[0])
+    normalized.pop("prompt")
+    normalized.pop("count")
+    with SessionLocal.begin() as session:
+        if request_key:
+            previous = session.scalar(select(ImageJobBatch).where(ImageJobBatch.owner_id == int(owner_id), ImageJobBatch.request_key == request_key))
+            if previous:
+                return _batch_dict(session, previous)
+        batch = ImageJobBatch(
+            id=uuid.uuid4().hex,
+            owner_id=int(owner_id),
+            request_key=request_key[:160],
+            status="active",
+            prompts_json=json.dumps(prompts, ensure_ascii=False),
+            params_json=json.dumps(normalized, ensure_ascii=False),
+            prompt_counts_json=json.dumps(prompt_counts),
+        )
+        session.add(batch)
+        session.flush()
+        first_job_id = _create_next_batch_job(session, batch)
+        result = _batch_dict(session, batch)
+    _wake_job(first_job_id)
+    return result
+
+
+def get_batch(batch_id: Optional[str], owner_id: int) -> Optional[dict]:
+    with SessionLocal() as session:
+        statement = select(ImageJobBatch).where(ImageJobBatch.owner_id == int(owner_id))
+        if batch_id:
+            statement = statement.where(ImageJobBatch.id == batch_id)
+        else:
+            statement = statement.order_by(ImageJobBatch.created_at.desc()).limit(1)
+        batch = session.scalar(statement)
+        return _batch_dict(session, batch) if batch else None
+
+
+def control_batch(batch_id: str, owner_id: int, action: str) -> dict:
+    if action not in {"pause", "resume", "cancel"}:
+        raise ImageStudioError("批次操作无效。", "IMAGE_BATCH_ACTION_INVALID")
+    next_job_id = None
+    if action == "cancel":
+        # 先提交批次取消，再处理活动任务，避免与 Worker 的「任务行 → 批次行」锁序反转。
+        with SessionLocal.begin() as session:
+            batch = session.scalar(select(ImageJobBatch).where(ImageJobBatch.id == batch_id, ImageJobBatch.owner_id == int(owner_id)).with_for_update())
+            if batch is None:
+                raise ImageStudioError("生图批次不存在。", "IMAGE_BATCH_NOT_FOUND")
+            if batch.status in {"active", "paused", "failed"}:
+                batch.status, batch.finished_at, batch.updated_at = "cancelled", now(), now()
+
+        with SessionLocal.begin() as session:
+            related_jobs = session.query(ImageJob).filter(
+                ImageJob.owner_id == int(owner_id),
+                ImageJob.params_json.like(f'%"batch_id": "{batch_id}"%'),
+                ImageJob.status.in_(("queued", "running")),
+                ImageJob.deleted_at.is_(None),
+            ).with_for_update().all()
+            for job in related_jobs:
+                _cancel_job_row(session, job)
+            batch = session.scalar(select(ImageJobBatch).where(ImageJobBatch.id == batch_id, ImageJobBatch.owner_id == int(owner_id)))
+            result = _batch_dict(session, batch)
+        return result
+
+    with SessionLocal.begin() as session:
+        batch = session.scalar(select(ImageJobBatch).where(ImageJobBatch.id == batch_id, ImageJobBatch.owner_id == int(owner_id)).with_for_update())
+        if batch is None:
+            raise ImageStudioError("生图批次不存在。", "IMAGE_BATCH_NOT_FOUND")
+        if action == "pause" and batch.status == "active":
+            batch.status = "paused"
+        elif action == "resume" and batch.status in {"paused", "failed"}:
+            batch.status, batch.last_error = "active", None
+            active_job_id = session.scalar(select(ImageJob.id).where(
+                ImageJob.owner_id == int(owner_id),
+                ImageJob.params_json.like(f'%"batch_id": "{batch.id}"%'),
+                ImageJob.status.in_(("queued", "running")),
+                ImageJob.deleted_at.is_(None),
+            ).limit(1))
+            if active_job_id is None:
+                next_job_id = _create_next_batch_job(session, batch)
+        batch.updated_at = now()
+        result = _batch_dict(session, batch)
+    _wake_job(next_job_id)
+    return result
 
 
 def get_job(job_id: str, owner_id: Optional[int] = None) -> Optional[dict]:
@@ -324,6 +555,8 @@ def create_job(owner_id: int, payload: dict, request_key: str = "", retry_of_id:
         )
         session.add(job)
         session.flush()
+        for request_index in range(normalized["count"]):
+            session.add(ImageJobOutput(id=uuid.uuid4().hex, job_id=job.id, request_index=request_index))
         result = _job_dict(session, job)
     if IMAGE_WORKER_ENABLED and REDIS_URL:
         image_queue.enqueue(job.id)
@@ -342,46 +575,99 @@ def _spawn(job_id: str) -> None:
 
 
 def _run_job(job_id: str, claimed: bool = False) -> None:
+    attempt_id: str | None = None
+    next_batch_job_id: Optional[str] = None
     try:
         with SessionLocal.begin() as session:
-            row = session.get(ImageJob, job_id)
+            row = session.scalar(select(ImageJob).where(ImageJob.id == job_id).with_for_update())
             if not row or row.deleted_at or row.status == "cancelled":
+                return
+            if row.status not in {"queued", "running"}:
+                return
+            if (claimed and row.status != "running") or (not claimed and row.status != "queued"):
                 return
             if not claimed:
                 row.status, row.progress, row.started_at, row.updated_at = "running", 10, row.started_at or now(), now()
+            _ensure_job_outputs(session, row)
             channel = session.get(ImageChannel, row.channel_id) if row.channel_id else None
             params = _json(row.params_json, {})
+            previous_attempt = session.query(ImageJobAttempt).filter(ImageJobAttempt.job_id == row.id).order_by(ImageJobAttempt.attempt_no.desc()).first()
+            attempt = ImageJobAttempt(
+                id=uuid.uuid4().hex,
+                job_id=row.id,
+                attempt_no=(previous_attempt.attempt_no + 1 if previous_attempt else 1),
+                provider=row.provider,
+                channel_id=row.channel_id,
+                model=row.model,
+                request_fingerprint=hashlib.sha256(row.params_json.encode()).hexdigest(),
+                worker_id=row.worker_id,
+                started_at=now(),
+                updated_at=now(),
+            )
+            session.add(attempt)
+            session.flush()
+            attempt_id = attempt.id
         if channel is None:
             raise ImageStudioError("生图渠道不存在。", "IMAGE_CHANNEL_NOT_FOUND")
         if channel.provider == "fake":
-            outputs = [("image/png", _fake_png(*_dimensions(params.get("size", "1:1")), row_prompt := params.get("prompt", ""), index)) for index in range(int(params.get("count", 1)))]
+            outputs = [("image/png", _fake_png(*_dimensions(params.get("size", "1:1")), params.get("prompt", ""), index)) for index in range(int(params.get("count", 1)))]
         else:
             outputs = _openai_outputs(channel, params)
+        if not any(outputs):
+            raise ImageStudioError("上游没有返回图片。", "IMAGE_UPSTREAM_EMPTY")
         if claimed:
             image_queue.heartbeat(job_id)
         with SessionLocal.begin() as session:
-            row = session.get(ImageJob, job_id)
+            row = session.scalar(select(ImageJob).where(ImageJob.id == job_id).with_for_update())
             if not row or row.deleted_at or row.status == "cancelled":
                 return
-            for index, (mime, content) in enumerate(outputs):
+            for index, output_data in enumerate(outputs[:row.requested_images]):
+                if output_data is None:
+                    output = session.scalar(select(ImageJobOutput).where(ImageJobOutput.job_id == row.id, ImageJobOutput.request_index == index).with_for_update())
+                    if output:
+                        output.status, output.error_message, output.updated_at = "failed", "上游未返回该图片。", now()
+                    continue
+                mime, content = output_data
                 asset_id = uuid.uuid4().hex
                 suffix = mime.split("/")[-1].replace("jpeg", "jpg")
                 path = image_storage.put_bytes(image_storage.object_key("results", suffix), content, mime)
                 width, height = _read_png_size(content)
                 session.add(ImageAsset(id=asset_id, owner_id=row.owner_id, job_id=row.id, storage_key=path, mime=mime, bytes=len(content), width=width, height=height, actual_params_json=json.dumps(params, ensure_ascii=False), sort_order=index))
+                output = session.scalar(select(ImageJobOutput).where(ImageJobOutput.job_id == row.id, ImageJobOutput.request_index == index).with_for_update())
+                if output:
+                    output.status, output.asset_id, output.updated_at = "succeeded", asset_id, now()
+            session.flush()
+            pending_outputs = session.scalars(select(ImageJobOutput).where(ImageJobOutput.job_id == row.id, ImageJobOutput.status == "pending")).all()
+            for output in pending_outputs:
+                output.status, output.error_message, output.updated_at = "failed", "上游未返回该图片。", now()
             row.status, row.progress, row.finished_at, row.updated_at, row.worker_id, row.lease_until = "succeeded", 100, now(), now(), None, None
+            if attempt_id:
+                attempt = session.get(ImageJobAttempt, attempt_id)
+                if attempt:
+                    attempt.status, attempt.finished_at, attempt.updated_at, attempt.last_upstream_status = "succeeded", now(), now(), "succeeded"
+            next_batch_job_id = _advance_batch_after_job(session, row)
     except Exception as exc:  # noqa: BLE001 - task failures are persisted for the user
         logger.exception("image job failed: %s", job_id)
         with SessionLocal.begin() as session:
-            row = session.get(ImageJob, job_id)
+            row = session.scalar(select(ImageJob).where(ImageJob.id == job_id).with_for_update())
             if row and not row.deleted_at and row.status != "cancelled":
                 row.status, row.progress, row.error_code, row.error_message, row.finished_at, row.updated_at, row.worker_id, row.lease_until = "failed", 100, getattr(exc, "code", "IMAGE_FAILED"), str(exc)[:500], now(), now(), None, None
+                next_batch_job_id = _advance_batch_after_job(session, row)
+            if attempt_id:
+                attempt = session.get(ImageJobAttempt, attempt_id)
+                if attempt and attempt.status == "running":
+                    attempt.status, attempt.error_code, attempt.error_message, attempt.finished_at, attempt.updated_at = "failed", getattr(exc, "code", "IMAGE_FAILED"), str(exc)[:500], now(), now()
+            if row and not row.deleted_at:
+                pending_outputs = session.scalars(select(ImageJobOutput).where(ImageJobOutput.job_id == row.id, ImageJobOutput.status == "pending")).all()
+                for output in pending_outputs:
+                    output.status, output.error_message, output.updated_at = "failed", str(exc)[:500], now()
     finally:
         with _JOB_LOCK:
             _RUNNING.discard(job_id)
+        _wake_job(next_batch_job_id)
 
 
-def _openai_outputs(channel: ImageChannel, params: dict) -> list[tuple[str, bytes]]:
+def _openai_outputs(channel: ImageChannel, params: dict) -> list[Optional[tuple[str, bytes]]]:
     if not channel.base_url:
         raise ImageStudioError("渠道未配置 Base URL。", "IMAGE_CHANNEL_INVALID")
     key = ""
@@ -395,32 +681,46 @@ def _openai_outputs(channel: ImageChannel, params: dict) -> list[tuple[str, byte
             payload = json.loads(response.read(20 * 1024 * 1024).decode("utf-8"))
     except (OSError, ValueError, urllib.error.URLError) as exc:
         raise ImageStudioError("上游生图请求失败。", "IMAGE_UPSTREAM_FAILED") from exc
-    outputs: list[tuple[str, bytes]] = []
-    for item in payload.get("data", []) if isinstance(payload, dict) else []:
+    outputs: list[Optional[tuple[str, bytes]]] = []
+    data_items = payload.get("data", []) if isinstance(payload, dict) else []
+    if not isinstance(data_items, list):
+        data_items = []
+    for item in data_items[: int(params["count"])]:
         if not isinstance(item, dict):
+            outputs.append(None)
             continue
         if item.get("b64_json"):
-            outputs.append((IMAGE_FORMAT_MIME.get(params["output_format"], "image/png"), base64.b64decode(item["b64_json"])))
+            try:
+                outputs.append((IMAGE_FORMAT_MIME.get(params["output_format"], "image/png"), base64.b64decode(item["b64_json"], validate=True)))
+            except (ValueError, base64.binascii.Error):
+                outputs.append(None)
         elif item.get("url"):
             try:
                 with urllib.request.urlopen(str(item["url"]), timeout=60) as response:
                     data = response.read(20 * 1024 * 1024)
                 outputs.append((response.headers.get_content_type() if response.headers.get_content_type() in IMAGE_ALLOWED_MIME else "image/png", data))
             except OSError as exc:
-                raise ImageStudioError("上游图片下载失败。", "IMAGE_RESULT_FETCH_FAILED") from exc
-    if not outputs:
+                logger.warning("上游第 %s 张图片下载失败：%s", len(outputs) + 1, type(exc).__name__)
+                outputs.append(None)
+        else:
+            outputs.append(None)
+    if not any(outputs):
         raise ImageStudioError("上游没有返回图片。", "IMAGE_UPSTREAM_EMPTY")
     return outputs
 
 
 def cancel_job(job_id: str, owner_id: Optional[int] = None) -> dict:
+    next_batch_job_id = None
     with SessionLocal.begin() as session:
-        row = session.get(ImageJob, job_id)
+        row = session.scalar(select(ImageJob).where(ImageJob.id == job_id).with_for_update())
         if not row or row.deleted_at or owner_id is not None and row.owner_id != int(owner_id):
             raise ImageStudioError("生图任务不存在。", "IMAGE_JOB_NOT_FOUND")
         if row.status in {"queued", "running"}:
-            row.status, row.progress, row.updated_at, row.finished_at = "cancelled", 100, now(), now()
-        return _job_dict(session, row)
+            _cancel_job_row(session, row)
+            next_batch_job_id = _advance_batch_after_job(session, row)
+        result = _job_dict(session, row)
+    _wake_job(next_batch_job_id)
+    return result
 
 
 def retry_job(job_id: str, owner_id: Optional[int] = None) -> dict:
@@ -431,14 +731,21 @@ def retry_job(job_id: str, owner_id: Optional[int] = None) -> dict:
         if row.status not in {"failed", "cancelled", "timed_out"}:
             raise ImageStudioError("当前任务状态不能重试。", "IMAGE_RETRY_INVALID")
         payload = _json(row.params_json, {})
+    payload.pop("batch_id", None)
+    payload.pop("batch_index", None)
+    payload.pop("batch_size", None)
     return create_job(int(row.owner_id), payload, retry_of_id=row.id)
 
 
 def delete_job(job_id: str, owner_id: Optional[int] = None) -> bool:
+    next_batch_job_id = None
     with SessionLocal.begin() as session:
-        row = session.get(ImageJob, job_id)
+        row = session.scalar(select(ImageJob).where(ImageJob.id == job_id).with_for_update())
         if not row or row.deleted_at or owner_id is not None and row.owner_id != int(owner_id):
             return False
+        if row.status in {"queued", "running"}:
+            _cancel_job_row(session, row)
+            next_batch_job_id = _advance_batch_after_job(session, row)
         row.deleted_at, row.updated_at = now(), now()
         assets = session.query(ImageAsset).filter(ImageAsset.job_id == row.id).all()
         for asset in assets:
@@ -447,7 +754,8 @@ def delete_job(job_id: str, owner_id: Optional[int] = None) -> bool:
                 image_storage.delete(asset.storage_key)
             except OSError:
                 logger.warning("无法删除生图结果：%s", asset.storage_key)
-        return True
+    _wake_job(next_batch_job_id)
+    return True
 
 
 def upload_reference(owner_id: int, content: bytes, filename: str, mime: str) -> dict:

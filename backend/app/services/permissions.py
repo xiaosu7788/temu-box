@@ -402,6 +402,7 @@ def has_store_module(user: dict, key: str) -> bool:
 ADMIN_PATH_MODULES = (
     ("/api/admin/image", "image"),
     ("/api/image-jobs", "image"),
+    ("/api/image-batches", "image"),
     ("/api/image-channels", "image"),
     ("/api/image-uploads", "image"),
     ("/api/images", "image"),

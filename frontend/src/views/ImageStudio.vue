@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Delete, Download, EditPen, Picture, Refresh, Search, Setting, UploadFilled, VideoPlay } from '@element-plus/icons-vue'
-import { cancelImageJob, createImageJob, deleteImageJob, getImageAvailability, getImageJobs, retryImageJob, uploadImageReference } from '../api'
-import type { ImageJob } from '../api'
+import { cancelImageJob, controlImageBatch, createImageBatch, createImageJob, deleteImageJob, getImageAvailability, getImageBatch, getImageJobs, retryImageJob, uploadImageReference } from '../api'
+import type { ImageBatch, ImageJob } from '../api'
 import { notifyError, notifySuccess } from '../feedback'
 
 const availability = ref<any>(null)
@@ -17,18 +17,28 @@ const quality = ref('auto')
 const outputFormat = ref('png')
 const count = ref(1)
 const batchMode = ref(false)
+const batchCounts = ref<number[]>([])
+const batch = ref<ImageBatch | null>(null)
+const batchControlPending = ref(false)
 const activeResult = ref<ImageJob | null>(null)
 const references = ref<Array<{ id: string; url: string; filename: string; mime: string }>>([])
 const query = ref('')
 const status = ref('')
 const fileInput = ref<HTMLInputElement | null>(null)
 let timer: number | undefined
+let batchTimer: number | undefined
 
 const configured = computed(() => availability.value?.configured === true)
 const policy = computed(() => availability.value?.policy || { max_images_per_job: 4, reference_max_count: 8 })
 const batchPrompts = computed(() => batchMode.value ? prompt.value.split(/\r?\n(?:[ \t]*\r?\n)+/).map((item) => item.trim()).filter(Boolean) : [])
 const activeJobs = computed(() => jobs.value.filter((job) => ['queued', 'running'].includes(job.status)))
 const resultCount = computed(() => jobs.value.reduce((total, job) => total + job.assets.length, 0))
+const batchFinishedJobs = computed(() => batch.value?.completed_jobs || 0)
+const batchProgress = computed(() => batch.value?.prompts.length ? Math.round(batchFinishedJobs.value / batch.value.prompts.length * 100) : 0)
+
+watch(batchPrompts, (prompts) => {
+  batchCounts.value = prompts.map((_item, index) => batchCounts.value[index] || count.value)
+})
 
 async function loadAvailability() {
   try {
@@ -63,11 +73,26 @@ async function submit() {
   if (!prompts.length || prompts.some((item) => !item)) return notifyError(new Error('请输入提示词'))
   if (prompts.length > 10) return notifyError(new Error('批量提示词最多 10 条'))
   if (!configured.value) return notifyError(new Error('管理员尚未配置生图渠道'))
+  if (batchMode.value && batch.value && ['active', 'paused', 'failed'].includes(batch.value.status)) return notifyError(new Error('当前还有未完成的批次，请先恢复、取消或等待完成'))
   submitting.value = true
   try {
-    for (const item of prompts) {
+    if (batchMode.value) {
+      batch.value = await createImageBatch({
+        prompts,
+        prompt_counts: prompts.map((_item, index) => batchCounts.value[index] || count.value),
+        negative_prompt: negativePrompt.value,
+        model: model.value,
+        size: size.value,
+        quality: quality.value,
+        output_format: outputFormat.value,
+        count: count.value,
+        references: references.value.map((reference) => reference.id),
+      }, crypto.randomUUID())
+      mergeBatchJobs(batch.value)
+      notifySuccess(`批次已保存，后台将逐条提交 ${prompts.length} 条提示词`)
+    } else {
       const job = await createImageJob({
-        prompt: item,
+        prompt: prompts[0],
         negative_prompt: negativePrompt.value,
         model: model.value,
         size: size.value,
@@ -77,9 +102,39 @@ async function submit() {
         references: references.value.map((reference) => reference.id),
       }, crypto.randomUUID())
       jobs.value.unshift(job)
+      notifySuccess('生图任务已提交')
     }
-    notifySuccess(batchMode.value ? `已提交 ${prompts.length} 个生图任务` : '生图任务已提交')
   } catch (error) { notifyError(error) } finally { submitting.value = false }
+}
+
+function mergeBatchJobs(value: ImageBatch) {
+  const batchJobIds = new Set(value.jobs.map((job) => job.id))
+  const map = new Map(jobs.value.filter((job) => !batchJobIds.has(job.id)).map((job) => [job.id, job]))
+  const normalizedQuery = query.value.trim().toLocaleLowerCase()
+  for (const job of value.jobs) {
+    const matchesStatus = !status.value || job.status === status.value
+    const matchesQuery = !normalizedQuery || [job.prompt, job.id, job.model].some((field) => field.toLocaleLowerCase().includes(normalizedQuery))
+    if (matchesStatus && matchesQuery) map.set(job.id, job)
+  }
+  jobs.value = [...map.values()].sort((left, right) => right.created_at.localeCompare(left.created_at))
+}
+
+async function refreshBatch() {
+  if (!batch.value || !['active', 'paused', 'failed'].includes(batch.value.status)) return
+  try {
+    const value = await getImageBatch(batch.value.id)
+    if (value) { batch.value = value; mergeBatchJobs(value) }
+  } catch (error) { notifyError(error) }
+}
+
+async function controlBatch(action: 'pause' | 'resume' | 'cancel') {
+  if (!batch.value || batchControlPending.value) return
+  batchControlPending.value = true
+  try {
+    batch.value = await controlImageBatch(batch.value.id, action)
+    mergeBatchJobs(batch.value)
+    notifySuccess(action === 'pause' ? '已暂停后续任务提交' : action === 'resume' ? '批次已恢复' : '已取消剩余提示词')
+  } catch (error) { notifyError(error) } finally { batchControlPending.value = false }
 }
 
 async function cancel(job: ImageJob) {
@@ -100,10 +155,19 @@ function download(asset: ImageJob['assets'][number]) {
 
 function startPolling() {
   timer = window.setInterval(() => { if (document.visibilityState === 'visible' && activeJobs.value.length) void loadJobs() }, 2000)
+  batchTimer = window.setInterval(() => { if (document.visibilityState === 'visible') void refreshBatch() }, 2000)
 }
 
-onMounted(async () => { await loadAvailability(); await loadJobs(); startPolling() })
-onBeforeUnmount(() => { if (timer) window.clearInterval(timer) })
+onMounted(async () => {
+  await loadAvailability()
+  await loadJobs()
+  try {
+    batch.value = await getImageBatch()
+    if (batch.value) mergeBatchJobs(batch.value)
+  } catch (error) { notifyError(error) }
+  startPolling()
+})
+onBeforeUnmount(() => { if (timer) window.clearInterval(timer); if (batchTimer) window.clearInterval(batchTimer) })
 </script>
 
 <template>
@@ -155,7 +219,14 @@ onBeforeUnmount(() => { if (timer) window.clearInterval(timer) })
         </div>
         <div class="studio-block studio-submit-block">
           <div class="studio-switch-row"><span>批量提示词</span><el-switch v-model="batchMode" :disabled="!configured" /></div>
-          <div class="studio-count-row"><span>单次生成张数</span><el-input-number v-model="count" :min="1" :max="policy.max_images_per_job || 4" :disabled="!configured" controls-position="right" /></div>
+          <div v-if="!batchMode" class="studio-count-row"><span>单次生成张数</span><el-input-number v-model="count" :min="1" :max="policy.max_images_per_job || 4" :disabled="!configured" controls-position="right" /></div>
+          <div v-else class="batch-count-list">
+            <div class="batch-count-row batch-count-labels"><span>提示词 · 每条生成张数</span><span></span></div>
+            <div v-for="(item, index) in batchPrompts" :key="index" class="batch-count-row">
+              <span :title="item">{{ index + 1 }}. {{ item }}</span>
+              <el-input-number v-model="batchCounts[index]" :min="1" :max="policy.max_images_per_job || 4" :disabled="!configured" controls-position="right" />
+            </div>
+          </div>
           <el-button class="studio-submit" type="primary" size="large" :loading="submitting" :disabled="!configured" :icon="VideoPlay" @click="submit">{{ batchMode ? `提交 ${batchPrompts.length || 0} 条提示词` : '开始生图' }}</el-button>
         </div>
       </aside>
@@ -165,10 +236,25 @@ onBeforeUnmount(() => { if (timer) window.clearInterval(timer) })
           <div><div class="studio-panel-title">结果墙</div><p>{{ jobs.length }} 个任务 · {{ resultCount }} 张图片</p></div>
           <div class="results-filters"><el-input v-model="query" :prefix-icon="Search" clearable placeholder="搜索任务或提示词" @keyup.enter="loadJobs" /><el-select v-model="status" clearable placeholder="状态" @change="loadJobs"><el-option label="排队中" value="queued" /><el-option label="生成中" value="running" /><el-option label="成功" value="succeeded" /><el-option label="失败" value="failed" /><el-option label="已取消" value="cancelled" /></el-select></div>
         </div>
+        <div v-if="batch" class="batch-progress-panel">
+          <div class="batch-progress-heading">
+            <div><strong>批次进度</strong><span>{{ batchFinishedJobs }} / {{ batch.prompts.length }} 条任务已完成 · {{ batch.status === 'active' ? '执行中' : batch.status === 'paused' ? '已暂停' : batch.status === 'completed' ? '已完成' : batch.status === 'cancelled' ? '已取消' : '执行失败' }}</span></div>
+            <div class="batch-progress-actions">
+              <el-button v-if="batch.status === 'active'" size="small" :loading="batchControlPending" @click="controlBatch('pause')">暂停</el-button>
+              <el-button v-if="batch.status === 'paused' || batch.status === 'failed'" size="small" type="primary" :loading="batchControlPending" @click="controlBatch('resume')">恢复</el-button>
+              <el-button v-if="['active', 'paused', 'failed'].includes(batch.status)" size="small" type="danger" :loading="batchControlPending" @click="controlBatch('cancel')">取消批次</el-button>
+            </div>
+          </div>
+          <el-progress :percentage="batchProgress" :status="batch.status === 'failed' ? 'exception' : batch.status === 'completed' ? 'success' : undefined" :show-text="false" />
+          <p v-if="batch.last_error" class="batch-error">{{ batch.last_error }}</p>
+        </div>
         <div v-loading="loading" class="result-grid">
           <article v-for="job in jobs" :key="job.id" class="result-job-card" :class="`is-${job.status}`">
             <div class="result-job-head"><el-tag size="small" :type="job.status === 'succeeded' ? 'success' : job.status === 'failed' ? 'danger' : job.status === 'cancelled' ? 'info' : 'warning'">{{ job.status === 'succeeded' ? '已完成' : job.status === 'failed' ? '失败' : job.status === 'cancelled' ? '已取消' : job.status === 'running' ? '生成中' : '排队中' }}</el-tag><span>{{ new Date(job.created_at).toLocaleString() }}</span></div>
-            <div v-if="job.assets.length" class="result-images"><button v-for="asset in job.assets" :key="asset.id" type="button" @click="activeResult = job"><img :src="asset.url" alt="生成结果" /></button></div>
+            <template v-if="job.assets.length">
+              <div class="result-images"><button v-for="asset in job.assets" :key="asset.id" type="button" @click="activeResult = job"><img :src="asset.url" alt="生成结果" /></button></div>
+              <p v-if="job.outputs.some((output) => output.status === 'failed' || output.status === 'cancelled')" class="result-output-warning">{{ job.outputs.filter((output) => output.status === 'failed' || output.status === 'cancelled').length }} 张图片未生成</p>
+            </template>
             <div v-else class="result-placeholder"><el-icon><Picture /></el-icon><span v-if="job.status === 'running'">正在生成图片…</span><span v-else-if="job.status === 'queued'">等待执行</span><span v-else>{{ job.error_message || '暂无结果' }}</span><el-progress v-if="['queued', 'running'].includes(job.status)" :percentage="job.progress || 20" :show-text="false" /></div>
             <p class="result-prompt">{{ job.prompt }}</p>
             <div class="result-job-actions"><el-button v-if="['queued', 'running'].includes(job.status)" link type="warning" @click="cancel(job)">取消</el-button><el-button v-if="job.status === 'failed' || job.status === 'cancelled'" link type="primary" @click="retry(job)">重试</el-button><el-button link type="danger" :icon="Delete" @click="remove(job)">删除</el-button></div>
@@ -217,9 +303,21 @@ onBeforeUnmount(() => { if (timer) window.clearInterval(timer) })
 .studio-form-grid :deep(.el-select) { width: 100%; }
 .studio-submit-block { display: grid; gap: 14px; border-bottom: 0; }
 .studio-switch-row, .studio-count-row { justify-content: space-between; color: var(--text-regular); font-size: 13px; }
+.batch-count-list { display: grid; gap: 8px; max-height: 220px; overflow: auto; }
+.batch-count-row { display: grid; grid-template-columns: minmax(0, 1fr) 110px; align-items: center; gap: 10px; }
+.batch-count-row span { overflow: hidden; color: var(--text-regular); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.batch-count-labels span { color: var(--text-muted); font-size: 11px; }
+.batch-count-row :deep(.el-input-number) { width: 110px; }
 .studio-submit { width: 100%; }
 .results-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 18px 20px; border-bottom: 1px solid var(--border); }
 .results-toolbar p { margin: 4px 0 0; }
+.batch-progress-panel { display: grid; gap: 10px; padding: 14px 20px; border-bottom: 1px solid var(--border); }
+.batch-progress-heading, .batch-progress-actions { display: flex; align-items: center; gap: 10px; }
+.batch-progress-heading { justify-content: space-between; }
+.batch-progress-heading > div:first-child { display: flex; align-items: baseline; flex-wrap: wrap; gap: 10px; }
+.batch-progress-heading strong { color: var(--text-strong); font-size: 13px; }
+.batch-progress-heading span, .batch-error, .result-output-warning { color: var(--text-muted); font-size: 12px; }
+.batch-error, .result-output-warning { margin: 0; color: var(--danger, #d92d20); }
 .results-filters .el-input { width: 220px; }
 .results-filters .el-select { width: 110px; }
 .result-grid { min-height: 0; flex: 1; overflow: auto; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-content: start; gap: 12px; padding: 16px; }
@@ -229,6 +327,7 @@ onBeforeUnmount(() => { if (timer) window.clearInterval(timer) })
 .result-images button { padding: 0; overflow: hidden; background: none; border: 0; border-radius: 5px; cursor: pointer; }
 .result-images img { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; transition: transform .2s; }
 .result-images button:hover img { transform: scale(1.03); }
+.result-output-warning { margin: 0 10px 8px; }
 .result-placeholder { min-height: 150px; display: grid; place-items: center; align-content: center; gap: 10px; padding: 14px; color: var(--text-muted); font-size: 12px; text-align: center; }
 .result-placeholder .el-progress { width: 80%; }
 .result-prompt { display: -webkit-box; min-height: 38px; margin: 10px; overflow: hidden; color: var(--text-regular); font-size: 12px; line-height: 1.55; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }

@@ -286,6 +286,68 @@ class ImageUpload(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
 
 
+class ImageJobAttempt(Base):
+    """一次真实上游调用的不可覆盖记录。"""
+
+    __tablename__ = "image_job_attempts"
+    __table_args__ = (UniqueConstraint("job_id", "attempt_no", name="uq_image_job_attempt_no"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    job_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    attempt_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="running", server_default="running", index=True)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    channel_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    model: Mapped[str] = mapped_column(String(200), nullable=False)
+    provider_task_id: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    worker_id: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    request_fingerprint: Mapped[str] = mapped_column(String(128), default="", server_default="")
+    last_upstream_status: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    error_code: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    error_message: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class ImageJobOutput(Base):
+    """单次请求中的图片槽位，用于记录逐张执行状态和部分成功。"""
+
+    __tablename__ = "image_job_outputs"
+    __table_args__ = (UniqueConstraint("job_id", "request_index", name="uq_image_job_output_slot"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    job_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    request_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="pending", server_default="pending", index=True)
+    asset_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    error_message: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class ImageJobBatch(Base):
+    """持久化多提示词批次。"""
+
+    __tablename__ = "image_job_batches"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    request_key: Mapped[str] = mapped_column(String(160), default="", server_default="")
+    status: Mapped[str] = mapped_column(String(24), default="active", server_default="active", index=True)
+    prompts_json: Mapped[str] = mapped_column(Text, default="[]", server_default="[]")
+    params_json: Mapped[str] = mapped_column(Text, default="{}", server_default="{}")
+    prompt_counts_json: Mapped[str] = mapped_column(Text, default="[]", server_default="[]")
+    next_index: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    created_jobs: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    completed_jobs: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    last_error: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
 class PermissionGroup(Base):
     """全局共享的权限组快照；套用时复制到用户，不建立实时绑定。"""
 

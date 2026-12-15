@@ -108,6 +108,7 @@ export interface ImageJob {
   updated_at: string
   started_at: string | null
   finished_at: string | null
+  outputs: Array<{ request_index: number; status: 'pending' | 'succeeded' | 'failed' | 'cancelled'; asset_id: string | null; error_message: string | null }>
   assets: ImageJobAsset[]
 }
 
@@ -131,6 +132,37 @@ export async function getImageJobs(params: { query?: string; status?: string; li
 export async function createImageJob(payload: Record<string, unknown>, idempotencyKey?: string) {
   const { data } = await http.post<{ job: ImageJob }>('/image-jobs', payload, idempotencyKey ? { headers: { 'Idempotency-Key': idempotencyKey } } : undefined)
   return data.job
+}
+
+export interface ImageBatch {
+  id: string
+  status: 'active' | 'paused' | 'completed' | 'cancelled' | 'failed'
+  prompts: string[]
+  prompt_counts: number[]
+  next_index: number
+  created_jobs: number
+  completed_jobs: number
+  last_error: string | null
+  created_at: string | null
+  updated_at: string | null
+  finished_at: string | null
+  jobs: ImageJob[]
+}
+
+export async function getImageBatch(id?: string) {
+  const path = id ? `/image-batches/${encodeURIComponent(id)}` : '/image-batches'
+  const { data } = await http.get<{ batch: ImageBatch | null }>(path)
+  return data.batch
+}
+
+export async function createImageBatch(payload: Record<string, unknown>, idempotencyKey: string) {
+  const { data } = await http.post<{ batch: ImageBatch }>('/image-batches', payload, { headers: { 'Idempotency-Key': idempotencyKey } })
+  return data.batch
+}
+
+export async function controlImageBatch(id: string, action: 'pause' | 'resume' | 'cancel') {
+  const { data } = await http.post<{ batch: ImageBatch }>(`/image-batches/${encodeURIComponent(id)}/control`, { action })
+  return data.batch
 }
 
 export async function cancelImageJob(id: string) {
