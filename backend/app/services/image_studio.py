@@ -26,10 +26,10 @@ from typing import Optional
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from openpyxl import load_workbook  # noqa: F401  # 保持后端依赖按现有项目方式加载
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 
 from app.config import IMAGE_RESULTS_DIR, IMAGE_UPLOADS_DIR, IMAGE_WORKER_ENABLED, IMAGE_STORAGE_MODE, REDIS_URL
-from app.database import ImageAsset, ImageChannel, ImageJob, ImageJobAttempt, ImageJobBatch, ImageJobOutput, ImageUpload, SessionLocal
+from app.database import ImageAsset, ImageChannel, ImageJob, ImageJobAttempt, ImageJobBatch, ImageJobOutput, ImageUpload, SessionLocal, User
 from app.services import credential_cipher, image_queue, image_storage
 
 logger = logging.getLogger("temubox.image_studio")
@@ -39,6 +39,9 @@ IMAGE_REFERENCE_MAX = 8
 IMAGE_COUNT_MAX = 4
 IMAGE_BATCH_MAX = 10
 IMAGE_TIMEOUT_SECONDS = 20 * 60
+IMAGE_DAILY_JOB_LIMIT = 20
+IMAGE_ACTIVE_JOB_LIMIT = 2
+IMAGE_MAX_STORAGE_BYTES_PER_USER = 256 * 1024 * 1024
 IMAGE_UPLOAD_MAX_BYTES = 20 * 1024 * 1024
 IMAGE_REFERENCE_TOTAL_MAX_BYTES = 40 * 1024 * 1024
 IMAGE_RESULT_MAX_BYTES = 20 * 1024 * 1024
@@ -247,8 +250,103 @@ def availability() -> dict:
         "model": primary["model"],
         "models": [primary["model"]],
         "channels": channels,
-        "policy": {"daily_jobs": 20, "max_active_jobs": 2, "max_images_per_job": IMAGE_COUNT_MAX, "prompt_max_length": IMAGE_PROMPT_MAX, "reference_max_count": IMAGE_REFERENCE_MAX},
+        "policy": {
+            "daily_jobs": IMAGE_DAILY_JOB_LIMIT,
+            "max_active_jobs": IMAGE_ACTIVE_JOB_LIMIT,
+            "max_images_per_job": IMAGE_COUNT_MAX,
+            "max_storage_bytes": IMAGE_MAX_STORAGE_BYTES_PER_USER,
+            "prompt_max_length": IMAGE_PROMPT_MAX,
+            "reference_max_count": IMAGE_REFERENCE_MAX,
+        },
     }
+
+
+def usage(owner_id: int) -> dict:
+    day_start = now().replace(hour=0, minute=0, second=0, microsecond=0)
+    with SessionLocal() as session:
+        jobs_created, batch_reservations = _daily_job_usage(session, owner_id, day_start)
+        active_count = _active_job_count(session, owner_id)
+        storage_bytes = int(session.scalar(
+            select(func.coalesce(func.sum(ImageAsset.bytes), 0)).where(
+                ImageAsset.owner_id == int(owner_id),
+                ImageAsset.deleted_at.is_(None),
+            )
+        ) or 0)
+        daily_used = jobs_created + batch_reservations
+        return {
+            "daily_used": daily_used,
+            "daily_limit": IMAGE_DAILY_JOB_LIMIT,
+            "active_jobs": active_count,
+            "active_limit": IMAGE_ACTIVE_JOB_LIMIT,
+            "storage_bytes": storage_bytes,
+            "storage_limit_bytes": IMAGE_MAX_STORAGE_BYTES_PER_USER,
+        }
+
+
+def _lock_owner(session, owner_id: int) -> None:
+    owner = session.scalar(select(User.id).where(User.id == int(owner_id)).with_for_update())
+    if owner is None:
+        raise ImageStudioError("用户不存在。", "IMAGE_USER_NOT_FOUND")
+
+
+def _daily_job_usage(session, owner_id: int, day_start: datetime) -> tuple[int, int]:
+    jobs_created = int(session.scalar(
+        select(func.count()).select_from(ImageJob).where(
+            ImageJob.owner_id == int(owner_id),
+            ImageJob.created_at >= day_start,
+        )
+    ) or 0)
+    reservations = 0
+    batches = session.scalars(select(ImageJobBatch).where(
+        ImageJobBatch.owner_id == int(owner_id),
+        ImageJobBatch.status.in_(("active", "paused", "failed")),
+        ImageJobBatch.created_at >= day_start,
+    )).all()
+    for batch in batches:
+        prompts = _json(batch.prompts_json, [])
+        reservations += max(0, len(prompts) - batch.next_index)
+    return jobs_created, reservations
+
+
+def _check_submission_limits(session, owner_id: int, *, daily_jobs: int, active_jobs: int) -> None:
+    _lock_owner(session, owner_id)
+    day_start = now().replace(hour=0, minute=0, second=0, microsecond=0)
+    jobs_created, batch_reservations = _daily_job_usage(session, owner_id, day_start)
+    if jobs_created + batch_reservations + daily_jobs > IMAGE_DAILY_JOB_LIMIT:
+        raise ImageStudioError(
+            f"每日最多提交 {IMAGE_DAILY_JOB_LIMIT} 个生图任务，包含尚未调度的批次提示词。",
+            "IMAGE_DAILY_LIMIT",
+        )
+    active_count = int(session.scalar(
+        select(func.count()).select_from(ImageJob).where(
+            ImageJob.owner_id == int(owner_id),
+            ImageJob.deleted_at.is_(None),
+            ImageJob.status.in_(("queued", "running")),
+        )
+    ) or 0)
+    if active_count + active_jobs > IMAGE_ACTIVE_JOB_LIMIT:
+        raise ImageStudioError(
+            f"同时最多运行 {IMAGE_ACTIVE_JOB_LIMIT} 个生图任务，请等待当前任务完成。",
+            "IMAGE_CONCURRENCY_LIMIT",
+        )
+    used_bytes = int(session.scalar(
+        select(func.coalesce(func.sum(ImageAsset.bytes), 0)).where(
+            ImageAsset.owner_id == int(owner_id),
+            ImageAsset.deleted_at.is_(None),
+        )
+    ) or 0)
+    if used_bytes >= IMAGE_MAX_STORAGE_BYTES_PER_USER:
+        raise ImageStudioError("生图结果存储空间已达上限，请先删除部分结果。", "IMAGE_STORAGE_QUOTA")
+
+
+def _active_job_count(session, owner_id: int) -> int:
+    return int(session.scalar(
+        select(func.count()).select_from(ImageJob).where(
+            ImageJob.owner_id == int(owner_id),
+            ImageJob.deleted_at.is_(None),
+            ImageJob.status.in_(("queued", "running")),
+        )
+    ) or 0)
 
 
 def save_channel(payload: dict, channel_id: Optional[str] = None) -> dict:
@@ -384,6 +482,8 @@ def _batch_dict(session, batch: ImageJobBatch) -> dict:
 def _create_next_batch_job(session, batch: ImageJobBatch) -> Optional[str]:
     prompts = _json(batch.prompts_json, [])
     counts = _json(batch.prompt_counts_json, [])
+    if _active_job_count(session, batch.owner_id) >= IMAGE_ACTIVE_JOB_LIMIT:
+        return None
     if batch.status != "active" or batch.next_index >= len(prompts):
         if batch.next_index >= len(prompts) and batch.status == "active":
             batch.status, batch.finished_at, batch.updated_at = "completed", now(), now()
@@ -427,14 +527,46 @@ def _advance_batch_after_job(session, job: ImageJob) -> Optional[str]:
     if batch is None or batch.status in {"cancelled", "completed"}:
         return None
     batch.completed_jobs += 1
-    if batch.status != "active":
-        return None
-    try:
-        next_job_id = _create_next_batch_job(session, batch)
-    except ImageStudioError as exc:
-        batch.status, batch.last_error, batch.finished_at, batch.updated_at = "failed", str(exc)[:500], now(), now()
-        return None
-    return next_job_id
+    prompts = _json(batch.prompts_json, [])
+    if batch.status == "active" and batch.next_index >= len(prompts):
+        batch.status, batch.finished_at, batch.updated_at = "completed", now(), now()
+    return None
+
+
+def _schedule_pending_batches(session, owner_id: int) -> list[str]:
+    session.flush()
+    _lock_owner(session, owner_id)
+    scheduled_job_ids: list[str] = []
+    batch_ids = session.scalars(select(ImageJobBatch.id).where(
+        ImageJobBatch.owner_id == int(owner_id),
+        ImageJobBatch.status == "active",
+    ).order_by(ImageJobBatch.created_at)).all()
+    for batch_id in batch_ids:
+        if _active_job_count(session, owner_id) >= IMAGE_ACTIVE_JOB_LIMIT:
+            break
+        batch = session.scalar(select(ImageJobBatch).where(
+            ImageJobBatch.id == batch_id,
+            ImageJobBatch.status == "active",
+        ).with_for_update())
+        if batch is None:
+            continue
+        has_active_job = session.scalar(select(ImageJob.id).where(
+            ImageJob.owner_id == int(owner_id),
+            ImageJob.params_json.like(f'%"batch_id": "{batch.id}"%'),
+            ImageJob.status.in_(("queued", "running")),
+            ImageJob.deleted_at.is_(None),
+        ).limit(1))
+        if has_active_job:
+            continue
+        try:
+            job_id = _create_next_batch_job(session, batch)
+        except ImageStudioError as exc:
+            batch.status, batch.last_error, batch.finished_at, batch.updated_at = "failed", str(exc)[:500], now(), now()
+            continue
+        if job_id:
+            scheduled_job_ids.append(job_id)
+            session.flush()
+    return scheduled_job_ids
 
 
 def _wake_job(job_id: Optional[str]) -> None:
@@ -444,6 +576,11 @@ def _wake_job(job_id: Optional[str]) -> None:
         image_queue.enqueue(job_id)
     else:
         _spawn(job_id)
+
+
+def _wake_jobs(job_ids: list[str]) -> None:
+    for job_id in job_ids:
+        _wake_job(job_id)
 
 
 def _ensure_job_outputs(session, job: ImageJob) -> None:
@@ -482,10 +619,12 @@ def create_batch(owner_id: int, payload: dict, request_key: str = "") -> dict:
     normalized.pop("prompt")
     normalized.pop("count")
     with SessionLocal.begin() as session:
+        _lock_owner(session, owner_id)
         if request_key:
             previous = session.scalar(select(ImageJobBatch).where(ImageJobBatch.owner_id == int(owner_id), ImageJobBatch.request_key == request_key))
             if previous:
                 return _batch_dict(session, previous)
+        _check_submission_limits(session, owner_id, daily_jobs=len(prompts), active_jobs=0)
         batch = ImageJobBatch(
             id=uuid.uuid4().hex,
             owner_id=int(owner_id),
@@ -497,9 +636,9 @@ def create_batch(owner_id: int, payload: dict, request_key: str = "") -> dict:
         )
         session.add(batch)
         session.flush()
-        first_job_id = _create_next_batch_job(session, batch)
+        scheduled_job_ids = _schedule_pending_batches(session, owner_id)
         result = _batch_dict(session, batch)
-    _wake_job(first_job_id)
+    _wake_jobs(scheduled_job_ids)
     return result
 
 
@@ -517,10 +656,10 @@ def get_batch(batch_id: Optional[str], owner_id: int) -> Optional[dict]:
 def control_batch(batch_id: str, owner_id: int, action: str) -> dict:
     if action not in {"pause", "resume", "cancel"}:
         raise ImageStudioError("批次操作无效。", "IMAGE_BATCH_ACTION_INVALID")
-    next_job_id = None
     if action == "cancel":
         # 先提交批次取消，再处理活动任务，避免与 Worker 的「任务行 → 批次行」锁序反转。
         with SessionLocal.begin() as session:
+            _lock_owner(session, owner_id)
             batch = session.scalar(select(ImageJobBatch).where(ImageJobBatch.id == batch_id, ImageJobBatch.owner_id == int(owner_id)).with_for_update())
             if batch is None:
                 raise ImageStudioError("生图批次不存在。", "IMAGE_BATCH_NOT_FOUND")
@@ -528,6 +667,7 @@ def control_batch(batch_id: str, owner_id: int, action: str) -> dict:
                 batch.status, batch.finished_at, batch.updated_at = "cancelled", now(), now()
 
         with SessionLocal.begin() as session:
+            _lock_owner(session, owner_id)
             related_jobs = session.query(ImageJob).filter(
                 ImageJob.owner_id == int(owner_id),
                 ImageJob.params_json.like(f'%"batch_id": "{batch_id}"%'),
@@ -536,11 +676,14 @@ def control_batch(batch_id: str, owner_id: int, action: str) -> dict:
             ).with_for_update().all()
             for job in related_jobs:
                 _cancel_job_row(session, job)
+            scheduled_job_ids = _schedule_pending_batches(session, owner_id)
             batch = session.scalar(select(ImageJobBatch).where(ImageJobBatch.id == batch_id, ImageJobBatch.owner_id == int(owner_id)))
             result = _batch_dict(session, batch)
+        _wake_jobs(scheduled_job_ids)
         return result
 
     with SessionLocal.begin() as session:
+        _lock_owner(session, owner_id)
         batch = session.scalar(select(ImageJobBatch).where(ImageJobBatch.id == batch_id, ImageJobBatch.owner_id == int(owner_id)).with_for_update())
         if batch is None:
             raise ImageStudioError("生图批次不存在。", "IMAGE_BATCH_NOT_FOUND")
@@ -548,17 +691,13 @@ def control_batch(batch_id: str, owner_id: int, action: str) -> dict:
             batch.status = "paused"
         elif action == "resume" and batch.status in {"paused", "failed"}:
             batch.status, batch.last_error = "active", None
-            active_job_id = session.scalar(select(ImageJob.id).where(
-                ImageJob.owner_id == int(owner_id),
-                ImageJob.params_json.like(f'%"batch_id": "{batch.id}"%'),
-                ImageJob.status.in_(("queued", "running")),
-                ImageJob.deleted_at.is_(None),
-            ).limit(1))
-            if active_job_id is None:
-                next_job_id = _create_next_batch_job(session, batch)
         batch.updated_at = now()
+        if action == "resume":
+            scheduled_job_ids = _schedule_pending_batches(session, owner_id)
+        else:
+            scheduled_job_ids = []
         result = _batch_dict(session, batch)
-    _wake_job(next_job_id)
+    _wake_jobs(scheduled_job_ids)
     return result
 
 
@@ -584,13 +723,71 @@ def list_jobs(owner_id: Optional[int] = None, query: str = "", status: str = "",
         return {"items": [_job_dict(session, row) for row in rows], "total": len(rows), "synced_at": now().isoformat()}
 
 
+def list_attempts(query: str = "", status: str = "", limit: int = 100, offset: int = 0) -> dict:
+    statement = select(ImageJobAttempt, ImageJob, User.username).join(
+        ImageJob, ImageJob.id == ImageJobAttempt.job_id
+    ).outerjoin(User, User.id == ImageJob.owner_id)
+    if status:
+        statement = statement.where(ImageJobAttempt.status == status)
+    if query:
+        like = f"%{query.strip()}%"
+        statement = statement.where(or_(
+            ImageJobAttempt.id.like(like),
+            ImageJobAttempt.job_id.like(like),
+            ImageJobAttempt.provider_task_id.like(like),
+            ImageJobAttempt.worker_id.like(like),
+            ImageJob.prompt.like(like),
+            User.username.like(like),
+        ))
+    bounded_limit = max(1, min(int(limit), 200))
+    bounded_offset = max(0, int(offset))
+    with SessionLocal() as session:
+        total = int(session.scalar(select(func.count()).select_from(statement.subquery())) or 0)
+        rows = session.execute(
+            statement.order_by(ImageJobAttempt.created_at.desc(), ImageJobAttempt.attempt_no.desc())
+            .offset(bounded_offset)
+            .limit(bounded_limit)
+        ).all()
+        return {
+            "items": [
+                {
+                    "id": attempt.id,
+                    "job_id": attempt.job_id,
+                    "job_status": job.status,
+                    "prompt": job.prompt,
+                    "owner_id": job.owner_id,
+                    "username": username or "",
+                    "attempt_no": attempt.attempt_no,
+                    "status": attempt.status,
+                    "provider": attempt.provider,
+                    "channel_id": attempt.channel_id,
+                    "model": attempt.model,
+                    "provider_task_id": attempt.provider_task_id,
+                    "worker_id": attempt.worker_id,
+                    "last_upstream_status": attempt.last_upstream_status,
+                    "error_code": attempt.error_code,
+                    "error_message": attempt.error_message,
+                    "started_at": attempt.started_at.isoformat() if attempt.started_at else None,
+                    "finished_at": attempt.finished_at.isoformat() if attempt.finished_at else None,
+                    "created_at": attempt.created_at.isoformat() if attempt.created_at else None,
+                }
+                for attempt, job, username in rows
+            ],
+            "total": total,
+            "limit": bounded_limit,
+            "offset": bounded_offset,
+        }
+
+
 def create_job(owner_id: int, payload: dict, request_key: str = "", retry_of_id: Optional[str] = None) -> dict:
     normalized = normalize_request(payload)
     with SessionLocal.begin() as session:
+        _lock_owner(session, owner_id)
         if request_key:
             existing = session.query(ImageJob).filter(ImageJob.owner_id == owner_id, ImageJob.request_key == request_key, ImageJob.deleted_at.is_(None)).first()
             if existing:
                 return _job_dict(session, existing)
+        _check_submission_limits(session, owner_id, daily_jobs=1, active_jobs=1)
         channel = _choose_channel(session)
         job = ImageJob(
             id=uuid.uuid4().hex,
@@ -629,7 +826,7 @@ def _spawn(job_id: str) -> None:
 
 def _run_job(job_id: str, claimed: bool = False) -> None:
     attempt_id: str | None = None
-    next_batch_job_id: Optional[str] = None
+    scheduled_batch_job_ids: list[str] = []
     try:
         with SessionLocal.begin() as session:
             row = session.scalar(select(ImageJob).where(ImageJob.id == job_id).with_for_update())
@@ -672,9 +869,21 @@ def _run_job(job_id: str, claimed: bool = False) -> None:
         if claimed:
             image_queue.heartbeat(job_id)
         with SessionLocal.begin() as session:
+            owner_id = session.scalar(select(ImageJob.owner_id).where(ImageJob.id == job_id))
+            if owner_id is None:
+                return
+            _lock_owner(session, owner_id)
             row = session.scalar(select(ImageJob).where(ImageJob.id == job_id).with_for_update())
             if not row or row.deleted_at or row.status == "cancelled":
                 return
+            used_storage_bytes = int(session.scalar(
+                select(func.coalesce(func.sum(ImageAsset.bytes), 0)).where(
+                    ImageAsset.owner_id == row.owner_id,
+                    ImageAsset.deleted_at.is_(None),
+                )
+            ) or 0)
+            saved_count = 0
+            storage_quota_hit = False
             for index, output_data in enumerate(outputs[:row.requested_images]):
                 if output_data is None:
                     output = session.scalar(select(ImageJobOutput).where(ImageJobOutput.job_id == row.id, ImageJobOutput.request_index == index).with_for_update())
@@ -682,9 +891,17 @@ def _run_job(job_id: str, claimed: bool = False) -> None:
                         output.status, output.error_message, output.updated_at = "failed", "上游未返回该图片。", now()
                     continue
                 mime, content = output_data
+                if used_storage_bytes + len(content) > IMAGE_MAX_STORAGE_BYTES_PER_USER:
+                    output = session.scalar(select(ImageJobOutput).where(ImageJobOutput.job_id == row.id, ImageJobOutput.request_index == index).with_for_update())
+                    if output:
+                        output.status, output.error_message, output.updated_at = "failed", "生图结果存储空间已达上限。", now()
+                    storage_quota_hit = True
+                    continue
                 asset_id = uuid.uuid4().hex
                 suffix = mime.split("/")[-1].replace("jpeg", "jpg")
                 path = image_storage.put_bytes(image_storage.object_key("results", suffix), content, mime)
+                used_storage_bytes += len(content)
+                saved_count += 1
                 width, height = _read_png_size(content)
                 session.add(ImageAsset(id=asset_id, owner_id=row.owner_id, job_id=row.id, storage_key=path, mime=mime, bytes=len(content), width=width, height=height, actual_params_json=json.dumps(params, ensure_ascii=False), sort_order=index))
                 output = session.scalar(select(ImageJobOutput).where(ImageJobOutput.job_id == row.id, ImageJobOutput.request_index == index).with_for_update())
@@ -694,19 +911,32 @@ def _run_job(job_id: str, claimed: bool = False) -> None:
             pending_outputs = session.scalars(select(ImageJobOutput).where(ImageJobOutput.job_id == row.id, ImageJobOutput.status == "pending")).all()
             for output in pending_outputs:
                 output.status, output.error_message, output.updated_at = "failed", "上游未返回该图片。", now()
-            row.status, row.progress, row.finished_at, row.updated_at, row.worker_id, row.lease_until = "succeeded", 100, now(), now(), None, None
+            if storage_quota_hit and saved_count == 0:
+                row.status, row.progress, row.error_code, row.error_message = "failed", 100, "IMAGE_STORAGE_QUOTA", "生图结果存储空间已达上限，请先删除部分结果。"
+            else:
+                row.status, row.progress = "succeeded", 100
+                if storage_quota_hit:
+                    row.error_code, row.error_message = "IMAGE_STORAGE_QUOTA", "部分图片因生图结果存储空间不足而未保存。"
+            row.finished_at, row.updated_at, row.worker_id, row.lease_until = now(), now(), None, None
             if attempt_id:
                 attempt = session.get(ImageJobAttempt, attempt_id)
                 if attempt:
                     attempt.status, attempt.finished_at, attempt.updated_at, attempt.last_upstream_status = "succeeded", now(), now(), "succeeded"
-            next_batch_job_id = _advance_batch_after_job(session, row)
+                    if storage_quota_hit and saved_count == 0:
+                        attempt.status, attempt.error_code, attempt.error_message = "failed", "IMAGE_STORAGE_QUOTA", row.error_message
+            _advance_batch_after_job(session, row)
+            scheduled_batch_job_ids = _schedule_pending_batches(session, row.owner_id)
     except Exception as exc:  # noqa: BLE001 - task failures are persisted for the user
         logger.exception("image job failed: %s", job_id)
         with SessionLocal.begin() as session:
+            owner_id = session.scalar(select(ImageJob.owner_id).where(ImageJob.id == job_id))
+            if owner_id is None:
+                return
+            _lock_owner(session, owner_id)
             row = session.scalar(select(ImageJob).where(ImageJob.id == job_id).with_for_update())
             if row and not row.deleted_at and row.status != "cancelled":
                 row.status, row.progress, row.error_code, row.error_message, row.finished_at, row.updated_at, row.worker_id, row.lease_until = "failed", 100, getattr(exc, "code", "IMAGE_FAILED"), str(exc)[:500], now(), now(), None, None
-                next_batch_job_id = _advance_batch_after_job(session, row)
+                _advance_batch_after_job(session, row)
             if attempt_id:
                 attempt = session.get(ImageJobAttempt, attempt_id)
                 if attempt and attempt.status == "running":
@@ -715,10 +945,11 @@ def _run_job(job_id: str, claimed: bool = False) -> None:
                 pending_outputs = session.scalars(select(ImageJobOutput).where(ImageJobOutput.job_id == row.id, ImageJobOutput.status == "pending")).all()
                 for output in pending_outputs:
                     output.status, output.error_message, output.updated_at = "failed", str(exc)[:500], now()
+                scheduled_batch_job_ids = _schedule_pending_batches(session, row.owner_id)
     finally:
         with _JOB_LOCK:
             _RUNNING.discard(job_id)
-        _wake_job(next_batch_job_id)
+        _wake_jobs(scheduled_batch_job_ids)
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -922,16 +1153,21 @@ def _openai_outputs(channel: ImageChannel, params: dict, references: Optional[li
 
 
 def cancel_job(job_id: str, owner_id: Optional[int] = None) -> dict:
-    next_batch_job_id = None
+    scheduled_batch_job_ids: list[str] = []
     with SessionLocal.begin() as session:
+        row_owner_id = session.scalar(select(ImageJob.owner_id).where(ImageJob.id == job_id))
+        if row_owner_id is None or owner_id is not None and row_owner_id != int(owner_id):
+            raise ImageStudioError("生图任务不存在。", "IMAGE_JOB_NOT_FOUND")
+        _lock_owner(session, row_owner_id)
         row = session.scalar(select(ImageJob).where(ImageJob.id == job_id).with_for_update())
         if not row or row.deleted_at or owner_id is not None and row.owner_id != int(owner_id):
             raise ImageStudioError("生图任务不存在。", "IMAGE_JOB_NOT_FOUND")
         if row.status in {"queued", "running"}:
             _cancel_job_row(session, row)
-            next_batch_job_id = _advance_batch_after_job(session, row)
+            _advance_batch_after_job(session, row)
+            scheduled_batch_job_ids = _schedule_pending_batches(session, row.owner_id)
         result = _job_dict(session, row)
-    _wake_job(next_batch_job_id)
+    _wake_jobs(scheduled_batch_job_ids)
     return result
 
 
@@ -950,14 +1186,19 @@ def retry_job(job_id: str, owner_id: Optional[int] = None) -> dict:
 
 
 def delete_job(job_id: str, owner_id: Optional[int] = None) -> bool:
-    next_batch_job_id = None
+    scheduled_batch_job_ids: list[str] = []
     with SessionLocal.begin() as session:
+        row_owner_id = session.scalar(select(ImageJob.owner_id).where(ImageJob.id == job_id))
+        if row_owner_id is None or owner_id is not None and row_owner_id != int(owner_id):
+            return False
+        _lock_owner(session, row_owner_id)
         row = session.scalar(select(ImageJob).where(ImageJob.id == job_id).with_for_update())
         if not row or row.deleted_at or owner_id is not None and row.owner_id != int(owner_id):
             return False
         if row.status in {"queued", "running"}:
             _cancel_job_row(session, row)
-            next_batch_job_id = _advance_batch_after_job(session, row)
+            _advance_batch_after_job(session, row)
+            scheduled_batch_job_ids = _schedule_pending_batches(session, row.owner_id)
         row.deleted_at, row.updated_at = now(), now()
         assets = session.query(ImageAsset).filter(ImageAsset.job_id == row.id).all()
         for asset in assets:
@@ -966,7 +1207,7 @@ def delete_job(job_id: str, owner_id: Optional[int] = None) -> bool:
                 image_storage.delete(asset.storage_key)
             except OSError:
                 logger.warning("无法删除生图结果：%s", asset.storage_key)
-    _wake_job(next_batch_job_id)
+    _wake_jobs(scheduled_batch_job_ids)
     return True
 
 
@@ -1034,6 +1275,14 @@ def resume_queued_jobs() -> None:
                 row.updated_at = now()
             if row.status == "queued":
                 job_ids.append(row.id)
+    with SessionLocal() as session:
+        owner_ids = set(session.scalars(
+            select(ImageJobBatch.owner_id).where(ImageJobBatch.status == "active").distinct()
+        ).all())
+    for owner_id in owner_ids:
+        with SessionLocal.begin() as session:
+            job_ids.extend(_schedule_pending_batches(session, owner_id))
+    job_ids = list(dict.fromkeys(job_ids))
     for job_id in job_ids:
         if IMAGE_WORKER_ENABLED and REDIS_URL:
             image_queue.enqueue(job_id)

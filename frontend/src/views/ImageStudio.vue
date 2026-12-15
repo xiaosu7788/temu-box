@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Delete, Download, EditPen, Picture, Refresh, Search, Setting, UploadFilled, VideoPlay } from '@element-plus/icons-vue'
-import { cancelImageJob, controlImageBatch, createImageBatch, createImageJob, deleteImageJob, getImageAvailability, getImageBatch, getImageJobs, retryImageJob, uploadImageReference } from '../api'
-import type { ImageBatch, ImageJob } from '../api'
+import { cancelImageJob, controlImageBatch, createImageBatch, createImageJob, deleteImageJob, getImageAvailability, getImageBatch, getImageJobs, getImageUsage, retryImageJob, uploadImageReference } from '../api'
+import type { ImageBatch, ImageJob, ImageUsage } from '../api'
 import { notifyError, notifySuccess } from '../feedback'
 
 const availability = ref<any>(null)
+const usage = ref<ImageUsage | null>(null)
 const jobs = ref<ImageJob[]>([])
 const loading = ref(false)
 const submitting = ref(false)
@@ -22,9 +23,12 @@ const batch = ref<ImageBatch | null>(null)
 const batchControlPending = ref(false)
 const activeResult = ref<ImageJob | null>(null)
 const references = ref<Array<{ id: string; url: string; filename: string; mime: string }>>([])
+const mask = ref<{ id: string; url: string; filename: string; mime: string } | null>(null)
+const draggingReferenceId = ref<string | null>(null)
 const query = ref('')
 const status = ref('')
 const fileInput = ref<HTMLInputElement | null>(null)
+const maskFileInput = ref<HTMLInputElement | null>(null)
 let timer: number | undefined
 let batchTimer: number | undefined
 
@@ -47,11 +51,16 @@ async function loadAvailability() {
   } catch (error) { notifyError(error) }
 }
 
+async function loadUsage() {
+  try { usage.value = await getImageUsage() } catch (error) { notifyError(error) }
+}
+
 async function loadJobs() {
   loading.value = true
   try {
     const data = await getImageJobs({ query: query.value, status: status.value, limit: 100 })
     jobs.value = data.items
+    await loadUsage()
   } catch (error) { notifyError(error) } finally { loading.value = false }
 }
 
@@ -63,9 +72,50 @@ async function uploadReference(file: File) {
   } catch (error) { notifyError(error) }
 }
 
+async function uploadMask(file: File) {
+  if (!file.type.startsWith('image/')) return notifyError(new Error('遮罩必须是图片文件'))
+  try {
+    const data = await uploadImageReference(file)
+    mask.value = { id: data.id, url: data.url, filename: data.filename, mime: data.mime }
+  } catch (error) { notifyError(error) }
+}
+
 function onFiles(files: FileList | null) {
   if (!files) return
   Array.from(files).forEach((file) => void uploadReference(file))
+}
+
+function onMaskFiles(files: FileList | null) {
+  const file = files?.item(0)
+  if (file) void uploadMask(file)
+}
+
+function onReferenceDragStart(referenceId: string, event: DragEvent) {
+  draggingReferenceId.value = referenceId
+  event.dataTransfer?.setData('text/plain', referenceId)
+  if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move'
+}
+
+function onReferenceDrop(targetId: string, event: DragEvent) {
+  event.preventDefault()
+  const sourceId = draggingReferenceId.value || event.dataTransfer?.getData('text/plain')
+  draggingReferenceId.value = null
+  if (!sourceId || sourceId === targetId) return
+  const sourceIndex = references.value.findIndex((item) => item.id === sourceId)
+  const targetIndex = references.value.findIndex((item) => item.id === targetId)
+  if (sourceIndex < 0 || targetIndex < 0) return
+  const next = [...references.value]
+  const [moved] = next.splice(sourceIndex, 1)
+  next.splice(targetIndex, 0, moved)
+  references.value = next
+}
+
+function onPaste(event: ClipboardEvent) {
+  const imageItem = Array.from(event.clipboardData?.items || []).find((item) => item.type.startsWith('image/'))
+  const file = imageItem?.getAsFile()
+  if (!file) return
+  event.preventDefault()
+  void uploadReference(file)
 }
 
 async function submit() {
@@ -87,6 +137,7 @@ async function submit() {
         output_format: outputFormat.value,
         count: count.value,
         references: references.value.map((reference) => reference.id),
+        mask_upload_id: mask.value?.id || null,
       }, crypto.randomUUID())
       mergeBatchJobs(batch.value)
       notifySuccess(`批次已保存，后台将逐条提交 ${prompts.length} 条提示词`)
@@ -100,10 +151,12 @@ async function submit() {
         output_format: outputFormat.value,
         count: count.value,
         references: references.value.map((reference) => reference.id),
+        mask_upload_id: mask.value?.id || null,
       }, crypto.randomUUID())
       jobs.value.unshift(job)
       notifySuccess('生图任务已提交')
     }
+    await loadUsage()
   } catch (error) { notifyError(error) } finally { submitting.value = false }
 }
 
@@ -138,15 +191,15 @@ async function controlBatch(action: 'pause' | 'resume' | 'cancel') {
 }
 
 async function cancel(job: ImageJob) {
-  try { Object.assign(job, await cancelImageJob(job.id)); notifySuccess('已提交取消请求') } catch (error) { notifyError(error) }
+  try { Object.assign(job, await cancelImageJob(job.id)); await loadUsage(); notifySuccess('已提交取消请求') } catch (error) { notifyError(error) }
 }
 
 async function retry(job: ImageJob) {
-  try { const next = await retryImageJob(job.id); jobs.value.unshift(next); notifySuccess('已重新提交') } catch (error) { notifyError(error) }
+  try { const next = await retryImageJob(job.id); jobs.value.unshift(next); await loadUsage(); notifySuccess('已重新提交') } catch (error) { notifyError(error) }
 }
 
 async function remove(job: ImageJob) {
-  try { await deleteImageJob(job.id); jobs.value = jobs.value.filter((item) => item.id !== job.id); if (activeResult.value?.id === job.id) activeResult.value = null } catch (error) { notifyError(error) }
+  try { await deleteImageJob(job.id); jobs.value = jobs.value.filter((item) => item.id !== job.id); if (activeResult.value?.id === job.id) activeResult.value = null; await loadUsage() } catch (error) { notifyError(error) }
 }
 
 function download(asset: ImageJob['assets'][number]) {
@@ -159,6 +212,7 @@ function startPolling() {
 }
 
 onMounted(async () => {
+  window.addEventListener('paste', onPaste)
   await loadAvailability()
   await loadJobs()
   try {
@@ -167,7 +221,7 @@ onMounted(async () => {
   } catch (error) { notifyError(error) }
   startPolling()
 })
-onBeforeUnmount(() => { if (timer) window.clearInterval(timer); if (batchTimer) window.clearInterval(batchTimer) })
+onBeforeUnmount(() => { if (timer) window.clearInterval(timer); if (batchTimer) window.clearInterval(batchTimer); window.removeEventListener('paste', onPaste) })
 </script>
 
 <template>
@@ -181,6 +235,9 @@ onBeforeUnmount(() => { if (timer) window.clearInterval(timer); if (batchTimer) 
       <div class="image-studio-header-actions">
         <el-tag v-if="configured" type="success" effect="light">渠道已连接</el-tag>
         <el-tag v-else type="warning" effect="light">等待配置渠道</el-tag>
+        <el-tag v-if="usage" effect="plain">今日 {{ usage.daily_used }} / {{ usage.daily_limit }} 个任务</el-tag>
+        <el-tag v-if="usage" effect="plain">运行 {{ usage.active_jobs }} / {{ usage.active_limit }}</el-tag>
+        <el-tag v-if="usage" effect="plain">存储 {{ (usage.storage_bytes / 1024 / 1024).toFixed(0) }} / {{ (usage.storage_limit_bytes / 1024 / 1024).toFixed(0) }} MB</el-tag>
         <el-button :icon="Refresh" :loading="loading" @click="loadJobs">刷新结果</el-button>
       </div>
     </div>
@@ -194,14 +251,21 @@ onBeforeUnmount(() => { if (timer) window.clearInterval(timer); if (batchTimer) 
         <div class="studio-panel-title"><span>创作参数</span><span class="studio-counter">{{ prompt.length }} / 8000</span></div>
         <div class="studio-block">
           <div class="studio-label-row"><label>参考图</label><span>{{ references.length }} / {{ policy.reference_max_count || 8 }}</span></div>
-          <div class="reference-grid">
-            <div v-for="reference in references" :key="reference.id" class="reference-card">
+          <div class="reference-grid" @dragover.prevent>
+            <div v-for="reference in references" :key="reference.id" class="reference-card" draggable="true" @dragstart="onReferenceDragStart(reference.id, $event)" @dragend="draggingReferenceId = null" @dragover.prevent @drop.stop="onReferenceDrop(reference.id, $event)">
               <img :src="reference.url" :alt="reference.filename" />
               <button type="button" @click="references = references.filter((item) => item.id !== reference.id)">×</button>
             </div>
             <button v-if="references.length < (policy.reference_max_count || 8)" type="button" class="reference-add" @click="fileInput?.click()"><el-icon><UploadFilled /></el-icon><span>添加参考图</span></button>
           </div>
           <input ref="fileInput" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden @change="onFiles(($event.target as HTMLInputElement).files)" />
+          <div class="mask-upload-row">
+            <span>编辑遮罩</span>
+            <el-tag v-if="mask" size="small" type="success">已上传</el-tag>
+            <el-button size="small" @click="maskFileInput?.click()">{{ mask ? '更换遮罩' : '上传遮罩' }}</el-button>
+            <el-button v-if="mask" size="small" link type="danger" @click="mask = null">移除</el-button>
+          </div>
+          <input ref="maskFileInput" type="file" accept="image/png,image/jpeg,image/webp" hidden @change="onMaskFiles(($event.target as HTMLInputElement).files)" />
         </div>
         <div class="studio-block studio-prompt-block">
           <div class="studio-label-row"><label>提示词</label><span>支持空两行分隔批量提示词</span></div>
@@ -295,9 +359,12 @@ onBeforeUnmount(() => { if (timer) window.clearInterval(timer); if (batchTimer) 
 .negative-prompt { margin-top: 10px; }
 .reference-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
 .reference-card, .reference-add { position: relative; aspect-ratio: 1; overflow: hidden; border: 1px dashed var(--border); border-radius: 8px; }
+.reference-card { cursor: grab; }
+.reference-card:active { cursor: grabbing; }
 .reference-card img { width: 100%; height: 100%; object-fit: cover; }
 .reference-card button { position: absolute; top: 4px; right: 4px; width: 22px; height: 22px; color: #fff; background: rgba(0,0,0,.6); border: 0; border-radius: 50%; cursor: pointer; }
 .reference-add { display: grid; place-items: center; gap: 4px; color: var(--text-muted); background: var(--surface-subtle); cursor: pointer; font-size: 11px; }
+.mask-upload-row { display: flex; align-items: center; gap: 8px; margin-top: 10px; color: var(--text-regular); font-size: 12px; }
 .studio-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .studio-form-grid label { display: grid; gap: 6px; }
 .studio-form-grid :deep(.el-select) { width: 100%; }
@@ -320,12 +387,12 @@ onBeforeUnmount(() => { if (timer) window.clearInterval(timer); if (batchTimer) 
 .batch-error, .result-output-warning { margin: 0; color: var(--danger, #d92d20); }
 .results-filters .el-input { width: 220px; }
 .results-filters .el-select { width: 110px; }
-.result-grid { min-height: 0; flex: 1; overflow: auto; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-content: start; gap: 12px; padding: 16px; }
+.result-grid { min-height: 0; flex: 1; overflow: auto; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); align-content: start; gap: 12px; padding: 16px; }
 .result-job-card { min-width: 0; overflow: hidden; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 9px; }
 .result-job-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 10px 8px; color: var(--text-muted); font-size: 11px; }
 .result-images { display: grid; grid-template-columns: repeat(2, 1fr); gap: 4px; padding: 0 8px; }
 .result-images button { padding: 0; overflow: hidden; background: none; border: 0; border-radius: 5px; cursor: pointer; }
-.result-images img { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; transition: transform .2s; }
+.result-images img { display: block; width: 100%; max-height: 320px; object-fit: contain; background: var(--surface-subtle); transition: transform .2s; }
 .result-images button:hover img { transform: scale(1.03); }
 .result-output-warning { margin: 0 10px 8px; }
 .result-placeholder { min-height: 150px; display: grid; place-items: center; align-content: center; gap: 10px; padding: 14px; color: var(--text-muted); font-size: 12px; text-align: center; }

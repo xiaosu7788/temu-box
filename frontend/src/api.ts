@@ -117,6 +117,20 @@ export async function getImageAvailability() {
   return data
 }
 
+export interface ImageUsage {
+  daily_used: number
+  daily_limit: number
+  active_jobs: number
+  active_limit: number
+  storage_bytes: number
+  storage_limit_bytes: number
+}
+
+export async function getImageUsage() {
+  const { data } = await http.get<ImageUsage>('/image/usage')
+  return data
+}
+
 export async function uploadImageReference(file: File) {
   const form = new FormData()
   form.append('file', file)
@@ -186,6 +200,33 @@ export async function getAdminImageSummary() {
 
 export async function getAdminImageJobs(params: { query?: string; status?: string; limit?: number } = {}) {
   const { data } = await http.get<{ items: ImageJob[]; total: number }>('/admin/image/jobs', { params })
+  return data
+}
+
+export interface ImageJobAttempt {
+  id: string
+  job_id: string
+  job_status: string
+  prompt: string
+  owner_id: number
+  username: string
+  attempt_no: number
+  status: string
+  provider: string
+  channel_id: string | null
+  model: string
+  provider_task_id: string | null
+  worker_id: string | null
+  last_upstream_status: string | null
+  error_code: string | null
+  error_message: string | null
+  started_at: string | null
+  finished_at: string | null
+  created_at: string | null
+}
+
+export async function getAdminImageAttempts(params: { query?: string; status?: string; limit?: number; offset?: number } = {}) {
+  const { data } = await http.get<{ items: ImageJobAttempt[]; total: number; limit: number; offset: number }>('/admin/image/attempts', { params })
   return data
 }
 

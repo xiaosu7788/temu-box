@@ -2897,12 +2897,18 @@ def admin_reset_tool(tool_code: str, request: Request, _admin: dict = Depends(ad
 # ==================== 生图工作台 ====================
 
 def _image_error(exc: image_studio.ImageStudioError) -> HTTPException:
-    return HTTPException(status_code=409, detail={"code": exc.code, "message": str(exc)})
+    status_code = 429 if exc.code in {"IMAGE_DAILY_LIMIT", "IMAGE_CONCURRENCY_LIMIT", "IMAGE_STORAGE_QUOTA"} else 409
+    return HTTPException(status_code=status_code, detail={"code": exc.code, "message": str(exc)})
 
 
 @app.get("/api/image/availability")
 def image_availability(_user: dict = Depends(current_user)):
     return image_studio.availability()
+
+
+@app.get("/api/image/usage")
+def image_usage(user: dict = Depends(current_user)):
+    return image_studio.usage(user["id"])
 
 
 @app.post("/api/image-uploads", status_code=201)
@@ -3037,6 +3043,17 @@ def admin_image_jobs(
     _admin: dict = Depends(admin_access),
 ):
     return image_studio.list_jobs(None, query, status, limit)
+
+
+@app.get("/api/admin/image/attempts")
+def admin_image_attempts(
+    query: str = Query("", max_length=120),
+    status: str = Query("", max_length=24),
+    limit: int = Query(100, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    _admin: dict = Depends(admin_access),
+):
+    return image_studio.list_attempts(query, status, limit, offset)
 
 
 @app.get("/api/admin/image/assets")
