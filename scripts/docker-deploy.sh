@@ -23,10 +23,10 @@ fi
 mkdir -p data/inventories data/tasks data/activities data/logs
 if grep -q '^DATABASE_URL=.' .env.docker; then
   docker compose --env-file .env.docker --profile internal-db stop db >/dev/null 2>&1 || true
-  docker compose --env-file .env.docker up -d --build backend frontend
+  docker compose --env-file .env.docker up -d --build backend frontend image-worker
 else
   docker compose --env-file .env.docker --profile internal-db up -d --build --wait db
-  docker compose --env-file .env.docker up -d --build backend frontend
+  docker compose --env-file .env.docker up -d --build backend frontend image-worker
 fi
 docker compose --env-file .env.docker --profile internal-db ps
 echo "访问地址：http://127.0.0.1:$(grep '^WEB_PORT=' .env.docker | cut -d= -f2)"

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -2925,6 +2925,8 @@ def image_upload_file(upload_id: str, user: dict = Depends(current_user)):
     item = image_studio.get_upload(upload_id, user["id"])
     if not item:
         raise HTTPException(status_code=404, detail="参考图不存在")
+    if item.get("url", "").startswith("http"):
+        return RedirectResponse(item["url"], status_code=307)
     return FileResponse(item["path"], media_type=item["mime"], filename=item["filename"])
 
 
@@ -2983,6 +2985,8 @@ def image_asset_file(asset_id: str, user: dict = Depends(current_user)):
     item = image_studio.get_asset(asset_id, user["id"])
     if not item:
         raise HTTPException(status_code=404, detail="生图结果不存在")
+    if item.get("url", "").startswith("http"):
+        return RedirectResponse(item["url"], status_code=307)
     return FileResponse(item["path"], media_type=item["mime"], filename=item["filename"])
 
 

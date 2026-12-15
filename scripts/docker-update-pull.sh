@@ -18,7 +18,7 @@ echo "== 2/5 拉取代码 =="
 git pull --ff-only origin main
 
 echo "== 3/5 拉取镜像 =="
-if ! docker compose --env-file .env.docker pull backend frontend; then
+if ! docker compose --env-file .env.docker pull backend frontend image-worker; then
   echo "镜像拉取失败：请确认 GHCR 包已设为 public；若为私有，先执行 docker login ghcr.io。" >&2
   exit 1
 fi
@@ -34,9 +34,9 @@ echo "== 4/6 启动服务（不重新构建）=="
 # --force-recreate 是必须的：镜像 tag 是 :latest，pull 之后 compose 认为配置没变，
 # 不带这个参数容器会原地不动，新代码根本没生效（历史踩过）
 if grep -q '^DATABASE_URL=.' .env.docker; then
-  docker compose --env-file .env.docker up -d --force-recreate backend frontend
+  docker compose --env-file .env.docker up -d --force-recreate backend frontend image-worker
 else
-  docker compose --env-file .env.docker --profile internal-db up -d --force-recreate backend frontend
+  docker compose --env-file .env.docker --profile internal-db up -d --force-recreate backend frontend image-worker
 fi
 
 # bridge 已经在跑的话，把它一起拉起（新镜像会在这一步重建容器）

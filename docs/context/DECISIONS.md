@@ -285,6 +285,18 @@ bridge 重启后内存清空，旧文件就没人清理——这是 2026-11-29 �
 
 ---
 
+## D21. 生图任务基础设施采用 PostgreSQL + Redis + 独立 Worker + S3 抽象（2026-12-15）
+
+**决定**：保留 Vue、FastAPI、SQLAlchemy 和 Alembic。生图任务事实存 PostgreSQL，Redis 只负责唤醒、调度和限流，独立 Python Worker 执行上游调用与结果转存，图片通过本地 / S3 兼容存储抽象保存。
+
+**实现范围**：新增 `image-worker` 入口、任务租约 / 心跳 / 过期恢复字段、Redis 队列适配、可选 MinIO 服务和 `IMAGE_STORAGE_MODE=s3` 配置。Redis 不可用时 Worker 继续扫描 PostgreSQL，避免消息层故障造成任务丢失。
+
+**取舍**：本阶段不替换当前前端和 API 技术栈，也不引入 Celery 或 Temporal。现有未启用 Worker 的本地 fake 模式继续可用，便于单元测试和开发调试。
+
+**来源**：用户于 2026-12-15 确认按 PostgreSQL + Redis + 独立 Worker + S3 兼容存储方案实施。
+
+---
+
 ## D17. 库存表解析容忍 sheet 改名；手工维护项不参与删除
 
 **决策**：

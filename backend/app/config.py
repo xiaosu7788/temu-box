@@ -24,6 +24,21 @@ if not DATABASE_URL:
 DB_CONNECT_TIMEOUT = max(3, int(os.environ.get("DB_CONNECT_TIMEOUT", "10")))
 DB_STATEMENT_TIMEOUT_MS = max(1000, int(os.environ.get("DB_STATEMENT_TIMEOUT_MS", "30000")))
 
+# 生图基础设施：API 与 Worker 共用 PostgreSQL，Redis 只负责唤醒/调度，
+# 任务事实始终保存在数据库中。未启用 Worker 时，本地测试回退到进程内线程。
+REDIS_URL = os.environ.get("REDIS_URL", "").strip()
+IMAGE_WORKER_ENABLED = os.environ.get("IMAGE_WORKER_ENABLED", "false").lower() in {"1", "true", "yes"}
+IMAGE_WORKER_POLL_SECONDS = max(1, float(os.environ.get("IMAGE_WORKER_POLL_SECONDS", "2")))
+IMAGE_WORKER_LEASE_SECONDS = max(30, int(os.environ.get("IMAGE_WORKER_LEASE_SECONDS", "900")))
+IMAGE_STORAGE_MODE = os.environ.get("IMAGE_STORAGE_MODE", "local").strip().lower() or "local"
+IMAGE_S3_ENDPOINT = os.environ.get("IMAGE_S3_ENDPOINT", "").strip().rstrip("/")
+IMAGE_S3_REGION = os.environ.get("IMAGE_S3_REGION", "us-east-1").strip() or "us-east-1"
+IMAGE_S3_BUCKET = os.environ.get("IMAGE_S3_BUCKET", "temubox-images").strip() or "temubox-images"
+IMAGE_S3_ACCESS_KEY = os.environ.get("IMAGE_S3_ACCESS_KEY", "").strip()
+IMAGE_S3_SECRET_KEY = os.environ.get("IMAGE_S3_SECRET_KEY", "").strip()
+IMAGE_S3_PREFIX = os.environ.get("IMAGE_S3_PREFIX", "temubox").strip("/") or "temubox"
+IMAGE_S3_PRESIGN_SECONDS = max(60, int(os.environ.get("IMAGE_S3_PRESIGN_SECONDS", "900")))
+
 INVENTORY_PATH = Path(
     os.environ.get("INVENTORY_PATH", INVENTORY_DIR / "库存统计表.xlsx")
 ).resolve()

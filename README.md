@@ -92,12 +92,17 @@ pwsh -ExecutionPolicy Bypass -File .\scripts\dev.ps1
 # 或分别启动（店铺管理需要 bridge，dev.ps1 不含它）
 .\scripts\dev-bridge-local.ps1     # bridge，8898
 .\scripts\dev-backend-local.ps1    # 后端，8089（可选 -Port 换端口）
+.\scripts\dev-image-worker-local.ps1 # 生图 Worker（Redis 可用时启用）
 cd frontend; npm run dev           # 前端，5173
 ```
 
 - 前端：`http://127.0.0.1:5173`
 - API：`http://127.0.0.1:8089`
 - API 文档：`http://127.0.0.1:8089/api/docs`
+
+生图模块本地默认使用进程内 fake 渠道闭环。需要验证独立 Worker 时，先配置 `REDIS_URL`，
+再运行 `dev-image-worker-local.ps1`。生产 Docker Compose 会启动 Redis 与 `image-worker`，
+任务事实保存在 PostgreSQL，图片可通过 `IMAGE_STORAGE_MODE=s3` 切换到 MinIO / R2 等 S3 兼容存储。
 
 启动脚本都会读根部 `.env` 注入环境变量。具体的前置条件、验证方式和已知陷阱见
 [docs/context/RUNBOOK.md](docs/context/RUNBOOK.md)。

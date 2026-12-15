@@ -15,7 +15,7 @@ RUN pip install -r /app/backend/requirements.txt
 COPY backend /app/backend
 COPY VERSION /app/VERSION
 COPY CHANGELOG.md /app/CHANGELOG.md
-RUN mkdir -p /app/data/inventories /app/data/tasks /app/data/activities /app/data/logs
+RUN mkdir -p /app/data/inventories /app/data/tasks /app/data/activities /app/data/logs /app/data/images/results /app/data/images/uploads
 
 WORKDIR /app/backend
 EXPOSE 8089

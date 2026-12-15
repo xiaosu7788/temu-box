@@ -1,4 +1,35 @@
 services:
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  minio:
+    profiles: ["internal-storage"]
+    image: minio/minio:latest
+    restart: unless-stopped
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${IMAGE_S3_ACCESS_KEY:-temubox}
+      MINIO_ROOT_PASSWORD: ${IMAGE_S3_SECRET_KEY:-temubox-image-secret}
+    volumes:
+      - minio_data:/data
+    ports:
+      - "${MINIO_API_PORT:-9000}:9000"
+      - "${MINIO_CONSOLE_PORT:-9001}:9001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+
   db:
     profiles: ["internal-db"]
     image: postgres:16-alpine
@@ -42,6 +73,15 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       DB_CONNECT_TIMEOUT: ${DB_CONNECT_TIMEOUT:-10}
       DB_STATEMENT_TIMEOUT_MS: ${DB_STATEMENT_TIMEOUT_MS:-30000}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      IMAGE_WORKER_ENABLED: ${IMAGE_WORKER_ENABLED:-true}
+      IMAGE_STORAGE_MODE: ${IMAGE_STORAGE_MODE:-local}
+      IMAGE_S3_ENDPOINT: ${IMAGE_S3_ENDPOINT:-}
+      IMAGE_S3_REGION: ${IMAGE_S3_REGION:-us-east-1}
+      IMAGE_S3_BUCKET: ${IMAGE_S3_BUCKET:-temubox-images}
+      IMAGE_S3_ACCESS_KEY: ${IMAGE_S3_ACCESS_KEY:-}
+      IMAGE_S3_SECRET_KEY: ${IMAGE_S3_SECRET_KEY:-}
+      IMAGE_S3_PREFIX: ${IMAGE_S3_PREFIX:-temubox}
       # 一键热更新：后端以管理员身份代理调用 compose ops profile 里的运维边车
       UPDATER_URL: ${UPDATER_URL:-http://updater:8899}
       UPDATER_TOKEN: ${UPDATER_TOKEN:-}
@@ -60,6 +100,35 @@ services:
       interval: 10s
       timeout: 8s
       retries: 12
+
+  image-worker:
+    image: ${TEMUBOX_BACKEND_IMAGE:-ghcr.io/xiaosu7788/temu-box-backend:latest}
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+    restart: unless-stopped
+    command: ["python", "-m", "app.image_worker"]
+    environment:
+      TEMUBOX_DATA_DIR: /app/data
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://${POSTGRES_USER:-temubox}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-temubox}}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      IMAGE_WORKER_ENABLED: "true"
+      IMAGE_STORAGE_MODE: ${IMAGE_STORAGE_MODE:-local}
+      IMAGE_S3_ENDPOINT: ${IMAGE_S3_ENDPOINT:-}
+      IMAGE_S3_REGION: ${IMAGE_S3_REGION:-us-east-1}
+      IMAGE_S3_BUCKET: ${IMAGE_S3_BUCKET:-temubox-images}
+      IMAGE_S3_ACCESS_KEY: ${IMAGE_S3_ACCESS_KEY:-}
+      IMAGE_S3_SECRET_KEY: ${IMAGE_S3_SECRET_KEY:-}
+      IMAGE_S3_PREFIX: ${IMAGE_S3_PREFIX:-temubox}
+      CREDENTIAL_KEY: ${CREDENTIAL_KEY:-}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - ./data:/app/data
+    depends_on:
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
 
   frontend:
     image: ${TEMUBOX_FRONTEND_IMAGE:-ghcr.io/xiaosu7788/temu-box-frontend:latest}
@@ -128,5 +197,7 @@ services:
 
 volumes:
   postgres_data:
+  redis_data:
+  minio_data:
   updater_state:
   bridge_data:

@@ -22,9 +22,9 @@ from typing import Optional
 
 from openpyxl import load_workbook  # noqa: F401  # 保持后端依赖按现有项目方式加载
 
-from app.config import IMAGE_RESULTS_DIR, IMAGE_UPLOADS_DIR
+from app.config import IMAGE_RESULTS_DIR, IMAGE_UPLOADS_DIR, IMAGE_WORKER_ENABLED, IMAGE_STORAGE_MODE, REDIS_URL
 from app.database import ImageAsset, ImageChannel, ImageJob, ImageUpload, SessionLocal
-from app.services import credential_cipher
+from app.services import credential_cipher, image_queue, image_storage
 
 logger = logging.getLogger("temubox.image_studio")
 
@@ -325,7 +325,10 @@ def create_job(owner_id: int, payload: dict, request_key: str = "", retry_of_id:
         session.add(job)
         session.flush()
         result = _job_dict(session, job)
-    _spawn(job.id)
+    if IMAGE_WORKER_ENABLED and REDIS_URL:
+        image_queue.enqueue(job.id)
+    else:
+        _spawn(job.id)
     return result
 
 
@@ -338,13 +341,14 @@ def _spawn(job_id: str) -> None:
     thread.start()
 
 
-def _run_job(job_id: str) -> None:
+def _run_job(job_id: str, claimed: bool = False) -> None:
     try:
         with SessionLocal.begin() as session:
             row = session.get(ImageJob, job_id)
             if not row or row.deleted_at or row.status == "cancelled":
                 return
-            row.status, row.progress, row.started_at, row.updated_at = "running", 10, now(), now()
+            if not claimed:
+                row.status, row.progress, row.started_at, row.updated_at = "running", 10, row.started_at or now(), now()
             channel = session.get(ImageChannel, row.channel_id) if row.channel_id else None
             params = _json(row.params_json, {})
         if channel is None:
@@ -353,24 +357,25 @@ def _run_job(job_id: str) -> None:
             outputs = [("image/png", _fake_png(*_dimensions(params.get("size", "1:1")), row_prompt := params.get("prompt", ""), index)) for index in range(int(params.get("count", 1)))]
         else:
             outputs = _openai_outputs(channel, params)
+        if claimed:
+            image_queue.heartbeat(job_id)
         with SessionLocal.begin() as session:
             row = session.get(ImageJob, job_id)
             if not row or row.deleted_at or row.status == "cancelled":
                 return
             for index, (mime, content) in enumerate(outputs):
                 asset_id = uuid.uuid4().hex
-                path = IMAGE_RESULTS_DIR / f"{asset_id}.{mime.split('/')[-1].replace('jpeg', 'jpg')}"
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(content)
+                suffix = mime.split("/")[-1].replace("jpeg", "jpg")
+                path = image_storage.put_bytes(image_storage.object_key("results", suffix), content, mime)
                 width, height = _read_png_size(content)
-                session.add(ImageAsset(id=asset_id, owner_id=row.owner_id, job_id=row.id, storage_key=str(path), mime=mime, bytes=len(content), width=width, height=height, actual_params_json=json.dumps(params, ensure_ascii=False), sort_order=index))
-            row.status, row.progress, row.finished_at, row.updated_at = "succeeded", 100, now(), now()
+                session.add(ImageAsset(id=asset_id, owner_id=row.owner_id, job_id=row.id, storage_key=path, mime=mime, bytes=len(content), width=width, height=height, actual_params_json=json.dumps(params, ensure_ascii=False), sort_order=index))
+            row.status, row.progress, row.finished_at, row.updated_at, row.worker_id, row.lease_until = "succeeded", 100, now(), now(), None, None
     except Exception as exc:  # noqa: BLE001 - task failures are persisted for the user
         logger.exception("image job failed: %s", job_id)
         with SessionLocal.begin() as session:
             row = session.get(ImageJob, job_id)
             if row and not row.deleted_at and row.status != "cancelled":
-                row.status, row.progress, row.error_code, row.error_message, row.finished_at, row.updated_at = "failed", 100, getattr(exc, "code", "IMAGE_FAILED"), str(exc)[:500], now(), now()
+                row.status, row.progress, row.error_code, row.error_message, row.finished_at, row.updated_at, row.worker_id, row.lease_until = "failed", 100, getattr(exc, "code", "IMAGE_FAILED"), str(exc)[:500], now(), now(), None, None
     finally:
         with _JOB_LOCK:
             _RUNNING.discard(job_id)
@@ -439,7 +444,7 @@ def delete_job(job_id: str, owner_id: Optional[int] = None) -> bool:
         for asset in assets:
             asset.deleted_at = now()
             try:
-                Path(asset.storage_key).unlink(missing_ok=True)
+                image_storage.delete(asset.storage_key)
             except OSError:
                 logger.warning("无法删除生图结果：%s", asset.storage_key)
         return True
@@ -450,8 +455,7 @@ def upload_reference(owner_id: int, content: bytes, filename: str, mime: str) ->
         raise ImageStudioError("参考图格式或大小不受支持。", "IMAGE_UPLOAD_INVALID")
     upload_id = uuid.uuid4().hex
     suffix = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}[mime]
-    path = IMAGE_UPLOADS_DIR / f"{upload_id}.{suffix}"
-    path.write_bytes(content)
+    path = image_storage.put_upload(image_storage.object_key("uploads", suffix), content, mime)
     with SessionLocal.begin() as session:
         session.add(ImageUpload(id=upload_id, owner_id=int(owner_id), storage_key=str(path), mime=mime, bytes=len(content), filename=_safe_text(filename, 255) or f"reference.{suffix}"))
     return {"id": upload_id, "url": f"/api/image-uploads/{upload_id}", "mime": mime, "bytes": len(content), "filename": filename}
@@ -462,7 +466,7 @@ def get_upload(upload_id: str, owner_id: Optional[int] = None) -> Optional[dict]
         row = session.get(ImageUpload, upload_id)
         if not row or owner_id is not None and row.owner_id != int(owner_id):
             return None
-        return {"path": row.storage_key, "mime": row.mime, "filename": row.filename}
+        return {"path": row.storage_key, "url": image_storage.url(row.storage_key, row.mime), "mime": row.mime, "filename": row.filename}
 
 
 def get_asset(asset_id: str, owner_id: Optional[int] = None) -> Optional[dict]:
@@ -470,7 +474,7 @@ def get_asset(asset_id: str, owner_id: Optional[int] = None) -> Optional[dict]:
         row = session.get(ImageAsset, asset_id)
         if not row or row.deleted_at or owner_id is not None and row.owner_id != int(owner_id):
             return None
-        return {"path": row.storage_key, "mime": row.mime, "filename": Path(row.storage_key).name}
+        return {"path": row.storage_key, "url": image_storage.url(row.storage_key, row.mime), "mime": row.mime, "filename": Path(row.storage_key).name}
 
 
 def list_assets(limit: int = 200) -> dict:
@@ -480,7 +484,7 @@ def list_assets(limit: int = 200) -> dict:
         total_bytes = 0
         for row in rows:
             path = Path(row.storage_key)
-            exists = path.exists()
+            exists = image_storage.exists(row.storage_key)
             total_bytes += int(row.bytes or 0)
             items.append({
                 "id": row.id,
@@ -511,4 +515,7 @@ def resume_queued_jobs() -> None:
             if row.status == "queued":
                 job_ids.append(row.id)
     for job_id in job_ids:
-        _spawn(job_id)
+        if IMAGE_WORKER_ENABLED and REDIS_URL:
+            image_queue.enqueue(job_id)
+        else:
+            _spawn(job_id)

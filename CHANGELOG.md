@@ -5,6 +5,16 @@
 
 条目分类：**新增**（功能）、**优化**（性能与体验）、**修复**（缺陷）。
 
+## 0.34.7 - 2026-12-15
+
+### 优化
+- **生图基础设施升级**：新增 Redis 唤醒层、独立 `image-worker` 入口、PostgreSQL 任务租约 / 心跳 / 过期恢复字段，以及本地 / S3 兼容图片存储抽象。现有 API 在未启用 Worker 时继续兼容进程内 fake 闭环。
+- Docker Compose 新增 Redis、可选 MinIO 与 `image-worker` 服务，生产环境可以通过 `IMAGE_STORAGE_MODE=s3` 接入 MinIO / R2。
+
+### 验证
+- 生图专项测试 2 项通过。
+- 后端 `compileall`、前端 `npm run build` 和 Compose 配置校验通过。
+
 ## 0.34.6 - 2026-12-15
 
 ### 新增

@@ -65,7 +65,7 @@ chmod +x scripts/docker-deploy.sh
 3. 创建持久化目录。
 4. 构建前后端镜像。
 5. 执行 Alembic 数据库迁移。
-6. 启动 PostgreSQL、FastAPI 和前端 Nginx。
+6. 启动 PostgreSQL、Redis、FastAPI、生图 Worker 和前端 Nginx。
 
 > 该脚本在服务器本地构建镜像。若已配置 GHCR 预构建镜像（见第 12 节），可把第 4 步替换为 `docker compose --env-file .env.docker pull backend frontend`，并在启动时去掉 `--build`。
 
@@ -82,11 +82,17 @@ docker compose --env-file .env.docker --profile internal-db up -d --build
 
 手动配置时必须替换所有 `CHANGE_ME` 值。
 
+生图生产配置默认由 Compose 提供 Redis，Worker 使用 PostgreSQL 任务表作为事实来源。
+图片存储默认仍是挂载的 `data/images`。需要 MinIO 或 R2 时，在 `.env.docker` 中设置
+`IMAGE_STORAGE_MODE=s3`、`IMAGE_S3_ENDPOINT`、`IMAGE_S3_BUCKET`、`IMAGE_S3_ACCESS_KEY`
+和 `IMAGE_S3_SECRET_KEY`。本地 MinIO 可用 `--profile internal-storage` 启动。
+
 ## 5. 验证部署
 
 ```bash
 docker compose --env-file .env.docker --profile internal-db ps
 curl -i http://127.0.0.1:8089/api/health
+docker compose --env-file .env.docker logs --tail=100 image-worker
 ```
 
 健康接口正常返回示例：
