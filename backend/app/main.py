@@ -2968,10 +2968,14 @@ def image_upload_file(upload_id: str, user: dict = Depends(current_user)):
 def image_jobs(
     query: str = Query("", max_length=120),
     status: str = Query("", max_length=24),
+    cursor: Optional[str] = Query(None, max_length=256),
     limit: int = Query(40, ge=1, le=100),
     user: dict = Depends(current_user),
 ):
-    return image_studio.list_jobs(user["id"], query, status, limit)
+    try:
+        return image_studio.list_jobs(user["id"], query, status, limit, cursor)
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
 
 
 @app.get("/api/image-batches")

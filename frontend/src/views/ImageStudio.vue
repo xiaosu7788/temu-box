@@ -1,14 +1,17 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Delete, Download, Picture, Refresh, Search, Setting, UploadFilled, VideoPlay } from '@element-plus/icons-vue'
-import { cancelImageJob, controlImageBatch, createImageBatch, createImageJob, createImagePreset, deleteImageJob, deleteImagePreset, getImageAvailability, getImageBatch, getImageJobs, getImagePresets, getImageUsage, retryImageJob, updateImagePreset, uploadImageReference } from '../api'
+import { cancelImageJob, controlImageBatch, createImageBatch, createImageJob, createImagePreset, deleteImageJob, deleteImagePreset, getImageAvailability, getImageBatch, getImageJob, getImageJobs, getImagePresets, getImageUsage, retryImageJob, updateImagePreset, uploadImageReference } from '../api'
 import type { ImageBatch, ImageJob, ImagePreset, ImagePresetPayload, ImageUsage } from '../api'
 import { confirmAction, notifyError, notifySuccess, promptText } from '../feedback'
 
 const availability = ref<any>(null)
 const usage = ref<ImageUsage | null>(null)
 const jobs = ref<ImageJob[]>([])
+const totalJobs = ref(0)
+const nextCursor = ref<string | null>(null)
 const loading = ref(false)
+const loadingMore = ref(false)
 const submitting = ref(false)
 const prompt = ref('')
 const negativePrompt = ref('')
@@ -28,10 +31,13 @@ const presetLoading = ref(false)
 const references = ref<Array<{ id: string; url: string; filename: string; mime: string }>>([])
 const mask = ref<{ id: string; url: string; filename: string; mime: string } | null>(null)
 const draggingReferenceId = ref<string | null>(null)
+const mobileSection = ref<'creator' | 'results'>('creator')
 const query = ref('')
 const status = ref('')
 const fileInput = ref<HTMLInputElement | null>(null)
 const maskFileInput = ref<HTMLInputElement | null>(null)
+const resultGrid = ref<HTMLDivElement | null>(null)
+const loadMoreSentinel = ref<HTMLDivElement | null>(null)
 let timer: number | undefined
 let batchTimer: number | undefined
 
@@ -66,11 +72,48 @@ async function loadPresets() {
 async function loadJobs() {
   loading.value = true
   try {
-    const data = await getImageJobs({ query: query.value, status: status.value, limit: 100 })
+    const data = await getImageJobs({ query: query.value, status: status.value, limit: 20 })
     jobs.value = data.items
+    totalJobs.value = data.total
+    nextCursor.value = data.next_cursor
     await loadUsage()
   } catch (error) { notifyError(error) } finally { loading.value = false }
 }
+
+async function loadMoreJobs() {
+  if (!nextCursor.value || loadingMore.value) return
+  loadingMore.value = true
+  try {
+    const data = await getImageJobs({ query: query.value, status: status.value, limit: 20, cursor: nextCursor.value })
+    const merged = new Map(jobs.value.map((job) => [job.id, job]))
+    for (const job of data.items) merged.set(job.id, job)
+    jobs.value = [...merged.values()].sort((left, right) => right.created_at.localeCompare(left.created_at) || right.id.localeCompare(left.id))
+    totalJobs.value = data.total
+    nextCursor.value = data.next_cursor
+  } catch (error) { notifyError(error) } finally { loadingMore.value = false }
+}
+
+async function refreshActiveJobs() {
+  const activeIds = activeJobs.value.map((job) => job.id)
+  if (!activeIds.length) return
+  const results = await Promise.allSettled(activeIds.map((id) => getImageJob(id)))
+  const updates = new Map(results.flatMap((result) => result.status === 'fulfilled' ? [[result.value.id, result.value] as const] : []))
+  if (updates.size) {
+    jobs.value = jobs.value.map((job) => updates.get(job.id) || job)
+    await loadUsage()
+  }
+}
+
+watch([nextCursor, loadingMore], (_value, _previous, onCleanup) => {
+  const root = resultGrid.value
+  const sentinel = loadMoreSentinel.value
+  if (!root || !sentinel || !nextCursor.value || loadingMore.value) return
+  const observer = new IntersectionObserver((entries) => {
+    if (entries.some((entry) => entry.isIntersecting)) void loadMoreJobs()
+  }, { root, rootMargin: '320px 0px' })
+  observer.observe(sentinel)
+  onCleanup(() => observer.disconnect())
+}, { flush: 'post' })
 
 async function uploadReference(file: File) {
   if (references.value.length >= Number(policy.value.reference_max_count || 8)) return notifyError(new Error('参考图数量已达到上限'))
@@ -257,8 +300,10 @@ async function submit() {
         mask_upload_id: mask.value?.id || null,
       }, crypto.randomUUID())
       jobs.value.unshift(job)
+      totalJobs.value += 1
       notifySuccess('生图任务已提交')
     }
+    mobileSection.value = 'results'
     await loadUsage()
   } catch (error) { notifyError(error) } finally { submitting.value = false }
 }
@@ -273,6 +318,7 @@ function mergeBatchJobs(value: ImageBatch) {
     if (matchesStatus && matchesQuery) map.set(job.id, job)
   }
   jobs.value = [...map.values()].sort((left, right) => right.created_at.localeCompare(left.created_at))
+  totalJobs.value = Math.max(totalJobs.value, jobs.value.length)
 }
 
 async function refreshBatch() {
@@ -310,7 +356,7 @@ function download(asset: ImageJob['assets'][number]) {
 }
 
 function startPolling() {
-  timer = window.setInterval(() => { if (document.visibilityState === 'visible' && activeJobs.value.length) void loadJobs() }, 2000)
+  timer = window.setInterval(() => { if (document.visibilityState === 'visible' && activeJobs.value.length) void refreshActiveJobs() }, 2000)
   batchTimer = window.setInterval(() => { if (document.visibilityState === 'visible') void refreshBatch() }, 2000)
 }
 
@@ -350,7 +396,12 @@ onBeforeUnmount(() => { if (timer) window.clearInterval(timer); if (batchTimer) 
       <el-icon><Setting /></el-icon><span>管理员尚未配置生图源。你可以先熟悉工作台，配置完成后即可提交真实任务。</span>
     </div>
 
-    <div class="image-studio-workspace">
+    <nav class="mobile-workspace-tabs" aria-label="生图工作区">
+      <button type="button" :class="{ active: mobileSection === 'creator' }" :aria-pressed="mobileSection === 'creator'" @click="mobileSection = 'creator'">创作</button>
+      <button type="button" :class="{ active: mobileSection === 'results' }" :aria-pressed="mobileSection === 'results'" @click="mobileSection = 'results'">结果{{ totalJobs ? ` · ${totalJobs}` : '' }}</button>
+    </nav>
+
+    <div class="image-studio-workspace" :class="`mobile-show-${mobileSection}`">
       <aside class="image-studio-creator">
         <div class="studio-panel-title"><span>创作参数</span><span class="studio-counter">{{ prompt.length }} / 8000</span></div>
         <div class="studio-block">
@@ -415,7 +466,7 @@ onBeforeUnmount(() => { if (timer) window.clearInterval(timer); if (batchTimer) 
 
       <section class="image-studio-results">
         <div class="results-toolbar">
-          <div><div class="studio-panel-title">结果墙</div><p>{{ jobs.length }} 个任务 · {{ resultCount }} 张图片</p></div>
+          <div><div class="studio-panel-title">结果墙</div><p>{{ totalJobs }} 个任务 · 已加载 {{ jobs.length }} 个 · {{ resultCount }} 张图片</p></div>
           <div class="results-filters"><el-input v-model="query" :prefix-icon="Search" clearable placeholder="搜索任务或提示词" @keyup.enter="loadJobs" /><el-select v-model="status" clearable placeholder="状态" @change="loadJobs"><el-option label="排队中" value="queued" /><el-option label="生成中" value="running" /><el-option label="成功" value="succeeded" /><el-option label="失败" value="failed" /><el-option label="已取消" value="cancelled" /></el-select></div>
         </div>
         <div v-if="batch" class="batch-progress-panel">
@@ -430,7 +481,7 @@ onBeforeUnmount(() => { if (timer) window.clearInterval(timer); if (batchTimer) 
           <el-progress :percentage="batchProgress" :status="batch.status === 'failed' ? 'exception' : batch.status === 'completed' ? 'success' : undefined" :show-text="false" />
           <p v-if="batch.last_error" class="batch-error">{{ batch.last_error }}</p>
         </div>
-        <div v-loading="loading" class="result-grid">
+        <div ref="resultGrid" v-loading="loading" class="result-grid">
           <article v-for="job in jobs" :key="job.id" class="result-job-card" :class="`is-${job.status}`">
             <div class="result-job-head"><el-tag size="small" :type="job.status === 'succeeded' ? 'success' : job.status === 'failed' ? 'danger' : job.status === 'cancelled' ? 'info' : 'warning'">{{ job.status === 'succeeded' ? '已完成' : job.status === 'failed' ? '失败' : job.status === 'cancelled' ? '已取消' : job.status === 'running' ? '生成中' : '排队中' }}</el-tag><span>{{ new Date(job.created_at).toLocaleString() }}</span></div>
             <template v-if="job.assets.length">
@@ -442,6 +493,9 @@ onBeforeUnmount(() => { if (timer) window.clearInterval(timer); if (batchTimer) 
             <div class="result-job-actions"><el-button v-if="job.assets.length" link type="primary" @click="activeResult = job">详情</el-button><el-button v-if="['queued', 'running'].includes(job.status)" link type="warning" @click="cancel(job)">取消</el-button><el-button v-if="job.status === 'failed' || job.status === 'cancelled'" link type="primary" @click="retry(job)">重试</el-button><el-button link type="danger" :icon="Delete" @click="remove(job)">删除</el-button></div>
           </article>
           <el-empty v-if="!loading && !jobs.length" description="还没有生图任务" />
+          <div v-if="nextCursor || loadingMore" ref="loadMoreSentinel" class="load-more-sentinel">
+            {{ loadingMore ? '正在加载更多任务…' : '继续下滑加载历史任务' }}
+          </div>
         </div>
       </section>
     </div>
@@ -457,6 +511,7 @@ onBeforeUnmount(() => { if (timer) window.clearInterval(timer); if (batchTimer) 
 
 <style scoped>
 .image-studio-page { min-height: 100%; display: flex; flex-direction: column; gap: 16px; }
+.mobile-workspace-tabs { display: none; }
 .image-studio-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 20px; }
 .image-studio-eyebrow { display: flex; align-items: center; gap: 6px; color: var(--primary); font-size: 12px; font-weight: 600; }
 .image-studio-header h1 { margin: 6px 0 4px; font-size: 24px; }
@@ -509,6 +564,7 @@ onBeforeUnmount(() => { if (timer) window.clearInterval(timer); if (batchTimer) 
 .results-filters .el-input { width: 220px; }
 .results-filters .el-select { width: 110px; }
 .result-grid { min-height: 0; flex: 1; overflow: auto; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); align-content: start; gap: 12px; padding: 16px; }
+.load-more-sentinel { grid-column: 1 / -1; padding: 12px; color: var(--text-muted); font-size: 12px; text-align: center; }
 .result-job-card { min-width: 0; overflow: hidden; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 9px; }
 .result-job-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 10px 8px; color: var(--text-muted); font-size: 11px; }
 .result-images { display: grid; grid-template-columns: repeat(2, 1fr); gap: 4px; padding: 0 8px; }
@@ -530,5 +586,5 @@ onBeforeUnmount(() => { if (timer) window.clearInterval(timer); if (batchTimer) 
 .result-dialog-info dt { color: var(--text-muted); }.result-dialog-info dd { margin: 0; color: var(--text-strong); }
 .result-dialog-buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
 @media (max-width: 1100px) { .image-studio-workspace { grid-template-columns: minmax(300px, 38%) minmax(0, 62%); }.result-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@media (max-width: 780px) { .image-studio-header { flex-direction: column; }.image-studio-workspace { min-height: auto; display: flex; flex-direction: column; }.image-studio-creator { max-height: none; }.image-studio-results { min-height: 680px; }.results-toolbar { flex-direction: column; align-items: stretch; }.results-filters .el-input, .results-filters .el-select { width: 100%; }.result-grid { grid-template-columns: 1fr; }.result-dialog { grid-template-columns: 1fr; } }
+@media (max-width: 780px) { .image-studio-header { flex-direction: column; }.mobile-workspace-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 4px; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 9px; }.mobile-workspace-tabs button { min-height: 36px; color: var(--text-muted); background: transparent; border: 0; border-radius: 6px; font: inherit; font-size: 13px; cursor: pointer; }.mobile-workspace-tabs button.active { color: var(--primary); background: #fff; box-shadow: 0 1px 3px rgba(16,24,40,.12); font-weight: 600; }.image-studio-workspace { min-height: auto; display: flex; flex-direction: column; }.image-studio-workspace.mobile-show-creator .image-studio-results, .image-studio-workspace.mobile-show-results .image-studio-creator { display: none; }.image-studio-creator { max-height: calc(100dvh - 250px); }.studio-submit-block { position: sticky; bottom: -1px; z-index: 2; padding: 14px 0 4px; background: #fff; }.image-studio-results { height: calc(100dvh - 230px); min-height: 500px; }.results-toolbar { flex-direction: column; align-items: stretch; }.results-filters .el-input, .results-filters .el-select { width: 100%; }.result-grid { grid-template-columns: 1fr; }.result-dialog { grid-template-columns: 1fr; } }
 </style>

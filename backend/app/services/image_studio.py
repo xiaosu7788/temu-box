@@ -26,7 +26,7 @@ from typing import Optional
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from openpyxl import load_workbook  # noqa: F401  # 保持后端依赖按现有项目方式加载
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 
 from app.config import IMAGE_RESULTS_DIR, IMAGE_UPLOADS_DIR, IMAGE_WORKER_ENABLED, IMAGE_STORAGE_MODE, REDIS_URL
 from app.database import ImageAsset, ImageChannel, ImageJob, ImageJobAttempt, ImageJobBatch, ImageJobOutput, ImagePreset, ImageUpload, SessionLocal, User
@@ -852,7 +852,31 @@ def get_job(job_id: str, owner_id: Optional[int] = None) -> Optional[dict]:
         return _job_dict(session, row)
 
 
-def list_jobs(owner_id: Optional[int] = None, query: str = "", status: str = "", limit: int = 40) -> dict:
+def _encode_job_cursor(row: ImageJob) -> str:
+    value = f"{row.created_at.isoformat()}\n{row.id}".encode("utf-8")
+    return base64.urlsafe_b64encode(value).decode("ascii").rstrip("=")
+
+
+def _decode_job_cursor(cursor: str) -> tuple[datetime, str]:
+    try:
+        padded = cursor + "=" * (-len(cursor) % 4)
+        decoded = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
+        created_at_text, job_id = decoded.split("\n", 1)
+        created_at = datetime.fromisoformat(created_at_text)
+        if not job_id:
+            raise ValueError("empty job id")
+        return created_at, job_id
+    except (ValueError, UnicodeError) as exc:
+        raise ImageStudioError("任务历史游标无效。", "IMAGE_CURSOR_INVALID") from exc
+
+
+def list_jobs(
+    owner_id: Optional[int] = None,
+    query: str = "",
+    status: str = "",
+    limit: int = 40,
+    cursor: Optional[str] = None,
+) -> dict:
     with SessionLocal() as session:
         statement = session.query(ImageJob).filter(ImageJob.deleted_at.is_(None))
         if owner_id is not None:
@@ -862,8 +886,24 @@ def list_jobs(owner_id: Optional[int] = None, query: str = "", status: str = "",
         if query:
             like = f"%{query.strip()}%"
             statement = statement.filter(ImageJob.prompt.like(like) | ImageJob.id.like(like) | ImageJob.model.like(like))
-        rows = statement.order_by(ImageJob.created_at.desc()).limit(max(1, min(limit, 200))).all()
-        return {"items": [_job_dict(session, row) for row in rows], "total": len(rows), "synced_at": now().isoformat()}
+        total = statement.order_by(None).count()
+        if cursor:
+            created_at, job_id = _decode_job_cursor(cursor)
+            statement = statement.filter(or_(
+                ImageJob.created_at < created_at,
+                and_(ImageJob.created_at == created_at, ImageJob.id < job_id),
+            ))
+        bounded_limit = max(1, min(int(limit), 200))
+        rows = statement.order_by(ImageJob.created_at.desc(), ImageJob.id.desc()).limit(bounded_limit + 1).all()
+        has_more = len(rows) > bounded_limit
+        page = rows[:bounded_limit]
+        next_cursor = _encode_job_cursor(page[-1]) if has_more and page else None
+        return {
+            "items": [_job_dict(session, row) for row in page],
+            "total": total,
+            "next_cursor": next_cursor,
+            "synced_at": now().isoformat(),
+        }
 
 
 def list_attempts(query: str = "", status: str = "", limit: int = 100, offset: int = 0) -> dict:

@@ -183,9 +183,14 @@ export async function uploadImageReference(file: File) {
   return data
 }
 
-export async function getImageJobs(params: { query?: string; status?: string; limit?: number } = {}) {
-  const { data } = await http.get<{ items: ImageJob[]; total: number; synced_at: string }>('/image-jobs', { params })
+export async function getImageJobs(params: { query?: string; status?: string; limit?: number; cursor?: string } = {}) {
+  const { data } = await http.get<{ items: ImageJob[]; total: number; next_cursor: string | null; synced_at: string }>('/image-jobs', { params })
   return data
+}
+
+export async function getImageJob(id: string) {
+  const { data } = await http.get<{ job: ImageJob }>(`/image-jobs/${encodeURIComponent(id)}`)
+  return data.job
 }
 
 export async function createImageJob(payload: Record<string, unknown>, idempotencyKey?: string) {
