@@ -1,76 +1,612 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
-import { Delete, Edit, Plus, Refresh, Search, Setting, VideoPlay } from '@element-plus/icons-vue'
-import { createAdminImageChannel, deleteAdminImageChannel, getAdminImageAssets, getAdminImageAttempts, getAdminImageJobs, getAdminImageSummary, toggleAdminImageChannel, updateAdminImageChannel } from '../api'
-import type { ImageChannel, ImageJob, ImageJobAttempt } from '../api'
-import { confirmAction, notifyError, notifySuccess } from '../feedback'
+import { computed, onMounted, reactive, ref } from 'vue'
+import { Check, Delete, Download, Picture, Plus, Refresh, Search, Setting, VideoPlay } from '@element-plus/icons-vue'
+import { addAdminImageBillingEntry, backupAdminImageAsset, cancelAdminImageJob, confirmAdminImageJobFailed, createAdminImageChannel, deleteAdminImageAssets, deleteAdminImageBillingEntry, deleteAdminImageChannel, discoverAdminImageModels, getAdminImageAssets, getAdminImageAttempts, getAdminImageBilling, getAdminImageJob, getAdminImageJobs, getAdminImageLogicalModels, getAdminImagePoints, getAdminImageStorageConfiguration, getAdminImageSummary, grantAdminImagePoints, probeAdminImageChannel, provideAdminImageJobResults, restoreAdminImageAsset, resumeAdminImageJobQuery, retryAdminImageJob, runAdminImageRestoreDrill, saveAdminImageLogicalModel, scanAdminImageBackup, syncAdminImageLogicalModels, toggleAdminImageChannel, updateAdminImageChannel, updateAdminImagePointsRule, updateAdminImageStorageLifecycle, updateAdminImageStorageVersioning } from '../api'
+import type { ImageBackupScan, ImageBillingSummary, ImageChannel, ImageJob, ImageJobAttempt, ImageLogicalModel, ImagePointsOverview, ImageStorageConfiguration } from '../api'
+import { confirmAction, notifyError, notifySuccess, notifyWarning } from '../feedback'
 
-type AdminTab = 'overview' | 'jobs' | 'attempts' | 'channels' | 'storage'
+type AdminTab = 'overview' | 'jobs' | 'attempts' | 'channels' | 'storage' | 'points'
 const activeTab = ref<AdminTab>('overview')
+const storageWorkspace = ref<'external' | 'backup' | 'billing'>('external')
+const backupView = ref<'scan' | 'media'>('scan')
+const channelWorkspace = ref<'management' | 'protocols' | 'logical'>('management')
 const loading = ref(false)
 const summary = ref<{ total: number; counts: Record<string, number>; channels: ImageChannel[]; availability: Record<string, unknown> } | null>(null)
 const jobs = ref<ImageJob[]>([])
+const jobsTotal = ref(0)
+const jobsPage = ref(1)
+const jobsPageSize = ref(50)
+const jobCounts = ref<Record<string, number>>({})
+const activeJob = ref<ImageJob | null>(null)
+const jobDetailVisible = ref(false)
+const jobDetailLoading = ref(false)
+const jobActionPending = ref(false)
+const reviewProviderTaskId = ref('')
+const reviewResultUrls = ref('')
+const reviewFailureReason = ref('')
 const attempts = ref<ImageJobAttempt[]>([])
 const attemptsTotal = ref(0)
-const assets = ref<Array<{ id: string; job_id: string; owner_id: number; storage_key: string; mime: string; bytes: number; width: number | null; height: number | null; exists: boolean; created_at: string | null }>>([])
-const assetSummary = ref({ total: 0, total_bytes: 0 })
+const attemptsPage = ref(1)
+const attemptsPageSize = ref(50)
+const assets = ref<Array<{ id: string; url: string; job_id: string; owner_id: number; storage_key: string; mime: string; bytes: number; width: number | null; height: number | null; exists: boolean; created_at: string | null }>>([])
+const assetSummary = ref({ total: 0, total_bytes: 0, storage_mode: 'local' })
+const assetsPage = ref(1)
+const assetsPageSize = ref(100)
+const assetQuery = ref('')
+const selectedAssetIds = ref(new Set<string>())
+const assetDeletePending = ref(false)
+const previewAsset = ref<typeof assets.value[number] | null>(null)
+const billingPeriod = ref(new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' }).slice(0, 7))
+const billing = ref<ImageBillingSummary | null>(null)
+const billingLoading = ref(false)
+const billingSaving = ref(false)
+const billingAmount = ref(0)
+const billingCurrency = ref('USD')
+const billingChannelId = ref('')
+const billingReference = ref('')
+const imagePoints = ref<ImagePointsOverview | null>(null)
+const imagePointsLoading = ref(false)
+const imagePointsSaving = ref(false)
+const imagePointsGranting = ref(false)
+const imagePointsRule = reactive({ enabled: false, default_base_points: 0, quality_multipliers: { auto: 100, low: 50, medium: 100, high: 200 } })
+const pointGrant = reactive({ owner_id: 0, amount: 0, note: '' })
+const storageConfiguration = ref<ImageStorageConfiguration | null>(null)
+const storageLifecycleDays = reactive({ primary: 30, backup: 30 })
+const storageGovernanceAction = ref('')
+const backupScan = ref<ImageBackupScan | null>(null)
+const backupLoading = ref(false)
+const backupActionId = ref('')
+const restoreDrillLoading = ref(false)
+const backupRows = computed(() => backupScan.value?.items.slice(0, 100) || [])
+const logicalModels = ref<ImageLogicalModel[]>([])
+const logicalModelsLoading = ref(false)
+const logicalSyncing = ref(false)
+const logicalDrawerVisible = ref(false)
+const logicalSaving = ref(false)
+const logicalEditing = ref<ImageLogicalModel | null>(null)
+const logicalDraft = reactive({ id: '', nickname: '', enabled: true, is_default: false, base_points: 0, supports_reference_image: true, supports_mask: true, max_images_per_job: 4, sizes_text: '', qualities_text: '', formats_text: '', fallback_chain: [] as string[] })
+const logicalBindings = ref<ImageLogicalModel['bindings']>([])
 const query = ref('')
 const status = ref('')
-const channelDialog = ref(false)
+const channelQuery = ref('')
+const channelStatus = ref('')
+const channelDrawerVisible = ref(false)
+const channelSection = ref<'overview' | 'config' | 'models'>('overview')
 const editing = ref<ImageChannel | null>(null)
 const saving = ref(false)
-const form = reactive({ name: '', provider: 'fake' as 'fake' | 'openai-compatible', base_url: '', model: 'temu-box-demo', api_key: '', enabled: true, priority: 100 })
+const discoveringModels = ref(false)
+const discoveryMessage = ref<{ ok: boolean; text: string } | null>(null)
+type ChannelProtocol = ImageChannel['protocol'] | 'fake'
+type ChannelModelRoute = ImageChannel['model_routes'][number]
+const form = reactive({ name: '', protocol: 'openai' as ChannelProtocol, auth_mode: 'bearer' as ImageChannel['auth_mode'], auth_header: '', auth_prefix: '', create_path: '', edit_path: '', query_path: '', base_url: '', model: 'temu-box-demo', models_text: 'temu-box-demo', api_key: '', cost_per_image: 0, cost_currency: 'USD', enabled: true, priority: 100 })
+const modelRoutes = ref<ChannelModelRoute[]>([])
+const routeModel = ref('')
+const routeDraft = reactive({ api_format: 'openai' as 'openai' | 'compatible', protocol: '' as '' | ImageChannel['protocol'], create_path: '', edit_path: '', query_path: '', result_field: '', request_template: '', supports_reference_image: true })
+const protocolDefinitions = [
+  { id: 'openai', label: 'OpenAI', description: 'OpenAI Images API，文生图使用 generations，参考图编辑使用 edits。', baseUrl: 'https://api.example.com/v1', modelsPath: '/models', reference: '参考图和遮罩使用 multipart/form-data。' },
+  { id: 'sub2api', label: 'sub2api', description: '聚合接口，参考素材通过 JSON image_urls 字段提交。', baseUrl: 'https://gateway.example.com/v1', modelsPath: '/models', reference: '适用于支持 JSON 图生图的 sub2api 网关。' },
+  { id: 'stable-diffusion', label: 'Stable Diffusion（SD）', description: 'Automatic1111 / Forge WebUI 图片协议。', baseUrl: 'http://127.0.0.1:7860', modelsPath: '/sdapi/v1/sd-models', reference: '参考图写入 init_images，遮罩用于 img2img 重绘。' },
+  { id: 'compatible', label: '通用兼容', description: '采用 OpenAI Images API 请求结构的兼容服务。', baseUrl: 'https://gateway.example.com/v1', modelsPath: '/models', reference: '需要特殊字段时可配置模型级请求模板。' },
+] as const
+const selectedProtocol = computed(() => protocolDefinitions.find((item) => item.id === form.protocol) || protocolDefinitions[0])
+const modelOptions = computed(() => [...new Set([form.model, ...form.models_text.split(/[\n,，]+/).map((model) => model.trim())].filter(Boolean))])
+const filteredChannels = computed(() => (summary.value?.channels || []).filter((channel) => {
+  if (channelStatus.value === 'enabled' && !channel.enabled) return false
+  if (channelStatus.value === 'disabled' && channel.enabled) return false
+  const term = channelQuery.value.trim().toLocaleLowerCase()
+  if (!term) return true
+  return [channel.name, channel.base_url, channel.provider, channel.model, ...channel.models]
+    .some((value) => value.toLocaleLowerCase().includes(term))
+}))
 
 async function loadSummary() {
   loading.value = true
   try { summary.value = await getAdminImageSummary() } catch (error) { notifyError(error) } finally { loading.value = false }
 }
 
+async function loadImagePoints() {
+  imagePointsLoading.value = true
+  try {
+    imagePoints.value = await getAdminImagePoints()
+    Object.assign(imagePointsRule, imagePoints.value.rule, { quality_multipliers: { ...imagePoints.value.rule.quality_multipliers } })
+  } catch (error) { notifyError(error) } finally { imagePointsLoading.value = false }
+}
+
+async function saveImagePointsRule() {
+  imagePointsSaving.value = true
+  try {
+    await updateAdminImagePointsRule(imagePointsRule)
+    await Promise.all([loadImagePoints(), loadSummary()])
+    notifySuccess('生图积分规则已保存')
+  } catch (error) { notifyError(error) } finally { imagePointsSaving.value = false }
+}
+
+async function grantPoints() {
+  if (!Number.isInteger(pointGrant.owner_id) || pointGrant.owner_id <= 0 || !Number.isInteger(pointGrant.amount) || pointGrant.amount <= 0 || !pointGrant.note.trim()) {
+    return notifyError(new Error('请填写有效用户 ID、正整数积分和备注'))
+  }
+  if (!await confirmAction(`向用户 ID ${pointGrant.owner_id} 赠送 ${pointGrant.amount} 分？`, '确认赠送生图积分')) return
+  imagePointsGranting.value = true
+  try {
+    await grantAdminImagePoints({ ...pointGrant, note: pointGrant.note.trim(), request_key: crypto.randomUUID() })
+    pointGrant.amount = 0
+    pointGrant.note = ''
+    await loadImagePoints()
+    notifySuccess('生图积分已入账')
+  } catch (error) { notifyError(error) } finally { imagePointsGranting.value = false }
+}
+
+async function loadLogicalModels() {
+  logicalModelsLoading.value = true
+  try { logicalModels.value = await getAdminImageLogicalModels() } catch (error) { notifyError(error) } finally { logicalModelsLoading.value = false }
+}
+
+async function syncLogicalModels() {
+  logicalSyncing.value = true
+  try {
+    logicalModels.value = await syncAdminImageLogicalModels()
+    await loadSummary()
+    notifySuccess('逻辑模型已按渠道模型目录同步')
+  } catch (error) { notifyError(error) } finally { logicalSyncing.value = false }
+}
+
+function openLogicalEditor(model: ImageLogicalModel) {
+  logicalEditing.value = model
+  Object.assign(logicalDraft, {
+    id: model.id,
+    nickname: model.nickname,
+    enabled: model.enabled,
+    is_default: model.is_default,
+    base_points: model.base_points,
+    supports_reference_image: model.capabilities.supports_reference_image !== false,
+    supports_mask: model.capabilities.supports_mask !== false,
+    max_images_per_job: model.capabilities.max_images_per_job || 4,
+    sizes_text: (model.capabilities.sizes || []).join(', '),
+    qualities_text: (model.capabilities.qualities || []).join(', '),
+    formats_text: (model.capabilities.output_formats || []).join(', '),
+    fallback_chain: [...model.fallback_chain],
+  })
+  logicalBindings.value = model.bindings.map((binding) => ({ ...binding }))
+  logicalDrawerVisible.value = true
+}
+
+function parseList(value: string) {
+  return [...new Set(value.split(/[,，\s]+/).map((item) => item.trim()).filter(Boolean))]
+}
+
+async function saveLogicalModel() {
+  if (!logicalEditing.value || logicalSaving.value) return
+  logicalSaving.value = true
+  const capabilities = {
+    supports_reference_image: logicalDraft.supports_reference_image,
+    supports_mask: logicalDraft.supports_mask,
+    max_images_per_job: logicalDraft.max_images_per_job,
+    sizes: parseList(logicalDraft.sizes_text),
+    qualities: parseList(logicalDraft.qualities_text),
+    output_formats: parseList(logicalDraft.formats_text),
+  }
+  try {
+    const saved = await saveAdminImageLogicalModel({
+      ...logicalEditing.value,
+      nickname: logicalDraft.nickname.trim(),
+      enabled: logicalDraft.enabled,
+      is_default: logicalDraft.is_default,
+      base_points: logicalDraft.base_points,
+      capabilities,
+      fallback_chain: logicalDraft.fallback_chain,
+      bindings: logicalBindings.value,
+    })
+    logicalModels.value = logicalModels.value.map((item) => item.id === saved.id ? saved : { ...item, is_default: saved.is_default ? false : item.is_default })
+    logicalDrawerVisible.value = false
+    await loadSummary()
+    notifySuccess('逻辑模型配置已保存')
+  } catch (error) { notifyError(error) } finally { logicalSaving.value = false }
+}
+
 async function loadJobs() {
   loading.value = true
-  try { jobs.value = (await getAdminImageJobs({ query: query.value, status: status.value, limit: 200 })).items } catch (error) { notifyError(error) } finally { loading.value = false }
+  try {
+    const data = await getAdminImageJobs({ query: query.value, status: status.value, page: jobsPage.value, page_size: jobsPageSize.value })
+    jobs.value = data.items
+    jobsTotal.value = data.total
+    jobCounts.value = data.counts
+  } catch (error) { notifyError(error) } finally { loading.value = false }
+}
+
+async function openJobDetails(job: ImageJob) {
+  activeJob.value = job
+  jobDetailVisible.value = true
+  jobDetailLoading.value = true
+  try {
+    activeJob.value = await getAdminImageJob(job.id)
+    const attempts = activeJob.value.attempts || []
+    const latest = attempts[attempts.length - 1]
+    reviewProviderTaskId.value = typeof latest?.provider_task_id === 'string' ? latest.provider_task_id : ''
+    reviewResultUrls.value = ''
+    reviewFailureReason.value = ''
+  } catch (error) { notifyError(error) } finally { jobDetailLoading.value = false }
+}
+
+async function runJobAction(action: 'cancel' | 'retry', job = activeJob.value) {
+  if (!job || jobActionPending.value) return
+  const title = action === 'cancel' ? '确认取消该生图任务？' : '确认重新提交该任务？'
+  if (!await confirmAction(title, action === 'cancel' ? '取消任务' : '重试任务')) return
+  jobActionPending.value = true
+  try {
+    const updated = action === 'cancel' ? await cancelAdminImageJob(job.id) : await retryAdminImageJob(job.id)
+    activeJob.value = await getAdminImageJob(updated.id)
+    await loadJobs()
+    await loadSummary()
+    notifySuccess(action === 'cancel' ? '任务已取消' : '已创建重试任务')
+  } catch (error) { notifyError(error) } finally { jobActionPending.value = false }
+}
+
+function changeJobFilter() {
+  jobsPage.value = 1
+  void loadJobs()
+}
+
+async function refreshActiveJob(jobId = activeJob.value?.id) {
+  if (!jobId) return
+  try {
+    activeJob.value = await getAdminImageJob(jobId)
+    await Promise.all([loadJobs(), loadSummary()])
+  } catch (error) { notifyError(error) }
+}
+
+async function confirmReviewFailed() {
+  const job = activeJob.value
+  const reason = reviewFailureReason.value.trim()
+  if (!job || !reason) return notifyError(new Error('请先填写人工核对结论'))
+  if (!await confirmAction('确认上游未创建成功并将任务标记为失败？这会解除待核对状态。', '确认任务失败')) return
+  jobActionPending.value = true
+  try {
+    await confirmAdminImageJobFailed(job.id, reason)
+    await refreshActiveJob(job.id)
+    notifySuccess('任务已核对并标记为失败')
+  } catch (error) { notifyError(error) } finally { jobActionPending.value = false }
+}
+
+async function provideReviewResults() {
+  const job = activeJob.value
+  const urls = reviewResultUrls.value.split(/\r?\n/).map((item) => item.trim()).filter(Boolean)
+  if (!job || !urls.length) return notifyError(new Error('请填写至少一个上游图片 HTTPS 地址'))
+  if (!await confirmAction(`服务器将重新下载并保存 ${urls.length} 张图片，确认补录到此任务？`, '补录生图结果')) return
+  jobActionPending.value = true
+  try {
+    await provideAdminImageJobResults(job.id, urls, reviewFailureReason.value.trim())
+    await refreshActiveJob(job.id)
+    notifySuccess('结果已重新下载并保存到本地任务')
+  } catch (error) { notifyError(error) } finally { jobActionPending.value = false }
+}
+
+async function resumeReviewQuery() {
+  const job = activeJob.value
+  if (!job) return
+  jobActionPending.value = true
+  try {
+    const result = await resumeAdminImageJobQuery(job.id, reviewProviderTaskId.value.trim())
+    await refreshActiveJob(job.id)
+    if (result.status === 'needs_review') notifyWarning(result.message)
+    else notifySuccess(result.message)
+  } catch (error) { notifyError(error) } finally { jobActionPending.value = false }
 }
 
 async function loadAttempts() {
   loading.value = true
   try {
-    const data = await getAdminImageAttempts({ query: query.value, status: status.value, limit: 200 })
+    const data = await getAdminImageAttempts({ query: query.value, status: status.value, limit: attemptsPageSize.value, offset: (attemptsPage.value - 1) * attemptsPageSize.value })
     attempts.value = data.items
     attemptsTotal.value = data.total
   } catch (error) { notifyError(error) } finally { loading.value = false }
 }
 
-async function loadAssets() {
-  loading.value = true
-  try { const data = await getAdminImageAssets(); assets.value = data.items; assetSummary.value = { total: data.total, total_bytes: data.total_bytes } } catch (error) { notifyError(error) } finally { loading.value = false }
+function changeAttemptFilter() {
+  attemptsPage.value = 1
+  void loadAttempts()
 }
 
-function openCreate() {
+function previewAttemptAsset(asset: ImageJobAttempt['assets'][number], attempt: ImageJobAttempt) {
+  previewAsset.value = {
+    ...asset,
+    job_id: attempt.job_id,
+    owner_id: attempt.owner_id,
+    storage_key: '',
+    exists: true,
+    created_at: attempt.created_at,
+  }
+}
+
+async function loadAssets() {
+  loading.value = true
+  try {
+    const data = await getAdminImageAssets(assetsPageSize.value, (assetsPage.value - 1) * assetsPageSize.value, assetQuery.value)
+    assets.value = data.items
+    assetSummary.value = { total: data.total, total_bytes: data.total_bytes, storage_mode: data.storage_mode }
+    selectedAssetIds.value = new Set([...selectedAssetIds.value].filter((id) => data.items.some((asset) => asset.id === id)))
+  } catch (error) { notifyError(error) } finally { loading.value = false }
+}
+
+function toggleAssetSelection(assetId: string) {
+  const next = new Set(selectedAssetIds.value)
+  if (next.has(assetId)) next.delete(assetId)
+  else next.add(assetId)
+  selectedAssetIds.value = next
+}
+
+function togglePageAssetSelection() {
+  const pageIds = assets.value.map((asset) => asset.id)
+  const allSelected = pageIds.length > 0 && pageIds.every((id) => selectedAssetIds.value.has(id))
+  const next = new Set(selectedAssetIds.value)
+  for (const id of pageIds) allSelected ? next.delete(id) : next.add(id)
+  selectedAssetIds.value = next
+}
+
+async function deleteSelectedAssets() {
+  const ids = [...selectedAssetIds.value]
+  if (!ids.length || assetDeletePending.value || !await confirmAction(`软删除 ${ids.length} 个生图结果并清理主备对象？`, '批量删除生图结果')) return
+  assetDeletePending.value = true
+  try {
+    const result = await deleteAdminImageAssets(ids)
+    selectedAssetIds.value = new Set()
+    await loadAssets()
+    if (result.errors.length) notifyError(new Error(`已标记删除 ${result.deleted} 个对象，但有 ${result.errors.length} 个文件清理失败`))
+    else notifySuccess(`已删除 ${result.deleted} 个生图结果`)
+  } catch (error) { notifyError(error) } finally { assetDeletePending.value = false }
+}
+
+function searchAssets() {
+  assetsPage.value = 1
+  void loadAssets()
+}
+
+async function loadStorageConfiguration() {
+  try {
+    storageConfiguration.value = await getAdminImageStorageConfiguration()
+    storageLifecycleDays.primary = storageConfiguration.value.primary.governance.noncurrent_version_expiration_days || 30
+    storageLifecycleDays.backup = storageConfiguration.value.backup.governance.noncurrent_version_expiration_days || 30
+  } catch (error) { notifyError(error) }
+}
+
+async function toggleStorageVersioning(target: 'primary' | 'backup') {
+  if (storageGovernanceAction.value || !storageConfiguration.value) return
+  const storage = storageConfiguration.value[target]
+  const configured = target === 'primary' ? storageConfiguration.value.primary.active : storageConfiguration.value.backup.configured
+  if (!configured) return
+  const enabled = storage.governance.versioning !== 'enabled'
+  storageGovernanceAction.value = `${target}:versioning`
+  try {
+    const result = await updateAdminImageStorageVersioning(target, enabled)
+    storageConfiguration.value[target].governance = result.governance
+    notifySuccess(`${target === 'primary' ? '主桶' : '备份桶'}版本保留已${enabled ? '启用' : '暂停'}`)
+  } catch (error) { notifyError(error) } finally { storageGovernanceAction.value = '' }
+}
+
+async function saveStorageLifecycle(target: 'primary' | 'backup', days: number | null = storageLifecycleDays[target]) {
+  if (storageGovernanceAction.value || !storageConfiguration.value) return
+  const storage = storageConfiguration.value[target]
+  const configured = target === 'primary' ? storageConfiguration.value.primary.active : storageConfiguration.value.backup.configured
+  if (!configured) return
+  if (days !== null && (!Number.isInteger(days) || days < 1 || days > 3650)) return notifyError(new Error('保留天数需要是 1 到 3650 的整数'))
+  storageGovernanceAction.value = `${target}:lifecycle`
+  try {
+    const result = await updateAdminImageStorageLifecycle(target, days)
+    storageConfiguration.value[target].governance = result.governance
+    storageLifecycleDays[target] = result.governance.noncurrent_version_expiration_days || 30
+    notifySuccess(`${target === 'primary' ? '主桶' : '备份桶'}生命周期规则已更新`)
+  } catch (error) { notifyError(error) } finally { storageGovernanceAction.value = '' }
+}
+
+async function loadBackupScan() {
+  backupLoading.value = true
+  try { backupScan.value = await scanAdminImageBackup() } catch (error) { notifyError(error) } finally { backupLoading.value = false }
+}
+
+async function backupAsset(assetId: string) {
+  if (backupActionId.value) return
+  backupActionId.value = assetId
+  try {
+    await backupAdminImageAsset(assetId)
+    await loadBackupScan()
+    notifySuccess('对象已复制到备份桶并完成大小复核')
+  } catch (error) { notifyError(error) } finally { backupActionId.value = '' }
+}
+
+async function restoreAsset(assetId: string) {
+  if (backupActionId.value || !await confirmAction('将使用备份桶对象覆盖主存储中的同一结果对象。确认继续？', '恢复生图对象')) return
+  backupActionId.value = assetId
+  try {
+    await restoreAdminImageAsset(assetId)
+    await loadBackupScan()
+    notifySuccess('对象已恢复并完成校验')
+  } catch (error) { notifyError(error) } finally { backupActionId.value = '' }
+}
+
+async function runRestoreDrill() {
+  if (restoreDrillLoading.value || !await confirmAction('将在独立恢复桶写入临时测试图片，校验 SHA-256 后删除临时对象。', '运行恢复隔离演练')) return
+  restoreDrillLoading.value = true
+  try {
+    const result = await runAdminImageRestoreDrill()
+    notifySuccess(`恢复桶 SHA-256 校验通过，${result.bytes} 字节临时对象已清理`)
+  } catch (error) { notifyError(error) } finally { restoreDrillLoading.value = false }
+}
+
+async function changeStorageWorkspace(tab: string) {
+  storageWorkspace.value = tab as typeof storageWorkspace.value
+  if (storageWorkspace.value === 'external') await loadStorageConfiguration()
+  else if (storageWorkspace.value === 'backup') await Promise.all([loadStorageConfiguration(), backupView.value === 'scan' ? loadBackupScan() : loadAssets()])
+  else await loadBilling()
+}
+
+async function changeBackupView(tab: string) {
+  backupView.value = tab as typeof backupView.value
+  if (backupView.value === 'scan') await loadBackupScan()
+  else await loadAssets()
+}
+
+async function loadBilling() {
+  billingLoading.value = true
+  try { billing.value = await getAdminImageBilling(billingPeriod.value) } catch (error) { notifyError(error) } finally { billingLoading.value = false }
+}
+
+async function addBillingEntry() {
+  if (!billingChannelId.value || billingAmount.value <= 0 || !billingReference.value.trim()) return notifyError(new Error('请选择渠道并填写账单金额和说明'))
+  billingSaving.value = true
+  try {
+    await addAdminImageBillingEntry({
+      period: billingPeriod.value,
+      channel_id: billingChannelId.value,
+      currency: billingCurrency.value.toUpperCase(),
+      amount_cents: Math.round(Number(billingAmount.value) * 100),
+      reference: billingReference.value.trim(),
+    })
+    billingAmount.value = 0
+    billingReference.value = ''
+    await loadBilling()
+    notifySuccess('供应商账单已录入')
+  } catch (error) { notifyError(error) } finally { billingSaving.value = false }
+}
+
+async function removeBillingEntry(entryId: string, reference: string) {
+  if (!await confirmAction(`删除账单记录「${reference}」？`, '删除供应商账单')) return
+  try {
+    await deleteAdminImageBillingEntry(entryId)
+    await loadBilling()
+    notifySuccess('账单记录已删除')
+  } catch (error) { notifyError(error) }
+}
+
+function money(cents: number) {
+  return (Number(cents || 0) / 100).toFixed(2)
+}
+
+function exportMediaManifest() {
+  const rows = assets.value.map(({ id, job_id, mime, bytes, width, height, exists, created_at }) => ({ id, job_id, mime, bytes, width, height, exists, created_at }))
+  const blob = new Blob([JSON.stringify({ exported_at: new Date().toISOString(), storage_mode: assetSummary.value.storage_mode, page: assetsPage.value, total: assetSummary.value.total, items: rows }, null, 2)], { type: 'application/json' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `生图媒体清单-${new Date().toISOString().slice(0, 10)}.json`
+  link.click()
+  URL.revokeObjectURL(url)
+}
+
+function exportBackupManifest() {
+  const scan = backupScan.value
+  if (!scan) return
+  const blob = new Blob([JSON.stringify({ exported_at: new Date().toISOString(), limit: scan.limit, total_assets: scan.total_assets, truncated: scan.truncated, items: scan.items, primary_orphans: scan.primary_orphans, backup_orphans: scan.backup_orphans }, null, 2)], { type: 'application/json' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `生图备份清单-${new Date().toISOString().slice(0, 10)}.json`
+  link.click()
+  URL.revokeObjectURL(url)
+}
+
+function openCreate(defaultProtocol: ChannelProtocol = 'openai') {
   editing.value = null
-  Object.assign(form, { name: '', provider: 'fake', base_url: '', model: 'temu-box-demo', api_key: '', enabled: true, priority: 100 })
-  channelDialog.value = true
+  discoveryMessage.value = null
+  Object.assign(form, { name: '', protocol: defaultProtocol, auth_mode: defaultProtocol === 'stable-diffusion' || defaultProtocol === 'fake' ? 'none' : 'bearer', auth_header: '', auth_prefix: '', create_path: '', edit_path: '', query_path: '', base_url: '', model: defaultProtocol === 'fake' ? 'temu-box-demo' : '', models_text: defaultProtocol === 'fake' ? 'temu-box-demo' : '', api_key: '', cost_per_image: 0, cost_currency: 'USD', enabled: true, priority: 100 })
+  modelRoutes.value = []
+  routeModel.value = ''
+  loadRouteDraft('')
+  channelSection.value = 'config'
+  channelWorkspace.value = 'management'
+  channelDrawerVisible.value = true
 }
 
 function openEdit(channel: ImageChannel) {
   editing.value = channel
-  Object.assign(form, { name: channel.name, provider: channel.provider, base_url: channel.base_url, model: channel.model, api_key: '', enabled: channel.enabled, priority: channel.priority })
-  channelDialog.value = true
+  discoveryMessage.value = null
+  Object.assign(form, { name: channel.name, protocol: channel.provider === 'fake' ? 'fake' : channel.protocol || 'openai', auth_mode: channel.auth_mode || 'bearer', auth_header: channel.auth_header || '', auth_prefix: channel.auth_prefix || '', create_path: channel.create_path || '', edit_path: channel.edit_path || '', query_path: channel.query_path || '', base_url: channel.base_url, model: channel.model, models_text: (channel.models?.length ? channel.models : [channel.model]).join('\n'), api_key: '', cost_per_image: channel.cost_per_image_cents / 100, cost_currency: channel.cost_currency || 'USD', enabled: channel.enabled, priority: channel.priority })
+  modelRoutes.value = [...(channel.model_routes || [])]
+  routeModel.value = channel.models?.[0] || channel.model
+  loadRouteDraft(routeModel.value)
+  channelSection.value = 'config'
+  channelDrawerVisible.value = true
+}
+
+function openDetails(channel: ImageChannel) {
+  openEdit(channel)
+  channelSection.value = 'overview'
 }
 
 async function saveChannel() {
   saving.value = true
   try {
-    const payload = { ...form, ...(form.api_key ? { api_key: form.api_key } : {}) }
-    if (editing.value) await updateAdminImageChannel(editing.value.id, payload)
-    else await createAdminImageChannel(payload)
-    channelDialog.value = false
+    const payload = {
+      name: form.name,
+      provider: form.protocol === 'fake' ? 'fake' : 'openai-compatible',
+      protocol: form.protocol === 'fake' ? 'openai' : form.protocol,
+      auth_mode: form.auth_mode,
+      auth_header: form.auth_header,
+      auth_prefix: form.auth_prefix,
+      create_path: form.create_path,
+      edit_path: form.edit_path,
+      query_path: form.query_path,
+      model_routes: modelRoutes.value,
+      cost_per_image_cents: Math.round(form.cost_per_image * 100),
+      cost_currency: form.cost_currency.toUpperCase(),
+      base_url: form.base_url,
+      model: form.model,
+      models: modelOptions.value,
+      enabled: form.enabled,
+      priority: form.priority,
+      ...(form.api_key ? { api_key: form.api_key } : {}),
+    }
+    const saved = editing.value
+      ? await updateAdminImageChannel(editing.value.id, payload)
+      : await createAdminImageChannel(payload)
+    editing.value = saved
+    Object.assign(form, { ...form, api_key: '', models_text: saved.models.join('\n') })
+    channelSection.value = 'overview'
     notifySuccess('生图渠道已保存')
     await loadSummary()
   } catch (error) { notifyError(error) } finally { saving.value = false }
 }
 
+async function discoverModels() {
+  if (form.protocol === 'fake') return
+  discoveringModels.value = true
+  discoveryMessage.value = null
+  try {
+    const result = await discoverAdminImageModels({
+      base_url: form.base_url,
+      api_key: form.api_key,
+      channel_id: editing.value?.id,
+      protocol: form.protocol,
+      auth_mode: form.auth_mode,
+      auth_header: form.auth_header,
+      auth_prefix: form.auth_prefix,
+    })
+    if (!result.models.length) {
+      discoveryMessage.value = { ok: false, text: '没有探测到可用模型。' }
+      return
+    }
+    form.models_text = result.models.join('\n')
+    if (!result.models.includes(form.model)) form.model = result.models[0] || ''
+    discoveryMessage.value = { ok: true, text: `已从 ${result.endpoint} 探测到 ${result.count} 个模型，可继续手动调整。` }
+  } catch (error) {
+    discoveryMessage.value = { ok: false, text: error instanceof Error ? error.message : '模型探测失败。' }
+  } finally { discoveringModels.value = false }
+}
+
 async function toggle(channel: ImageChannel) {
   try { await toggleAdminImageChannel(channel.id, !channel.enabled); await loadSummary(); notifySuccess(channel.enabled ? '渠道已停用' : '渠道已启用') } catch (error) { notifyError(error) }
+}
+
+async function probe(channel: ImageChannel, syncModels = false) {
+  try {
+    const result = await probeAdminImageChannel(channel.id, syncModels)
+    if (result.ok) notifySuccess(result.message)
+    else notifyError(new Error(result.message))
+    if (editing.value?.id === channel.id) {
+      editing.value = result.channel
+      form.models_text = result.channel.models.join('\n')
+      form.model = result.channel.model
+    }
+    await loadSummary()
+  } catch (error) { notifyError(error) }
 }
 
 async function remove(channel: ImageChannel) {
@@ -78,11 +614,84 @@ async function remove(channel: ImageChannel) {
   try { await deleteAdminImageChannel(channel.id); await loadSummary(); notifySuccess('渠道已删除') } catch (error) { notifyError(error) }
 }
 
-function statusLabel(value: string) { return ({ queued: '排队中', running: '生成中', succeeded: '成功', failed: '失败', cancelled: '已取消' } as Record<string, string>)[value] || value }
+function providerLabel(channel: ImageChannel) {
+  if (channel.provider === 'fake') return '本地模拟'
+  return ({ openai: 'OpenAI Images', sub2api: 'sub2api', 'stable-diffusion': 'Stable Diffusion', compatible: '通用兼容' } as Record<string, string>)[channel.protocol] || 'OpenAI Images'
+}
+
+function setProtocol(protocol: ChannelProtocol) {
+  const wasFake = form.protocol === 'fake'
+  form.protocol = protocol
+  if (protocol === 'fake') form.auth_mode = 'none'
+  else if (wasFake && form.auth_mode === 'none') form.auth_mode = 'bearer'
+  if (protocol === 'fake' && !form.model) {
+    form.model = 'temu-box-demo'
+    form.models_text = 'temu-box-demo'
+  }
+  if (protocol === 'stable-diffusion' && form.auth_mode === 'bearer') form.auth_mode = 'none'
+  if (protocol === 'fake') {
+    form.base_url = ''
+    form.api_key = ''
+  }
+}
+
+function loadRouteDraft(model: string) {
+  routeModel.value = model
+  const route = modelRoutes.value.find((item) => item.model === model)
+  Object.assign(routeDraft, {
+    api_format: route?.api_format || 'openai',
+    protocol: route?.protocol || '',
+    create_path: route?.create_path || '',
+    edit_path: route?.edit_path || '',
+    query_path: route?.query_path || '',
+    result_field: route?.result_field || '',
+    request_template: route?.request_template || '',
+    supports_reference_image: route?.supports_reference_image ?? true,
+  })
+}
+
+function saveModelRoute() {
+  if (!routeModel.value) return
+  const route: ChannelModelRoute = {
+    model: routeModel.value,
+    api_format: routeDraft.api_format,
+    protocol: routeDraft.protocol || null,
+    create_path: routeDraft.create_path || null,
+    edit_path: routeDraft.edit_path || null,
+    query_path: routeDraft.query_path || null,
+    result_field: routeDraft.result_field,
+    request_template: routeDraft.request_template,
+    supports_reference_image: routeDraft.supports_reference_image,
+    stream_previews: false,
+  }
+  modelRoutes.value = [...modelRoutes.value.filter((item) => item.model !== routeModel.value), route]
+}
+
+function clearModelRoute() {
+  modelRoutes.value = modelRoutes.value.filter((item) => item.model !== routeModel.value)
+  loadRouteDraft(routeModel.value)
+}
+
+function statusLabel(value: string) { return ({ queued: '排队中', running: '生成中', succeeded: '成功', failed: '失败', timed_out: '超时', needs_review: '待人工确认', cancelled: '已取消' } as Record<string, string>)[value] || value }
+function previewJobAsset(asset: ImageJob['assets'][number], job: ImageJob) {
+  previewAsset.value = {
+    ...asset,
+    job_id: job.id,
+    owner_id: job.owner_id || 0,
+    storage_key: '',
+    exists: true,
+    created_at: job.created_at,
+  }
+}
 function refreshActiveTab() {
   if (activeTab.value === 'jobs') return loadJobs()
   if (activeTab.value === 'attempts') return loadAttempts()
-  if (activeTab.value === 'storage') return loadAssets()
+  if (activeTab.value === 'points') return loadImagePoints()
+  if (activeTab.value === 'storage') {
+    if (storageWorkspace.value === 'external') return loadStorageConfiguration()
+    if (storageWorkspace.value === 'backup') return Promise.all([loadStorageConfiguration(), backupView.value === 'scan' ? loadBackupScan() : loadAssets()]).then(() => undefined)
+    return loadBilling()
+  }
   return loadSummary()
 }
 
@@ -91,42 +700,603 @@ onMounted(() => { void loadSummary() })
 
 <template>
   <div class="admin-image-page">
-    <div class="admin-image-head"><div><div class="admin-image-eyebrow"><el-icon><Setting /></el-icon> 资源与集成</div><h1>生图运维</h1><p>统一管理生图任务、渠道配置、模型健康和结果链路。</p></div><div class="admin-image-head-actions"><el-button :icon="Refresh" :loading="loading" @click="refreshActiveTab">刷新</el-button><el-button type="primary" :icon="Plus" @click="openCreate">新增渠道</el-button></div></div>
-    <el-tabs v-model="activeTab" class="admin-image-tabs" @tab-change="(tab: string) => tab === 'jobs' ? loadJobs() : tab === 'attempts' ? loadAttempts() : tab === 'storage' ? loadAssets() : undefined">
+    <div class="admin-image-head"><div><div class="admin-image-eyebrow"><el-icon><Setting /></el-icon> 资源与集成</div><h1>生图运维</h1><p>统一管理生图任务、渠道配置、模型健康和结果链路。</p></div><div class="admin-image-head-actions"><el-button :icon="Refresh" :loading="loading" @click="refreshActiveTab">刷新</el-button></div></div>
+    <el-tabs v-model="activeTab" class="admin-image-tabs" @tab-change="(tab: string) => tab === 'jobs' ? loadJobs() : tab === 'attempts' ? loadAttempts() : tab === 'storage' ? refreshActiveTab() : tab === 'points' ? loadImagePoints() : undefined">
       <el-tab-pane name="overview" label="运行概览" />
       <el-tab-pane name="jobs" label="任务记录" />
       <el-tab-pane name="attempts" label="调用记录" />
       <el-tab-pane name="channels" label="模型渠道" />
       <el-tab-pane name="storage" label="存储与备份" />
+      <el-tab-pane name="points" label="积分规则" />
     </el-tabs>
 
     <template v-if="activeTab === 'overview'">
-      <div class="image-stat-grid"><div class="image-stat-card"><span>任务总数</span><strong>{{ summary?.total || 0 }}</strong></div><div class="image-stat-card is-blue"><span>排队 / 运行</span><strong>{{ (summary?.counts.queued || 0) + (summary?.counts.running || 0) }}</strong></div><div class="image-stat-card is-green"><span>成功</span><strong>{{ summary?.counts.succeeded || 0 }}</strong></div><div class="image-stat-card is-red"><span>失败</span><strong>{{ summary?.counts.failed || 0 }}</strong></div></div>
-      <div class="admin-image-overview-grid"><section class="admin-image-card"><div class="admin-image-card-head"><div><h2>渠道健康</h2><p>当前可用的生图渠道与优先级。</p></div><el-button link type="primary" @click="activeTab = 'channels'">管理渠道</el-button></div><div v-if="summary?.channels.length" class="channel-list"><div v-for="channel in summary.channels" :key="channel.id" class="channel-row"><span class="channel-dot" :class="{ off: !channel.enabled, warn: channel.health_status === 'cooling' }" /><div class="channel-main"><strong>{{ channel.name }}</strong><span>{{ channel.provider }} · {{ channel.model }}</span></div><el-tag size="small" :type="channel.enabled ? 'success' : 'info'">{{ channel.enabled ? '启用' : '停用' }}</el-tag><span class="channel-priority">P{{ channel.priority }}</span></div></div><el-empty v-else description="尚未配置生图渠道" /></section><section class="admin-image-card"><div class="admin-image-card-head"><div><h2>运维说明</h2><p>任务、渠道和存储状态集中查看。</p></div></div><ul class="image-ops-list"><li><el-icon><VideoPlay /></el-icon><span>任务状态由数据库持久化，Worker 执行上游调用并转存结果。</span></li><li><el-icon><Setting /></el-icon><span>渠道密钥使用 CREDENTIAL_KEY 加密保存，列表只展示配置状态。</span></li><li><el-icon><Refresh /></el-icon><span>调用记录按 attempt 保留每次上游执行状态和错误信息。</span></li></ul></section></div>
+      <div class="image-stat-grid"><div class="image-stat-card"><span>任务总数</span><strong>{{ summary?.total || 0 }}</strong></div><div class="image-stat-card is-blue"><span>排队 / 运行</span><strong>{{ (summary?.counts.queued || 0) + (summary?.counts.running || 0) }}</strong></div><div class="image-stat-card is-green"><span>成功</span><strong>{{ summary?.counts.succeeded || 0 }}</strong></div><div class="image-stat-card is-red"><span>失败 / 超时</span><strong>{{ (summary?.counts.failed || 0) + (summary?.counts.timed_out || 0) }}</strong></div><div class="image-stat-card is-amber"><span>待人工确认</span><strong>{{ summary?.counts.needs_review || 0 }}</strong></div></div>
+      <div class="admin-image-overview-grid"><section class="admin-image-card"><div class="admin-image-card-head"><div><h2>渠道健康</h2><p>当前可用的生图渠道与优先级。</p></div><el-button link type="primary" @click="channelWorkspace = 'management'; activeTab = 'channels'">管理渠道</el-button></div><div v-if="summary?.channels.length" class="channel-list"><div v-for="channel in summary.channels" :key="channel.id" class="channel-row"><span class="channel-dot" :class="{ off: !channel.enabled, warn: channel.health_status === 'cooling' }" /><div class="channel-main"><strong>{{ channel.name }}</strong><span>{{ channel.provider }} · {{ channel.model }}</span></div><el-tag size="small" :type="channel.enabled ? 'success' : 'info'">{{ channel.enabled ? '启用' : '停用' }}</el-tag><span class="channel-priority">P{{ channel.priority }}</span></div></div><el-empty v-else description="尚未配置生图渠道" /></section><section class="admin-image-card"><div class="admin-image-card-head"><div><h2>运维说明</h2><p>任务、渠道和存储状态集中查看。</p></div></div><ul class="image-ops-list"><li><el-icon><VideoPlay /></el-icon><span>任务状态由数据库持久化，Worker 执行上游调用并转存结果。</span></li><li><el-icon><Setting /></el-icon><span>渠道密钥使用 CREDENTIAL_KEY 加密保存，列表只展示配置状态。</span></li><li><el-icon><Refresh /></el-icon><span>调用记录按 attempt 保留每次上游执行状态和错误信息。</span></li></ul></section></div>
     </template>
 
     <template v-else-if="activeTab === 'jobs'">
-      <section class="admin-image-card"><div class="admin-image-filter"><el-input v-model="query" :prefix-icon="Search" clearable placeholder="搜索任务 ID / 提示词 / 模型" @keyup.enter="loadJobs" /><el-select v-model="status" clearable placeholder="状态" @change="loadJobs"><el-option v-for="item in ['queued', 'running', 'succeeded', 'failed', 'cancelled']" :key="item" :label="statusLabel(item)" :value="item" /></el-select><el-button type="primary" @click="loadJobs">查询</el-button></div><el-table :data="jobs" v-loading="loading" stripe><el-table-column prop="id" label="任务 ID" min-width="190" /><el-table-column prop="prompt" label="提示词" min-width="260" show-overflow-tooltip /><el-table-column label="状态" width="100"><template #default="scope"><el-tag size="small" :type="scope.row.status === 'succeeded' ? 'success' : scope.row.status === 'failed' ? 'danger' : 'warning'">{{ statusLabel(scope.row.status) }}</el-tag></template></el-table-column><el-table-column prop="model" label="模型" min-width="140" /><el-table-column prop="requested_images" label="张数" width="70" /><el-table-column prop="created_at" label="创建时间" width="180" /><el-table-column label="结果" width="80"><template #default="scope">{{ scope.row.assets.length }} 张</template></el-table-column></el-table></section>
+      <section class="admin-image-card job-queue-card">
+        <div class="admin-image-filter"><el-input v-model="query" :prefix-icon="Search" clearable placeholder="搜索任务、提示词、用户、模型或渠道" @keyup.enter="changeJobFilter" /><el-select v-model="status" clearable placeholder="全部状态" @change="changeJobFilter"><el-option v-for="item in ['', 'queued', 'running', 'succeeded', 'failed', 'timed_out', 'needs_review', 'cancelled']" :key="item || 'all'" :label="item ? statusLabel(item) : '全部状态'" :value="item" /></el-select><el-button type="primary" @click="changeJobFilter">查询</el-button></div>
+        <div class="job-status-counts"><button v-for="item in ['', 'queued', 'running', 'succeeded', 'failed', 'timed_out', 'needs_review', 'cancelled']" :key="item || 'all'" type="button" :class="{ active: status === item }" @click="status = item; changeJobFilter()"><span>{{ item ? statusLabel(item) : '全部' }}</span><strong>{{ item ? jobCounts[item] || 0 : Object.values(jobCounts).reduce((sum, count) => sum + count, 0) }}</strong></button></div>
+        <el-table :data="jobs" v-loading="loading" stripe row-key="id" @row-click="openJobDetails">
+          <el-table-column label="任务" min-width="260"><template #default="scope"><div class="admin-job-primary"><strong>{{ scope.row.prompt || '（空提示词）' }}</strong><code>{{ scope.row.id }}</code></div></template></el-table-column>
+          <el-table-column label="用户" min-width="130"><template #default="scope">{{ scope.row.username || `用户 ${scope.row.owner_id}` }}</template></el-table-column>
+          <el-table-column label="状态" width="120"><template #default="scope"><el-tag size="small" :type="scope.row.status === 'succeeded' ? 'success' : ['failed', 'timed_out', 'needs_review'].includes(scope.row.status) ? 'danger' : scope.row.status === 'cancelled' ? 'info' : 'warning'">{{ statusLabel(scope.row.status) }}</el-tag></template></el-table-column>
+          <el-table-column label="模型 / 渠道" min-width="170"><template #default="scope"><div class="admin-job-primary"><code>{{ scope.row.model }}</code><span>{{ scope.row.provider }}</span></div></template></el-table-column>
+          <el-table-column label="执行诊断" min-width="150"><template #default="scope"><div class="admin-job-primary"><span>{{ scope.row.latest_attempt ? `第 ${scope.row.latest_attempt.attempt_no} 次 attempt` : '尚未执行' }}</span><span>{{ scope.row.worker_id || 'Worker 未领取' }}</span><span v-if="scope.row.error_code" class="admin-job-error">{{ scope.row.error_code }}</span></div></template></el-table-column>
+          <el-table-column label="时间 / 结果" min-width="150"><template #default="scope"><div class="admin-job-primary"><span>{{ new Date(scope.row.created_at).toLocaleString() }}</span><span>{{ scope.row.assets.length }} / {{ scope.row.requested_images }} 张</span></div></template></el-table-column>
+          <el-table-column label="操作" width="132" fixed="right"><template #default="scope"><el-button link type="primary" @click.stop="openJobDetails(scope.row)">详情</el-button><el-button v-if="['queued', 'running', 'needs_review'].includes(scope.row.status)" link type="warning" @click.stop="runJobAction('cancel', scope.row)">取消</el-button><el-button v-if="['failed', 'timed_out', 'cancelled'].includes(scope.row.status)" link type="primary" @click.stop="runJobAction('retry', scope.row)">重试</el-button></template></el-table-column>
+        </el-table>
+        <div class="job-pagination"><span>共 {{ jobsTotal }} 条任务</span><el-pagination v-model:current-page="jobsPage" v-model:page-size="jobsPageSize" :page-sizes="[20, 50, 100]" :total="jobsTotal" layout="sizes, prev, pager, next" @current-change="loadJobs" @size-change="jobsPage = 1; loadJobs()" /></div>
+      </section>
     </template>
 
     <template v-else-if="activeTab === 'attempts'">
-      <section class="admin-image-card"><div class="admin-image-filter"><el-input v-model="query" :prefix-icon="Search" clearable placeholder="搜索任务、提示词、用户或 Worker" @keyup.enter="loadAttempts" /><el-select v-model="status" clearable placeholder="调用状态" @change="loadAttempts"><el-option v-for="item in ['running', 'succeeded', 'failed', 'cancelled']" :key="item" :label="statusLabel(item)" :value="item" /></el-select><el-button type="primary" @click="loadAttempts">查询</el-button></div><el-table :data="attempts" v-loading="loading" stripe><el-table-column prop="created_at" label="开始时间" width="180" /><el-table-column label="用户" width="150"><template #default="scope">{{ scope.row.username || `用户 ${scope.row.owner_id}` }}</template></el-table-column><el-table-column prop="job_id" label="任务 ID" min-width="180" /><el-table-column label="执行次数" width="100"><template #default="scope">第 {{ scope.row.attempt_no }} 次</template></el-table-column><el-table-column label="状态" width="100"><template #default="scope"><el-tag size="small" :type="scope.row.status === 'succeeded' ? 'success' : scope.row.status === 'failed' ? 'danger' : 'warning'">{{ statusLabel(scope.row.status) }}</el-tag></template></el-table-column><el-table-column prop="provider" label="供应商" width="150" /><el-table-column prop="model" label="模型" min-width="150" /><el-table-column prop="worker_id" label="Worker" min-width="140" show-overflow-tooltip /><el-table-column prop="provider_task_id" label="上游任务 ID" min-width="150" show-overflow-tooltip /><el-table-column prop="error_message" label="错误信息" min-width="220" show-overflow-tooltip /></el-table><p class="attempt-total">共 {{ attemptsTotal }} 条调用记录，当前显示 {{ attempts.length }} 条（最多 200 条）</p></section>
+      <section class="admin-image-card attempts-card">
+        <div class="admin-image-filter"><el-input v-model="query" :prefix-icon="Search" clearable placeholder="搜索任务、提示词、用户、Worker 或上游任务 ID" @keyup.enter="changeAttemptFilter" /><el-select v-model="status" clearable placeholder="调用状态" @change="changeAttemptFilter"><el-option v-for="item in ['running', 'succeeded', 'failed', 'timed_out', 'needs_review', 'cancelled']" :key="item" :label="statusLabel(item)" :value="item" /></el-select><el-button type="primary" @click="changeAttemptFilter">查询</el-button></div>
+        <el-table :data="attempts" v-loading="loading" stripe>
+          <el-table-column prop="created_at" label="开始时间" width="180" />
+          <el-table-column label="用户" width="150"><template #default="scope">{{ scope.row.username || `用户 ${scope.row.owner_id}` }}</template></el-table-column>
+          <el-table-column label="调用结果" width="100"><template #default="scope"><button v-if="scope.row.assets[0]" type="button" class="attempt-thumbnail" aria-label="预览调用结果" @click="previewAttemptAsset(scope.row.assets[0], scope.row)"><img :src="scope.row.assets[0].url" alt="" /></button><span v-else>—</span></template></el-table-column>
+          <el-table-column prop="job_id" label="任务 ID" min-width="180" />
+          <el-table-column label="执行次数" width="100"><template #default="scope">第 {{ scope.row.attempt_no }} 次</template></el-table-column>
+          <el-table-column label="状态" width="110"><template #default="scope"><el-tag size="small" :type="scope.row.status === 'succeeded' ? 'success' : ['failed', 'timed_out', 'needs_review'].includes(scope.row.status) ? 'danger' : scope.row.status === 'cancelled' ? 'info' : 'warning'">{{ statusLabel(scope.row.status) }}</el-tag></template></el-table-column>
+          <el-table-column prop="provider" label="供应商" width="150" />
+          <el-table-column prop="model" label="模型" min-width="150" />
+          <el-table-column prop="worker_id" label="Worker" min-width="140" show-overflow-tooltip />
+          <el-table-column prop="provider_task_id" label="上游任务 ID" min-width="150" show-overflow-tooltip />
+          <el-table-column prop="error_message" label="错误信息" min-width="220" show-overflow-tooltip />
+        </el-table>
+        <div class="job-pagination"><span>共 {{ attemptsTotal }} 条调用记录</span><el-pagination v-model:current-page="attemptsPage" v-model:page-size="attemptsPageSize" :page-sizes="[20, 50, 100]" :total="attemptsTotal" layout="sizes, prev, pager, next" @current-change="loadAttempts" @size-change="attemptsPage = 1; loadAttempts()" /></div>
+      </section>
+    </template>
+
+    <template v-else-if="activeTab === 'points'">
+      <div v-loading="imagePointsLoading" class="admin-image-overview-grid points-admin-grid">
+        <section class="admin-image-card points-rule-card">
+          <div class="admin-image-card-head"><div><h2>生图积分规则</h2><p>提交任务时按逻辑模型基础分 × 画质倍率 × 图片数预扣，失败或未返回图片会自动退款。</p></div><el-tag :type="imagePointsRule.enabled ? 'success' : 'info'">{{ imagePointsRule.enabled ? '已启用' : '未启用' }}</el-tag></div>
+          <el-form label-position="top" class="points-rule-form">
+            <el-form-item label="启用积分扣费"><el-switch v-model="imagePointsRule.enabled" active-text="启用" inactive-text="关闭" /></el-form-item>
+            <el-form-item label="默认模型基础分"><el-input-number v-model="imagePointsRule.default_base_points" :min="0" :max="1000000" controls-position="right" /></el-form-item>
+            <div class="points-multiplier-grid"><el-form-item label="自动倍率 ×100"><el-input-number v-model="imagePointsRule.quality_multipliers.auto" :min="0" :max="10000" controls-position="right" /></el-form-item><el-form-item label="快速倍率 ×100"><el-input-number v-model="imagePointsRule.quality_multipliers.low" :min="0" :max="10000" controls-position="right" /></el-form-item><el-form-item label="标准倍率 ×100"><el-input-number v-model="imagePointsRule.quality_multipliers.medium" :min="0" :max="10000" controls-position="right" /></el-form-item><el-form-item label="高清倍率 ×100"><el-input-number v-model="imagePointsRule.quality_multipliers.high" :min="0" :max="10000" controls-position="right" /></el-form-item></div>
+            <p class="logical-editor-help">逻辑模型可设置独立基础分。倍率以百分之一为单位，例如 150 表示 1.5 倍。</p>
+            <el-button type="primary" :loading="imagePointsSaving" @click="saveImagePointsRule">保存积分规则</el-button>
+          </el-form>
+        </section>
+        <section class="admin-image-card points-grant-card">
+          <div class="admin-image-card-head"><div><h2>人工充值</h2><p>积分赠送会进入不可覆盖的账本，并支持请求幂等。</p></div><strong class="points-total-balance">{{ imagePoints?.total_balance || 0 }} 分</strong></div>
+          <el-form label-position="top" class="points-grant-form"><el-form-item label="用户 ID"><el-input-number v-model="pointGrant.owner_id" :min="1" :precision="0" controls-position="right" /></el-form-item><el-form-item label="赠送积分"><el-input-number v-model="pointGrant.amount" :min="1" :max="100000000" :precision="0" controls-position="right" /></el-form-item><el-form-item label="备注"><el-input v-model="pointGrant.note" maxlength="300" placeholder="充值原因或订单号" /></el-form-item><el-button type="primary" :loading="imagePointsGranting" @click="grantPoints">确认入账</el-button></el-form>
+        </section>
+      </div>
+      <section class="admin-image-card points-ledger-card"><div class="admin-image-card-head"><div><h2>积分账户</h2><p>{{ imagePoints?.accounts.length || 0 }} 个有余额的账户</p></div></div><el-table :data="imagePoints?.accounts || []" stripe><el-table-column prop="owner_id" label="用户 ID" width="110" /><el-table-column prop="username" label="用户名" min-width="180" /><el-table-column label="余额" width="130"><template #default="scope">{{ scope.row.balance }} 分</template></el-table-column><el-table-column v-if="!imagePoints?.accounts.length" label="说明"><template #default>尚无积分账户，可用人工充值创建账户</template></el-table-column></el-table></section>
+      <section class="admin-image-card points-ledger-card"><div class="admin-image-card-head"><div><h2>积分流水</h2><p>最近 {{ imagePoints?.entries.length || 0 }} 条</p></div></div><el-table :data="imagePoints?.entries || []" stripe><el-table-column prop="created_at" label="时间" width="190" /><el-table-column label="用户" min-width="170"><template #default="scope">{{ scope.row.username }} · {{ scope.row.owner_id }}</template></el-table-column><el-table-column prop="job_id" label="任务 ID" min-width="150" /><el-table-column label="类型" width="100"><template #default="scope">{{ scope.row.kind === 'grant' ? '人工赠送' : scope.row.kind === 'reserve' ? '任务预扣' : scope.row.kind === 'refund' ? '失败退款' : '结算' }}</template></el-table-column><el-table-column label="变动" width="100"><template #default="scope">{{ scope.row.delta > 0 ? '+' : '' }}{{ scope.row.delta }} 分</template></el-table-column><el-table-column label="余额" width="100"><template #default="scope">{{ scope.row.balance_after }} 分</template></el-table-column><el-table-column prop="note" label="说明" min-width="220" /><el-table-column v-if="!imagePoints?.entries.length" label="说明"><template #default>暂无积分流水</template></el-table-column></el-table></section>
     </template>
 
     <template v-else-if="activeTab === 'channels'">
-      <section class="admin-image-card"><div class="admin-image-card-head"><div><h2>模型渠道</h2><p>优先级越小越优先。fake 渠道用于本地验收，OpenAI-compatible 渠道用于接入外部服务。</p></div><el-button type="primary" :icon="Plus" @click="openCreate">新增渠道</el-button></div><el-table :data="summary?.channels || []" v-loading="loading" stripe><el-table-column prop="name" label="渠道名称" min-width="180" /><el-table-column prop="provider" label="类型" width="170" /><el-table-column prop="model" label="默认模型" min-width="180" /><el-table-column prop="priority" label="优先级" width="90" /><el-table-column label="密钥" width="100"><template #default="scope"><el-tag size="small" :type="scope.row.has_api_key ? 'success' : 'info'">{{ scope.row.has_api_key ? '已配置' : '未配置' }}</el-tag></template></el-table-column><el-table-column label="状态" width="100"><template #default="scope"><el-switch :model-value="scope.row.enabled" @change="toggle(scope.row)" /></template></el-table-column><el-table-column label="操作" width="150" align="right"><template #default="scope"><el-button link type="primary" :icon="Edit" @click="openEdit(scope.row)">编辑</el-button><el-button link type="danger" :icon="Delete" @click="remove(scope.row)">删除</el-button></template></el-table-column></el-table></section>
+      <el-tabs v-model="channelWorkspace" class="channel-workspace-tabs" @tab-change="(tab: string) => tab === 'logical' ? loadLogicalModels() : undefined">
+        <el-tab-pane name="management" label="渠道管理" />
+        <el-tab-pane name="protocols" label="协议中心" />
+        <el-tab-pane name="logical" label="逻辑模型" />
+      </el-tabs>
+      <section v-if="channelWorkspace === 'management'" class="admin-image-card channel-management">
+        <div class="admin-image-card-head">
+          <div>
+            <h2>模型渠道</h2>
+            <p>启用渠道按优先级从小到大选择，任务会按所选模型路由到对应渠道。</p>
+          </div>
+          <el-button type="primary" :icon="Plus" @click="openCreate">接入新渠道</el-button>
+        </div>
+        <div class="channel-toolbar">
+          <el-input v-model="channelQuery" :prefix-icon="Search" clearable placeholder="搜索渠道、地址或模型" />
+          <el-select v-model="channelStatus" clearable placeholder="渠道状态">
+            <el-option label="已启用" value="enabled" />
+            <el-option label="已停用" value="disabled" />
+          </el-select>
+        </div>
+        <el-table :data="filteredChannels" v-loading="loading" stripe>
+          <el-table-column label="渠道" min-width="230">
+            <template #default="scope">
+              <div class="channel-name-cell">
+                <div class="channel-name-line">
+                  <strong>{{ scope.row.name }}</strong>
+                  <el-tag size="small" :type="scope.row.enabled ? 'success' : 'info'">{{ scope.row.enabled ? '已启用' : '已停用' }}</el-tag>
+                </div>
+                <code>{{ scope.row.base_url || '本地模拟渠道' }}</code>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column label="协议" width="190">
+            <template #default="scope">{{ providerLabel(scope.row) }}</template>
+          </el-table-column>
+          <el-table-column label="默认模型" min-width="180">
+            <template #default="scope">
+              <div class="channel-model-cell"><code>{{ scope.row.model }}</code><span>{{ scope.row.models.length }} 个模型</span></div>
+            </template>
+          </el-table-column>
+          <el-table-column label="密钥" width="110">
+            <template #default="scope"><el-tag size="small" :type="scope.row.has_api_key ? 'success' : 'info'">{{ scope.row.has_api_key ? '已配置' : '未配置' }}</el-tag></template>
+          </el-table-column>
+          <el-table-column label="单张成本" width="125"><template #default="scope">{{ scope.row.cost_currency }} {{ (scope.row.cost_per_image_cents / 100).toFixed(2) }}</template></el-table-column>
+          <el-table-column prop="priority" label="优先级" width="90" />
+          <el-table-column label="健康" width="110">
+            <template #default="scope"><el-tag size="small" :type="scope.row.health_status === 'healthy' ? 'success' : scope.row.health_status === 'cooling' ? 'warning' : 'info'">{{ scope.row.health_status === 'healthy' ? '健康' : scope.row.health_status === 'cooling' ? '冷却中' : scope.row.health_status }}</el-tag></template>
+          </el-table-column>
+          <el-table-column label="操作" width="300" align="right">
+            <template #default="scope">
+              <el-button link type="primary" @click="openDetails(scope.row)">查看配置</el-button>
+              <el-button link type="primary" @click="probe(scope.row, true)">探测 / 同步</el-button>
+              <el-button link type="primary" @click="openEdit(scope.row)">编辑</el-button>
+              <el-button link :type="scope.row.enabled ? 'warning' : 'success'" @click="toggle(scope.row)">{{ scope.row.enabled ? '停用' : '启用' }}</el-button>
+              <el-button link type="danger" :icon="Delete" aria-label="删除渠道" title="删除渠道" @click="remove(scope.row)" />
+            </template>
+          </el-table-column>
+        </el-table>
+      </section>
+      <div v-else-if="channelWorkspace === 'protocols'" class="protocol-center-grid">
+        <section v-for="protocol in protocolDefinitions" :key="protocol.id" class="admin-image-card protocol-card">
+          <header><div><span class="protocol-card-kicker">图片协议</span><h2>{{ protocol.label }}</h2></div><el-tag effect="plain">{{ summary?.channels.filter((channel) => channel.protocol === protocol.id).length || 0 }} 个渠道</el-tag></header>
+          <p>{{ protocol.description }}</p>
+          <dl><div><dt>Base URL 示例</dt><dd><code>{{ protocol.baseUrl }}</code></dd></div><div><dt>模型目录</dt><dd><code>{{ protocol.modelsPath }}</code></dd></div><div><dt>参考素材</dt><dd>{{ protocol.reference }}</dd></div></dl>
+          <el-button type="primary" plain @click="openCreate(protocol.id)">使用此协议接入</el-button>
+        </section>
+      </div>
+      <section v-else class="admin-image-card logical-models-card">
+        <div class="admin-image-card-head"><div><h2>逻辑模型</h2><p>工作台选择逻辑模型，后台按绑定优先级与权重路由到健康渠道，并可设置能力和备用链。</p></div><div class="media-library-actions"><el-tag effect="plain">{{ logicalModels.length }} 个模型</el-tag><el-button :icon="Refresh" :loading="logicalSyncing" @click="syncLogicalModels">同步渠道模型</el-button></div></div>
+        <el-table :data="logicalModels" v-loading="logicalModelsLoading" stripe>
+          <el-table-column label="逻辑模型" min-width="220"><template #default="scope"><div class="channel-name-cell"><strong>{{ scope.row.nickname }}</strong><code>{{ scope.row.id }}</code></div></template></el-table-column>
+          <el-table-column label="状态" width="130"><template #default="scope"><div class="logical-channel-list"><el-tag size="small" :type="scope.row.enabled ? 'success' : 'info'">{{ scope.row.enabled ? '启用' : '停用' }}</el-tag><el-tag v-if="scope.row.is_default" size="small" type="warning">默认</el-tag></div></template></el-table-column>
+          <el-table-column label="渠道绑定" min-width="330"><template #default="scope"><div class="logical-channel-list"><el-tag v-for="binding in scope.row.bindings" :key="`${binding.channel_id}-${binding.upstream_model}`" size="small" :type="binding.channel_enabled && binding.enabled && binding.health_status === 'healthy' ? 'success' : 'info'">{{ binding.channel_name || '渠道已移除' }} · P{{ binding.priority }} / W{{ binding.weight }}</el-tag><span v-if="!scope.row.bindings.length">未绑定</span></div></template></el-table-column>
+          <el-table-column label="能力" min-width="180"><template #default="scope"><span class="logical-capability-summary">{{ scope.row.capabilities.max_images_per_job || 4 }} 张 · {{ scope.row.capabilities.supports_reference_image === false ? '无参考图' : '支持参考图' }} · {{ scope.row.base_points }} 积分</span></template></el-table-column>
+          <el-table-column label="备用链" min-width="150"><template #default="scope">{{ scope.row.fallback_chain.map((id: string) => logicalModels.find((item) => item.id === id)?.nickname || id).join(' → ') || '无' }}</template></el-table-column>
+          <el-table-column label="操作" width="110" align="right"><template #default="scope"><el-button link type="primary" @click="openLogicalEditor(scope.row)">配置</el-button></template></el-table-column>
+        </el-table>
+      </section>
     </template>
 
     <template v-else>
+      <el-tabs v-model="storageWorkspace" class="channel-workspace-tabs" @tab-change="changeStorageWorkspace">
+        <el-tab-pane name="external" label="外部存储" />
+        <el-tab-pane name="backup" label="数据备份" />
+        <el-tab-pane name="billing" label="供应商账单" />
+      </el-tabs>
+      <template v-if="storageWorkspace === 'external'">
+        <section v-if="storageConfiguration" class="storage-config-grid">
+          <article class="admin-image-card storage-config-card"><div class="storage-config-heading"><div><span class="protocol-card-kicker">当前结果存储</span><h2>{{ storageConfiguration.primary.active ? 'S3 兼容对象存储' : '本地文件存储' }}</h2></div><el-tag :type="storageConfiguration.primary.active && storageConfiguration.primary.credentials_configured ? 'success' : 'info'">{{ storageConfiguration.primary.active ? (storageConfiguration.primary.credentials_configured ? '已配置' : '配置不完整') : '本地模式' }}</el-tag></div><dl class="storage-config-list"><div><dt>Endpoint</dt><dd>{{ storageConfiguration.primary.endpoint || '本地目录 data/images/results' }}</dd></div><div><dt>Region</dt><dd>{{ storageConfiguration.primary.region || '—' }}</dd></div><div><dt>Bucket</dt><dd>{{ storageConfiguration.primary.bucket || '—' }}</dd></div><div><dt>对象前缀</dt><dd><code>{{ storageConfiguration.primary.prefix }}</code></dd></div><div><dt>凭证状态</dt><dd>{{ storageConfiguration.primary.credentials_configured ? '已配置，密钥不在此页展示' : '未配置' }}</dd></div></dl></article>
+          <article class="admin-image-card storage-config-card"><div class="storage-config-heading"><div><span class="protocol-card-kicker">主备副本</span><h2>备份存储桶</h2></div><el-tag :type="storageConfiguration.backup.configured ? 'success' : 'warning'">{{ storageConfiguration.backup.configured ? '已配置' : '未配置' }}</el-tag></div><dl class="storage-config-list"><div><dt>Endpoint</dt><dd>{{ storageConfiguration.backup.endpoint || '—' }}</dd></div><div><dt>Region</dt><dd>{{ storageConfiguration.backup.region || '—' }}</dd></div><div><dt>Bucket</dt><dd>{{ storageConfiguration.backup.bucket || '—' }}</dd></div><div><dt>对象前缀</dt><dd><code>{{ storageConfiguration.backup.prefix }}</code></dd></div><div><dt>凭证状态</dt><dd>{{ storageConfiguration.backup.credentials_configured ? '已配置，密钥不在此页展示' : '未配置' }}</dd></div></dl></article>
+          <article class="admin-image-card storage-config-card"><div class="storage-config-heading"><div><span class="protocol-card-kicker">隔离演练</span><h2>独立恢复桶</h2></div><el-tag :type="storageConfiguration.restore.configured ? 'success' : 'warning'">{{ storageConfiguration.restore.configured ? '已配置' : '未配置' }}</el-tag></div><dl class="storage-config-list"><div><dt>Endpoint</dt><dd>{{ storageConfiguration.restore.endpoint || '—' }}</dd></div><div><dt>Region</dt><dd>{{ storageConfiguration.restore.region || '—' }}</dd></div><div><dt>Bucket</dt><dd>{{ storageConfiguration.restore.bucket || '—' }}</dd></div><div><dt>临时前缀</dt><dd><code>{{ storageConfiguration.restore.prefix }}</code></dd></div><div><dt>凭证状态</dt><dd>{{ storageConfiguration.restore.credentials_configured ? '已配置，密钥不在此页展示' : '未配置' }}</dd></div></dl><el-button type="primary" plain :disabled="!storageConfiguration.restore.configured" :loading="restoreDrillLoading" @click="runRestoreDrill">运行 SHA-256 隔离演练</el-button></article>
+        </section>
+        <section v-if="storageConfiguration" class="storage-governance-grid">
+          <article class="admin-image-card storage-governance-card">
+            <div class="storage-config-heading"><div><span class="protocol-card-kicker">主存储</span><h2>版本与生命周期</h2></div><el-tag :type="storageConfiguration.primary.governance.versioning === 'enabled' ? 'success' : storageConfiguration.primary.governance.error ? 'danger' : 'info'">{{ storageConfiguration.primary.governance.versioning === 'enabled' ? '版本保留已启用' : storageConfiguration.primary.governance.versioning === 'suspended' ? '版本保留已暂停' : '版本保留未启用' }}</el-tag></div>
+            <p class="storage-governance-copy">非当前版本保留：{{ storageConfiguration.primary.governance.noncurrent_version_expiration_days ?? '不自动过期' }} 天。当前版本不会被此规则删除。</p>
+            <p v-if="storageConfiguration.primary.governance.error" class="storage-governance-error">{{ storageConfiguration.primary.governance.error }}</p>
+            <div class="storage-governance-actions"><el-button :disabled="!storageConfiguration.primary.active || Boolean(storageGovernanceAction)" :loading="storageGovernanceAction === 'primary:versioning'" @click="toggleStorageVersioning('primary')">{{ storageConfiguration.primary.governance.versioning === 'enabled' ? '暂停版本保留' : '启用版本保留' }}</el-button><div class="storage-lifecycle-controls"><el-input-number v-model="storageLifecycleDays.primary" :min="1" :max="3650" :step="1" controls-position="right" aria-label="主桶非当前版本保留天数" /><el-button :disabled="!storageConfiguration.primary.active || Boolean(storageGovernanceAction)" :loading="storageGovernanceAction === 'primary:lifecycle'" @click="saveStorageLifecycle('primary')">保存生命周期</el-button></div><el-button v-if="storageConfiguration.primary.governance.noncurrent_version_expiration_days !== null" link :disabled="Boolean(storageGovernanceAction)" @click="saveStorageLifecycle('primary', null)">关闭自动过期</el-button></div>
+          </article>
+          <article class="admin-image-card storage-governance-card">
+            <div class="storage-config-heading"><div><span class="protocol-card-kicker">备份副本</span><h2>版本与生命周期</h2></div><el-tag :type="storageConfiguration.backup.governance.versioning === 'enabled' ? 'success' : storageConfiguration.backup.governance.error ? 'danger' : 'info'">{{ storageConfiguration.backup.governance.versioning === 'enabled' ? '版本保留已启用' : storageConfiguration.backup.governance.versioning === 'suspended' ? '版本保留已暂停' : '版本保留未启用' }}</el-tag></div>
+            <p class="storage-governance-copy">非当前版本保留：{{ storageConfiguration.backup.governance.noncurrent_version_expiration_days ?? '不自动过期' }} 天。当前版本不会被此规则删除。</p>
+            <p v-if="storageConfiguration.backup.governance.error" class="storage-governance-error">{{ storageConfiguration.backup.governance.error }}</p>
+            <div class="storage-governance-actions"><el-button :disabled="!storageConfiguration.backup.configured || Boolean(storageGovernanceAction)" :loading="storageGovernanceAction === 'backup:versioning'" @click="toggleStorageVersioning('backup')">{{ storageConfiguration.backup.governance.versioning === 'enabled' ? '暂停版本保留' : '启用版本保留' }}</el-button><div class="storage-lifecycle-controls"><el-input-number v-model="storageLifecycleDays.backup" :min="1" :max="3650" :step="1" controls-position="right" aria-label="备份桶非当前版本保留天数" /><el-button :disabled="!storageConfiguration.backup.configured || Boolean(storageGovernanceAction)" :loading="storageGovernanceAction === 'backup:lifecycle'" @click="saveStorageLifecycle('backup')">保存生命周期</el-button></div><el-button v-if="storageConfiguration.backup.governance.noncurrent_version_expiration_days !== null" link :disabled="Boolean(storageGovernanceAction)" @click="saveStorageLifecycle('backup', null)">关闭自动过期</el-button></div>
+          </article>
+        </section>
+        <el-empty v-else description="正在读取存储配置" />
+      </template>
+      <template v-else-if="storageWorkspace === 'backup'">
+        <el-tabs v-model="backupView" class="channel-workspace-tabs" @tab-change="changeBackupView"><el-tab-pane name="scan" label="备份与恢复" /><el-tab-pane name="media" label="结果媒体库" /></el-tabs>
+        <template v-if="backupView === 'scan'">
+          <section class="admin-image-card backup-scan-panel" v-loading="backupLoading">
+            <div class="admin-image-card-head"><div><h2>对象备份清单</h2><p>按需核对数据库资产与主桶、备份桶对象，单次最多扫描 5000 条。</p></div><div class="media-library-actions"><el-button :icon="Download" :disabled="!backupScan" @click="exportBackupManifest">导出 JSON 清单</el-button><el-button :icon="Refresh" :loading="backupLoading" @click="loadBackupScan">扫描存储</el-button><el-button type="primary" plain :disabled="!storageConfiguration?.restore.configured" :loading="restoreDrillLoading" @click="runRestoreDrill">恢复桶隔离演练</el-button></div></div>
+            <div v-if="backupScan" class="image-stat-grid backup-stat-grid"><div class="image-stat-card"><span>活动资产</span><strong>{{ backupScan.total_assets }}</strong></div><div class="image-stat-card is-red"><span>主存储缺失</span><strong>{{ backupScan.primary_missing }}</strong></div><div class="image-stat-card is-blue"><span>备份缺失</span><strong>{{ backupScan.backup_configured ? backupScan.backup_missing : '未配置' }}</strong></div><div class="image-stat-card is-amber"><span>孤儿主对象 / 备份对象</span><strong>{{ backupScan.primary_orphans.length }} / {{ backupScan.backup_orphans.length }}</strong></div></div>
+            <div v-if="backupScan && !backupScan.backup_configured" class="channel-notice">尚未配置独立备份桶。添加 IMAGE_S3_BACKUP_* 环境变量后即可扫描和补齐备份。</div>
+            <div v-if="backupScan?.truncated" class="channel-notice">当前只检查最新 {{ backupScan.scanned_assets }} 条资产。全量活动资产共 {{ backupScan.total_assets }} 条。</div>
+            <div v-if="backupScan && !backupScan.orphan_scan_complete" class="channel-notice">对象清单达到单次 5000 条扫描上限，孤儿对象统计为部分结果，请导出清单并分批核查。</div>
+            <el-table v-if="backupScan" :data="backupRows" stripe><el-table-column label="图片" width="84"><template #default="scope"><img class="backup-row-thumb" :src="`/api/admin/image/assets/${scope.row.id}/file`" alt="生图结果" /></template></el-table-column><el-table-column prop="id" label="资产 ID" min-width="170" /><el-table-column prop="job_id" label="任务 ID" min-width="170" /><el-table-column label="文件" width="130"><template #default="scope">{{ scope.row.bytes }} B · {{ scope.row.mime }}</template></el-table-column><el-table-column label="主存储" width="110"><template #default="scope"><el-tag size="small" :type="scope.row.primary_exists ? 'success' : 'danger'">{{ scope.row.primary_exists ? '存在' : '缺失' }}</el-tag></template></el-table-column><el-table-column label="备份副本" width="115"><template #default="scope"><el-tag size="small" :type="scope.row.backup_exists ? 'success' : backupScan?.backup_configured ? 'warning' : 'info'">{{ scope.row.backup_exists ? '已备份' : backupScan?.backup_configured ? '缺失' : '未配置' }}</el-tag></template></el-table-column><el-table-column label="对象操作" width="180" align="right"><template #default="scope"><el-button v-if="!scope.row.backup_exists" link type="primary" :disabled="!backupScan?.backup_configured || !scope.row.primary_exists" :loading="backupActionId === scope.row.id" @click="backupAsset(scope.row.id)">备份</el-button><el-button v-if="!scope.row.primary_exists && scope.row.backup_exists" link type="warning" :loading="backupActionId === scope.row.id" @click="restoreAsset(scope.row.id)">恢复</el-button></template></el-table-column></el-table>
+            <p v-if="backupScan" class="attempt-total">{{ backupScan.scanned_assets }} / {{ backupScan.total_assets }} 条已扫描，列表显示最新 {{ backupRows.length }} 条，完整扫描结果可导出 JSON。</p>
+            <div v-if="backupScan?.backup_orphans.length" class="backup-orphans"><h3>备份桶孤儿对象 <span>{{ backupScan.backup_orphans.length }}</span></h3><code v-for="item in backupScan.backup_orphans.slice(0, 30)" :key="item.key">{{ item.key }} · {{ item.bytes }} B</code></div>
+          </section>
+        </template>
+        <template v-else>
       <div class="image-stat-grid"><div class="image-stat-card"><span>结果对象</span><strong>{{ assetSummary.total }}</strong></div><div class="image-stat-card is-blue"><span>占用空间</span><strong>{{ (assetSummary.total_bytes / 1024 / 1024).toFixed(1) }} MB</strong></div></div>
-      <section class="admin-image-card"><div class="admin-image-card-head"><div><h2>本地结果对象</h2><p>结果文件保存在服务器 `data/images/results`，这里用于盘点文件是否存在。</p></div><el-button :icon="Refresh" :loading="loading" @click="loadAssets">重新盘点</el-button></div><el-table :data="assets" v-loading="loading" stripe><el-table-column prop="id" label="对象 ID" min-width="190" /><el-table-column prop="job_id" label="任务 ID" min-width="190" /><el-table-column prop="mime" label="格式" width="110" /><el-table-column label="尺寸" width="130"><template #default="scope">{{ scope.row.width && scope.row.height ? `${scope.row.width}×${scope.row.height}` : '—' }}</template></el-table-column><el-table-column label="大小" width="110"><template #default="scope">{{ (scope.row.bytes / 1024).toFixed(1) }} KB</template></el-table-column><el-table-column label="文件" width="100"><template #default="scope"><el-tag size="small" :type="scope.row.exists ? 'success' : 'danger'">{{ scope.row.exists ? '存在' : '缺失' }}</el-tag></template></el-table-column><el-table-column prop="created_at" label="创建时间" width="180" /></el-table></section>
+      <section class="admin-image-card media-library-card">
+        <div class="admin-image-card-head"><div><h2>结果媒体库</h2><p>支持按任务、图片 ID、提示词和用户搜索，可按页预览和批量清理。</p><el-tag size="small" effect="plain">{{ assetSummary.storage_mode === 's3' ? 'S3 兼容对象存储' : '本地文件存储' }}</el-tag></div><div class="media-library-actions"><el-button :icon="Check" :disabled="!assets.length" @click="togglePageAssetSelection">{{ assets.length && assets.every((asset) => selectedAssetIds.has(asset.id)) ? '取消选中本页' : '全选本页' }}</el-button><el-button type="danger" plain :icon="Delete" :disabled="!selectedAssetIds.size" :loading="assetDeletePending" @click="deleteSelectedAssets">删除选中 {{ selectedAssetIds.size || '' }}</el-button><el-button :icon="Download" :disabled="!assets.length" @click="exportMediaManifest">导出当前页清单</el-button><el-button :icon="Refresh" :loading="loading" @click="loadAssets">重新盘点</el-button></div></div>
+        <div class="media-search-row"><el-input v-model="assetQuery" :prefix-icon="Search" clearable placeholder="搜索图片 ID、任务、提示词或用户" @keyup.enter="searchAssets" /><el-button type="primary" @click="searchAssets">搜索</el-button></div>
+        <div v-loading="loading" class="admin-media-grid">
+          <article v-for="asset in assets" :key="asset.id" class="admin-media-item" :class="{ selected: selectedAssetIds.has(asset.id) }">
+            <button type="button" class="admin-media-preview-button" :aria-label="`预览图片 ${asset.id}`" @click="previewAsset = asset"><img v-if="asset.exists" :src="`/api/admin/image/assets/${asset.id}/file`" alt="生图结果" loading="lazy" /><span v-else class="admin-media-missing"><el-icon><Picture /></el-icon>文件缺失</span></button>
+            <span class="admin-media-meta"><strong>{{ asset.width && asset.height ? `${asset.width}×${asset.height}` : asset.mime }}</strong><small>{{ (asset.bytes / 1024).toFixed(1) }} KB</small></span>
+            <button type="button" class="admin-media-select" role="checkbox" :aria-checked="selectedAssetIds.has(asset.id)" :aria-label="`${selectedAssetIds.has(asset.id) ? '取消选择' : '选择'}图片 ${asset.id}`" @click="toggleAssetSelection(asset.id)">{{ selectedAssetIds.has(asset.id) ? '✓' : '' }}</button>
+          </article>
+          <el-empty v-if="!loading && !assets.length" description="还没有生成图片" />
+        </div>
+        <div class="job-pagination"><span>共 {{ assetSummary.total }} 个结果对象</span><el-pagination v-model:current-page="assetsPage" v-model:page-size="assetsPageSize" :page-sizes="[40, 100, 200]" :total="assetSummary.total" layout="sizes, prev, pager, next" @current-change="loadAssets" @size-change="assetsPage = 1; loadAssets()" /></div>
+      </section>
+      </template>
+      </template>
+      <template v-else>
+        <section class="admin-image-card billing-workspace" v-loading="billingLoading">
+          <div class="admin-image-card-head"><div><h2>供应商账单对账</h2><p>按上海时区自然月统计成功图片的渠道成本估算，并和人工录入账单对比。</p></div><div class="media-library-actions"><el-date-picker v-model="billingPeriod" type="month" value-format="YYYY-MM" format="YYYY 年 M 月" :clearable="false" @change="loadBilling" /><el-button :icon="Refresh" :loading="billingLoading" @click="loadBilling">刷新账单</el-button></div></div>
+          <div class="billing-summary-grid"><article><span>成功图片</span><strong>{{ billing?.image_count || 0 }}</strong></article><article v-for="item in billing?.totals_by_currency || []" :key="item.currency"><span>{{ item.currency }} 估算 / 实际</span><strong>{{ money(item.estimated_cost_cents) }} / {{ money(item.actual_cost_cents) }}</strong><small :class="item.difference_cents > 0 ? 'is-over' : item.difference_cents < 0 ? 'is-under' : ''">差额 {{ item.currency }} {{ money(item.difference_cents) }}</small></article><el-empty v-if="billing && !billing.totals_by_currency.length" description="本月还没有生成结果或账单" /></div>
+          <section class="billing-inner-panel"><div class="billing-inner-head"><div><h3>渠道成本</h3><p>估算费用按任务创建时保存的渠道单张成本计算。</p></div></div><el-table :data="billing?.channels || []" stripe><el-table-column prop="channel_name" label="渠道" min-width="180" /><el-table-column label="图片数" width="100"><template #default="scope">{{ scope.row.image_count }}</template></el-table-column><el-table-column label="币种" width="90"><template #default="scope">{{ scope.row.currency }}</template></el-table-column><el-table-column label="估算费用" width="130"><template #default="scope">{{ scope.row.currency }} {{ money(scope.row.estimated_cost_cents) }}</template></el-table-column><el-table-column label="实际账单" width="130"><template #default="scope">{{ scope.row.currency }} {{ money(scope.row.actual_cost_cents) }}</template></el-table-column><el-table-column label="差额" width="130"><template #default="scope">{{ scope.row.currency }} {{ money(scope.row.difference_cents) }}</template></el-table-column><el-table-column v-if="!billing?.channels.length" label="说明"><template #default>本月暂无渠道成本数据</template></el-table-column></el-table></section>
+          <section class="billing-inner-panel"><div class="billing-inner-head"><div><h3>录入供应商账单</h3><p>按渠道和币种记录实际账单金额，便于与估算费用逐项核对。</p></div></div><el-form label-position="top" class="billing-entry-form"><el-form-item label="渠道"><el-select v-model="billingChannelId" filterable style="width: 100%" placeholder="选择渠道"><el-option v-for="channel in summary?.channels || []" :key="channel.id" :label="channel.name" :value="channel.id" /></el-select></el-form-item><el-form-item label="账单金额"><el-input-number v-model="billingAmount" :min="0.01" :max="1000000000" :precision="2" :step="1" controls-position="right" /></el-form-item><el-form-item label="币种"><el-input v-model="billingCurrency" maxlength="3" /></el-form-item><el-form-item label="账单号 / 说明"><el-input v-model="billingReference" maxlength="240" placeholder="例如账单编号或结算说明" /></el-form-item><el-button type="primary" :loading="billingSaving" @click="addBillingEntry">保存账单</el-button></el-form></section>
+          <section class="billing-inner-panel"><div class="billing-inner-head"><div><h3>账单记录</h3><p>{{ billing?.entries.length || 0 }} 条</p></div></div><el-table :data="billing?.entries || []" stripe><el-table-column prop="created_at" label="录入时间" width="190" /><el-table-column prop="channel_name" label="渠道" min-width="160" /><el-table-column label="实收金额" width="150"><template #default="scope">{{ scope.row.currency }} {{ money(scope.row.amount_cents) }}</template></el-table-column><el-table-column prop="reference" label="账单号 / 说明" min-width="240" /><el-table-column label="操作" width="90" align="right"><template #default="scope"><el-button link type="danger" :icon="Delete" aria-label="删除账单" @click="removeBillingEntry(scope.row.id, scope.row.reference)" /></template></el-table-column><el-table-column v-if="!billing?.entries.length" label="说明"><template #default>当前月份没有录入账单</template></el-table-column></el-table></section>
+        </section>
+      </template>
     </template>
 
-    <el-dialog v-model="channelDialog" :title="editing ? '编辑生图渠道' : '新增生图渠道'" width="min(560px, 92vw)"><el-form label-position="top"><el-form-item label="渠道名称" required><el-input v-model="form.name" placeholder="例如：主生图渠道" /></el-form-item><el-form-item label="渠道类型"><el-select v-model="form.provider" style="width: 100%"><el-option label="本地 Fake（开发验收）" value="fake" /><el-option label="OpenAI-compatible" value="openai-compatible" /></el-select></el-form-item><el-form-item v-if="form.provider === 'openai-compatible'" label="Base URL" required><el-input v-model="form.base_url" placeholder="https://api.example.com/v1" /></el-form-item><el-form-item label="默认模型" required><el-input v-model="form.model" placeholder="模型名称" /></el-form-item><el-form-item v-if="form.provider === 'openai-compatible'" label="API Key"><el-input v-model="form.api_key" type="password" show-password placeholder="留空表示保持原密钥" /></el-form-item><el-form-item label="优先级"><el-input-number v-model="form.priority" :min="0" :max="10000" /></el-form-item><el-form-item label="启用"><el-switch v-model="form.enabled" /></el-form-item></el-form><template #footer><el-button @click="channelDialog = false">取消</el-button><el-button type="primary" :loading="saving" @click="saveChannel">保存</el-button></template></el-dialog>
+    <el-drawer v-model="jobDetailVisible" :with-header="false" size="min(760px, 94vw)" class="admin-job-drawer">
+      <div v-loading="jobDetailLoading" class="admin-job-detail" v-if="activeJob">
+        <header><div><div class="image-eyebrow"><el-icon><VideoPlay /></el-icon>任务运维</div><h2>{{ statusLabel(activeJob.status) }}</h2><code>{{ activeJob.id }}</code></div><el-button circle aria-label="关闭任务详情" @click="jobDetailVisible = false">×</el-button></header>
+        <div class="admin-job-detail-content">
+          <section class="admin-job-detail-section"><h3>任务信息</h3><dl class="admin-job-detail-grid"><div><dt>用户</dt><dd>{{ activeJob.username || `用户 ${activeJob.owner_id}` }}</dd></div><div><dt>模型 / 渠道</dt><dd>{{ activeJob.model }} · {{ activeJob.provider }}</dd></div><div><dt>请求张数</dt><dd>{{ activeJob.requested_images }}</dd></div><div><dt>已保存结果</dt><dd>{{ activeJob.assets.length }}</dd></div><div><dt>创建时间</dt><dd>{{ new Date(activeJob.created_at).toLocaleString() }}</dd></div><div><dt>Worker</dt><dd>{{ activeJob.worker_id || '未领取' }}</dd></div></dl></section>
+          <section class="admin-job-detail-section"><h3>输入提示词</h3><p class="admin-job-prompt">{{ activeJob.prompt }}</p><p v-if="activeJob.negative_prompt" class="admin-job-prompt-muted">负面提示词 · {{ activeJob.negative_prompt }}</p></section>
+          <section class="admin-job-detail-section"><h3>请求参数</h3><pre>{{ JSON.stringify(activeJob.params, null, 2) }}</pre></section>
+          <section v-if="activeJob.error_message" class="admin-job-detail-section"><h3>错误信息</h3><p class="admin-job-error-text">{{ activeJob.error_code }} · {{ activeJob.error_message }}</p></section>
+          <section v-if="activeJob.status === 'needs_review'" class="admin-job-detail-section review-resolution-panel">
+            <div><h3>人工核对</h3><p>提交响应不确定时任务不会自动重试。先查上游任务，再补录结果或确认上游未创建。</p></div>
+            <label>上游任务 ID<el-input v-model="reviewProviderTaskId" maxlength="200" placeholder="渠道返回的任务 ID" /></label>
+            <el-button :icon="Refresh" :loading="jobActionPending" :disabled="!reviewProviderTaskId.trim() && !activeJob.attempts?.some((attempt) => typeof attempt.provider_task_id === 'string' && attempt.provider_task_id)" @click="resumeReviewQuery">继续查询上游</el-button>
+            <label>结果图片 HTTPS 地址，每行一个<el-input v-model="reviewResultUrls" type="textarea" :rows="3" resize="vertical" :placeholder="`可填写 1 到 ${activeJob.requested_images} 个公开 HTTPS 图片地址`" /></label>
+            <label>核对说明<el-input v-model="reviewFailureReason" maxlength="300" placeholder="可选说明，确认失败时必填" /></label>
+            <div class="review-resolution-actions"><el-button type="success" plain :loading="jobActionPending" :disabled="!reviewResultUrls.trim()" @click="provideReviewResults">补录结果图片</el-button><el-button type="danger" plain :loading="jobActionPending" :disabled="!reviewFailureReason.trim()" @click="confirmReviewFailed">确认上游未创建</el-button></div>
+          </section>
+          <section v-if="activeJob.assets.length" class="admin-job-detail-section"><h3>生成结果</h3><div class="admin-job-assets"><button v-for="asset in activeJob.assets" :key="asset.id" type="button" @click="previewJobAsset(asset, activeJob)"><img :src="asset.url" alt="生成结果" /><span>{{ asset.width && asset.height ? `${asset.width}×${asset.height}` : asset.mime }}</span></button></div></section>
+          <section v-if="activeJob.attempts?.length" class="admin-job-detail-section"><h3>调用记录</h3><div v-for="attempt in activeJob.attempts" :key="String(attempt.id)" class="admin-job-attempt"><strong>第 {{ attempt.attempt_no }} 次 · {{ statusLabel(String(attempt.status)) }}</strong><span>{{ attempt.worker_id || 'Worker 未领取' }}<template v-if="attempt.provider_task_id"> · 上游 ID {{ attempt.provider_task_id }}</template><template v-if="attempt.next_poll_at"> · 下次查询 {{ new Date(String(attempt.next_poll_at)).toLocaleString() }}</template></span><p v-if="attempt.error_message">{{ attempt.error_code }} · {{ attempt.error_message }}</p></div></section>
+        </div>
+        <footer><el-button v-if="['queued', 'running', 'needs_review'].includes(activeJob.status)" type="warning" plain :loading="jobActionPending" @click="runJobAction('cancel')">取消任务</el-button><el-button v-if="['failed', 'timed_out', 'cancelled'].includes(activeJob.status)" type="primary" :loading="jobActionPending" @click="runJobAction('retry')">重试任务</el-button></footer>
+      </div>
+    </el-drawer>
+
+    <el-dialog :model-value="Boolean(previewAsset)" title="图片预览" width="min(840px, 92vw)" class="admin-media-preview" @update:model-value="(visible: boolean) => !visible && (previewAsset = null)">
+      <template v-if="previewAsset"><img :src="`/api/admin/image/assets/${previewAsset.id}/file`" alt="生图结果" /><dl><div><dt>对象 ID</dt><dd>{{ previewAsset.id }}</dd></div><div><dt>任务 ID</dt><dd>{{ previewAsset.job_id }}</dd></div><div><dt>尺寸</dt><dd>{{ previewAsset.width && previewAsset.height ? `${previewAsset.width}×${previewAsset.height}` : '—' }}</dd></div><div><dt>大小</dt><dd>{{ (previewAsset.bytes / 1024).toFixed(1) }} KB</dd></div></dl></template>
+    </el-dialog>
+
+    <el-drawer v-model="logicalDrawerVisible" :with-header="false" size="min(720px, 94vw)" class="admin-logical-drawer">
+      <div v-if="logicalEditing" class="logical-drawer-shell">
+        <header class="channel-drawer-header"><div class="channel-drawer-title"><div class="image-eyebrow"><el-icon><Setting /></el-icon>逻辑模型配置</div><h2>{{ logicalDraft.nickname || logicalDraft.id }}</h2><code>{{ logicalDraft.id }}</code></div><el-button circle aria-label="关闭逻辑模型配置" @click="logicalDrawerVisible = false">×</el-button></header>
+        <div class="logical-drawer-content">
+          <el-form label-position="top" class="logical-config-form">
+            <div class="logical-config-grid">
+              <el-form-item label="模型昵称"><el-input v-model="logicalDraft.nickname" maxlength="120" placeholder="用于工作台显示的名称" /></el-form-item>
+              <el-form-item label="模型状态"><el-switch v-model="logicalDraft.enabled" active-text="启用" inactive-text="停用" /></el-form-item>
+              <el-form-item label="设为工作台默认模型"><el-switch v-model="logicalDraft.is_default" :disabled="!logicalDraft.enabled" /></el-form-item>
+              <el-form-item label="基础积分"><el-input-number v-model="logicalDraft.base_points" :min="0" :max="1000000" controls-position="right" /></el-form-item>
+            </div>
+            <section class="logical-binding-editor"><div><h3>上游渠道绑定</h3><p>优先级数字越小越先尝试，同优先级按权重随机分配。</p></div><div v-for="binding in logicalBindings" :key="`${binding.channel_id}-${binding.upstream_model}`" class="logical-binding-row"><div><strong>{{ binding.channel_name }}</strong><code>{{ binding.upstream_model }}</code></div><el-input-number v-model="binding.priority" :min="0" :max="10000" controls-position="right" /><el-input-number v-model="binding.weight" :min="1" :max="1000" controls-position="right" /><el-switch v-model="binding.enabled" /></div><el-empty v-if="!logicalBindings.length" description="当前没有渠道绑定，请同步模型目录" /></section>
+            <section class="logical-binding-editor"><div><h3>生成能力</h3><p>能力限制会同时用于工作台控件和服务端请求校验。</p></div><div class="logical-config-grid"><el-form-item label="单次最多张数"><el-input-number v-model="logicalDraft.max_images_per_job" :min="1" :max="4" controls-position="right" /></el-form-item><el-form-item label="支持参考图"><el-switch v-model="logicalDraft.supports_reference_image" /></el-form-item><el-form-item label="支持遮罩"><el-switch v-model="logicalDraft.supports_mask" /></el-form-item><el-form-item label="允许比例"><el-input v-model="logicalDraft.sizes_text" placeholder="1:1, 16:9, 3:2" /></el-form-item><el-form-item label="允许质量"><el-input v-model="logicalDraft.qualities_text" placeholder="auto, low, medium, high" /></el-form-item><el-form-item label="允许格式"><el-input v-model="logicalDraft.formats_text" placeholder="png, jpeg, webp" /></el-form-item></div></section>
+            <el-form-item label="备用模型链"><el-select v-model="logicalDraft.fallback_chain" multiple filterable style="width: 100%" placeholder="按尝试顺序选择备用模型"><el-option v-for="model in logicalModels.filter((item) => item.id !== logicalDraft.id && item.enabled)" :key="model.id" :label="`${model.nickname} · ${model.id}`" :value="model.id" /></el-select><p class="logical-editor-help">仅在本模型所有绑定不可用时按顺序回退。不能选择自身。</p></el-form-item>
+          </el-form>
+        </div>
+        <footer class="channel-drawer-footer"><el-button @click="logicalDrawerVisible = false">取消</el-button><el-button type="primary" :loading="logicalSaving" @click="saveLogicalModel">保存逻辑模型</el-button></footer>
+      </div>
+    </el-drawer>
+
+    <el-drawer v-model="channelDrawerVisible" :with-header="false" size="min(760px, 94vw)" class="admin-channel-drawer">
+      <div class="channel-drawer-shell">
+        <header class="channel-drawer-header">
+          <div class="channel-drawer-title">
+            <div class="image-eyebrow"><el-icon><Setting /></el-icon>资源与集成</div>
+            <h2>{{ editing?.name || form.name || '新模型渠道' }}</h2>
+            <code>{{ form.base_url || '本地模拟渠道' }}</code>
+          </div>
+          <el-button circle aria-label="关闭" @click="channelDrawerVisible = false">×</el-button>
+        </header>
+        <el-tabs v-model="channelSection" class="channel-drawer-tabs">
+          <el-tab-pane label="概览" name="overview">
+            <div v-if="editing" class="channel-overview">
+              <section class="channel-overview-summary">
+                <div class="channel-name-line">
+                  <span>{{ providerLabel(editing) }}</span>
+                  <el-tag size="small" :type="editing.enabled ? 'success' : 'info'">{{ editing.enabled ? '已启用' : '已停用' }}</el-tag>
+                  <el-tag size="small" effect="plain">{{ editing.models.length }} 个模型</el-tag>
+                </div>
+                <code>{{ editing.base_url || '本地模拟渠道' }}</code>
+              </section>
+              <div class="channel-info-grid">
+                <article><span>渠道协议</span><strong>{{ providerLabel(editing) }}</strong></article>
+                <article><span>鉴权方式</span><strong>{{ editing.auth_mode === 'none' ? '无需鉴权' : editing.auth_mode === 'x-api-key' ? 'X-API-Key' : editing.auth_mode === 'custom' ? editing.auth_header : 'Bearer' }}</strong></article>
+                <article><span>默认模型</span><code>{{ editing.model }}</code></article>
+                <article><span>优先级</span><strong>{{ editing.priority }}</strong></article>
+                <article><span>API Key</span><strong>{{ editing.auth_mode === 'none' ? '无需配置' : editing.masked_api_key || '未配置' }}</strong></article>
+                <article><span>单张上游成本</span><strong>{{ editing.cost_currency }} {{ (editing.cost_per_image_cents / 100).toFixed(2) }}</strong></article>
+                <article><span>密钥更新时间</span><strong>{{ editing.api_key_updated_at ? new Date(editing.api_key_updated_at).toLocaleString() : '—' }}</strong></article>
+                <article><span>健康状态</span><strong>{{ editing.health_status }}</strong></article>
+                <article><span>连续失败</span><strong>{{ editing.consecutive_failures }}</strong></article>
+                <article><span>最近探测</span><strong>{{ editing.last_probe_at ? (editing.last_probe_ok ? '通过' : '失败') : '尚未探测' }}</strong></article>
+                <article><span>文生图路径</span><code>{{ editing.create_path || '按协议默认' }}</code></article>
+                <article><span>图生图路径</span><code>{{ editing.edit_path || '按协议默认' }}</code></article>
+                <article v-if="editing.query_path"><span>异步查询路径</span><code>{{ editing.query_path }}</code></article>
+              </div>
+              <p v-if="editing.last_probe_message" class="channel-notice">{{ editing.last_probe_message }}</p>
+              <p v-if="editing.last_error" class="channel-notice is-error">{{ editing.last_error }}</p>
+            </div>
+            <el-empty v-else description="先保存渠道配置，之后可以查看渠道状态。" />
+          </el-tab-pane>
+          <el-tab-pane label="渠道配置" name="config">
+            <el-form label-position="top" class="channel-config-form">
+              <div class="channel-form-grid">
+                <el-form-item label="渠道名称" required><el-input v-model="form.name" placeholder="例如：主生图渠道" /></el-form-item>
+                <el-form-item label="协议">
+                  <el-select :model-value="form.protocol" style="width: 100%" @update:model-value="setProtocol">
+                    <el-option v-for="protocol in protocolDefinitions" :key="protocol.id" :label="protocol.label" :value="protocol.id" />
+                    <el-option label="本地 Fake（开发验收）" value="fake" />
+                  </el-select>
+                </el-form-item>
+                <el-form-item label="优先级"><el-input-number v-model="form.priority" :min="0" :max="10000" controls-position="right" /></el-form-item>
+                <el-form-item label="单张上游成本"><el-input-number v-model="form.cost_per_image" :min="0" :max="1000000" :precision="2" :step="0.01" controls-position="right" /></el-form-item>
+                <el-form-item label="成本币种"><el-input v-model="form.cost_currency" maxlength="3" placeholder="USD" /></el-form-item>
+                <el-form-item label="Base URL" :required="form.protocol !== 'fake'" class="wide-field"><el-input v-model="form.base_url" :disabled="form.protocol === 'fake'" :placeholder="selectedProtocol.baseUrl" /></el-form-item>
+                <el-form-item label="API Key" class="wide-field"><el-input v-model="form.api_key" type="password" show-password :disabled="form.protocol === 'fake' || form.auth_mode === 'none'" :placeholder="form.auth_mode === 'none' ? '当前鉴权方式无需 API Key' : editing?.has_api_key ? `${editing.masked_api_key}，留空表示保持原密钥` : '输入 API Key'" /></el-form-item>
+                <el-form-item label="鉴权方式">
+                  <el-select v-model="form.auth_mode" style="width: 100%" :disabled="form.protocol === 'fake'">
+                    <el-option label="Authorization: Bearer" value="bearer" /><el-option label="X-API-Key" value="x-api-key" /><el-option label="自定义请求头" value="custom" /><el-option label="无需鉴权" value="none" />
+                  </el-select>
+                </el-form-item>
+                <el-form-item v-if="form.auth_mode === 'custom'" label="鉴权请求头"><el-input v-model="form.auth_header" placeholder="例如 X-Token" /></el-form-item>
+                <el-form-item v-if="form.auth_mode === 'custom' || form.auth_mode === 'bearer'" label="鉴权值前缀"><el-input v-model="form.auth_prefix" :placeholder="form.auth_mode === 'bearer' ? 'Bearer' : '例如 Token'" /></el-form-item>
+                <el-form-item label="渠道状态"><el-switch v-model="form.enabled" active-text="启用" inactive-text="停用" /></el-form-item>
+                <el-form-item label="图片模型" class="wide-field"><el-select v-model="form.model" filterable allow-create default-first-option style="width: 100%" placeholder="先拉取或填写模型名"><el-option v-for="item in modelOptions" :key="item" :label="item" :value="item" /></el-select></el-form-item>
+                <el-form-item label="上游模型目录" class="wide-field">
+                  <el-input v-model="form.models_text" type="textarea" :rows="5" resize="vertical" placeholder="一行一个模型名称" />
+                  <template #label><div class="model-list-label"><span>模型列表</span><el-button link type="primary" :loading="discoveringModels" :disabled="form.protocol === 'fake' || !form.base_url" @click="discoverModels">{{ discoveringModels ? '正在拉取…' : '拉取模型' }}</el-button></div></template>
+                </el-form-item>
+              </div>
+              <p v-if="discoveryMessage" class="channel-notice" :class="{ 'is-error': !discoveryMessage.ok }">{{ discoveryMessage.text }}</p>
+              <p class="channel-config-note">{{ selectedProtocol.description }} {{ selectedProtocol.reference }} API Key 会加密存储。</p>
+              <details class="channel-advanced-settings">
+                <summary>高级设置</summary>
+                <div class="channel-advanced-grid">
+                  <el-form-item label="文生图路径"><el-input v-model="form.create_path" :disabled="form.protocol === 'fake'" :placeholder="form.protocol === 'stable-diffusion' ? 'sdapi/v1/txt2img' : 'images/generations'" /></el-form-item>
+                  <el-form-item label="图生图路径"><el-input v-model="form.edit_path" :disabled="form.protocol === 'fake'" :placeholder="form.protocol === 'stable-diffusion' ? 'sdapi/v1/img2img' : 'images/edits'" /></el-form-item>
+                  <el-form-item v-if="form.protocol !== 'stable-diffusion'" label="异步查询路径"><el-input v-model="form.query_path" :disabled="form.protocol === 'fake'" placeholder="例如 tasks/:task_id" /></el-form-item>
+                </div>
+                <div class="model-route-editor">
+                  <div class="model-route-heading"><div><h3>模型级路由</h3><p>单个模型可覆盖渠道协议、请求格式和接口路径。</p></div><el-tag size="small" effect="plain">{{ modelRoutes.length }} 个覆盖</el-tag></div>
+                  <el-form-item label="路由模型"><el-select :model-value="routeModel" style="width: 100%" placeholder="先添加上游模型" @update:model-value="loadRouteDraft"><el-option v-for="item in modelOptions" :key="item" :label="item" :value="item" /></el-select></el-form-item>
+                  <div class="channel-route-grid">
+                    <el-form-item label="API 格式"><el-select v-model="routeDraft.api_format" style="width: 100%"><el-option label="OpenAI Images" value="openai" /><el-option label="JSON 参考图兼容格式" value="compatible" /></el-select></el-form-item>
+                    <el-form-item label="路由协议"><el-select v-model="routeDraft.protocol" clearable style="width: 100%"><el-option v-for="protocol in protocolDefinitions" :key="protocol.id" :label="protocol.label" :value="protocol.id" /></el-select></el-form-item>
+                    <el-form-item label="文生图路径"><el-input v-model="routeDraft.create_path" placeholder="沿用渠道默认值" /></el-form-item>
+                    <el-form-item label="图生图路径"><el-input v-model="routeDraft.edit_path" placeholder="沿用渠道默认值" /></el-form-item>
+                    <el-form-item label="模型查询路径"><el-input v-model="routeDraft.query_path" placeholder="例如 tasks/:task_id" /></el-form-item>
+                    <el-form-item label="结果字段"><el-input v-model="routeDraft.result_field" placeholder="data[*].url 或 data[*].b64_json" /></el-form-item>
+                  </div>
+                  <el-form-item label="请求字段模板"><el-input v-model="routeDraft.request_template" type="textarea" :rows="4" resize="vertical" placeholder="留空使用所选 API 格式默认请求" /></el-form-item>
+                  <p class="template-help">支持 model、prompt、negativePrompt、size、quality、count、outputFormat、image_urls、image_url 和 mask_url 模板变量。</p>
+                  <div class="route-editor-actions"><el-checkbox v-model="routeDraft.supports_reference_image">支持参考图</el-checkbox><div><el-button v-if="modelRoutes.some((route) => route.model === routeModel)" text type="danger" @click="clearModelRoute">清除专属路由</el-button><el-button type="primary" plain @click="saveModelRoute">保存此模型路由</el-button></div></div>
+                </div>
+              </details>
+            </el-form>
+          </el-tab-pane>
+          <el-tab-pane label="上游模型" name="models">
+            <div class="model-catalog-head">
+              <div><h3>上游模型目录</h3><p>工作台模型选择与渠道默认模型来自此目录。</p></div>
+              <el-tag effect="plain">{{ modelOptions.length }} 个模型</el-tag>
+            </div>
+            <div v-if="modelOptions.length" class="model-catalog-list">
+              <div v-for="(item, index) in modelOptions" :key="item" class="model-catalog-row">
+                <div><code>{{ item }}</code><span>图片生成</span></div>
+                <el-tag v-if="item === form.model" size="small" type="primary">默认模型</el-tag>
+                <span v-else class="model-index">模型 {{ index + 1 }}</span>
+              </div>
+            </div>
+            <el-empty v-else description="渠道模型目录为空，请先在渠道配置中添加模型。" />
+          </el-tab-pane>
+        </el-tabs>
+        <footer class="channel-drawer-footer">
+          <el-button @click="channelDrawerVisible = false">关闭</el-button>
+          <el-button v-if="channelSection !== 'config' && editing" @click="channelSection = 'config'">编辑配置</el-button>
+          <el-button v-if="editing && editing.provider === 'openai-compatible' && channelSection === 'overview'" @click="probe(editing)">测试渠道</el-button>
+          <el-button v-if="editing && editing.provider === 'openai-compatible' && channelSection === 'models'" @click="probe(editing, true)">同步上游模型</el-button>
+          <el-button v-if="channelSection === 'config'" type="primary" :loading="saving" @click="saveChannel">保存渠道</el-button>
+        </footer>
+      </div>
+    </el-drawer>
   </div>
 </template>
 
 <style scoped>
 .admin-image-page { display: flex; flex-direction: column; gap: 16px; }.admin-image-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; }.admin-image-eyebrow { display: flex; gap: 6px; align-items: center; color: var(--primary); font-size: 12px; font-weight: 600; }.admin-image-head h1 { margin: 6px 0 4px; font-size: 24px; }.admin-image-head p { margin: 0; color: var(--text-muted); font-size: 13px; }.admin-image-head-actions { display: flex; gap: 10px; }.admin-image-tabs { margin-bottom: -4px; }.image-stat-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }.image-stat-card, .admin-image-card { padding: 18px; background: #fff; border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 1px 3px rgba(16,24,40,.04); }.image-stat-card { display: grid; gap: 8px; }.image-stat-card span { color: var(--text-muted); font-size: 12px; }.image-stat-card strong { font-size: 26px; }.image-stat-card.is-blue strong { color: var(--primary); }.image-stat-card.is-green strong { color: var(--success); }.image-stat-card.is-red strong { color: var(--danger); }.admin-image-overview-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }.admin-image-card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 16px; }.admin-image-card-head h2 { margin: 0; font-size: 16px; }.admin-image-card-head p { margin: 5px 0 0; color: var(--text-muted); font-size: 12px; line-height: 1.5; }.channel-list { display: grid; gap: 10px; }.channel-row { display: flex; align-items: center; gap: 10px; padding: 11px 0; border-bottom: 1px solid var(--border); }.channel-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--success); }.channel-dot.off { background: var(--text-placeholder); }.channel-dot.warn { background: #f79009; }.channel-main { min-width: 0; flex: 1; display: grid; gap: 3px; }.channel-main strong { font-size: 13px; }.channel-main span, .channel-priority { color: var(--text-muted); font-size: 11px; }.image-ops-list { display: grid; gap: 16px; margin: 22px 0 0; padding: 0; list-style: none; }.image-ops-list li { display: flex; gap: 10px; color: var(--text-regular); font-size: 13px; line-height: 1.55; }.image-ops-list .el-icon { color: var(--primary); }.admin-image-filter { display: flex; gap: 10px; margin-bottom: 16px; }.admin-image-filter .el-input { width: min(360px, 100%); }.admin-image-filter .el-select { width: 130px; }.attempt-total { margin: 12px 0 0; color: var(--text-muted); font-size: 12px; }
+.channel-management { padding: 0; overflow: hidden; }
+.channel-management .admin-image-card-head { margin: 0; padding: 18px 20px; }
+.channel-toolbar { display: grid; grid-template-columns: minmax(220px, 1fr) 150px; gap: 8px; padding: 12px 16px; background: var(--surface-subtle); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+.channel-name-cell, .channel-model-cell { display: grid; min-width: 0; gap: 4px; }
+.channel-name-line { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.channel-name-line strong { font-size: 13px; }
+.channel-name-cell code, .channel-model-cell code { overflow: hidden; color: var(--text-muted); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.channel-model-cell span { color: var(--text-muted); font-size: 10px; }
+.channel-drawer-shell { display: flex; height: 100%; min-height: 0; flex-direction: column; }
+:deep(.admin-channel-drawer .el-drawer__body) { padding: 0; }
+.channel-drawer-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 22px 24px 18px; border-bottom: 1px solid var(--border); }
+.channel-drawer-title h2 { margin: 8px 0 4px; color: var(--text-strong); font-size: 20px; font-weight: 650; }
+.channel-drawer-title code { color: var(--text-muted); font-size: 11px; overflow-wrap: anywhere; }
+.image-eyebrow { display: flex; align-items: center; gap: 6px; color: var(--primary); font-size: 11px; font-weight: 600; }
+.channel-drawer-tabs { display: flex; min-height: 0; flex: 1; flex-direction: column; padding: 0 24px; }
+:deep(.channel-drawer-tabs .el-tabs__content) { min-height: 0; flex: 1; overflow: auto; }
+:deep(.channel-drawer-tabs .el-tab-pane) { padding: 20px 0; }
+.channel-drawer-footer { display: flex; justify-content: flex-end; gap: 8px; padding: 14px 24px; border-top: 1px solid var(--border); background: #fff; }
+.channel-overview { display: grid; gap: 14px; }
+.channel-overview-summary { display: grid; gap: 12px; padding: 16px; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 10px; }
+.channel-overview-summary > code { color: var(--text-muted); font-size: 11px; overflow-wrap: anywhere; }
+.channel-info-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.channel-info-grid article { display: grid; min-width: 0; gap: 5px; padding: 12px; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 8px; }
+.channel-info-grid article span { color: var(--text-muted); font-size: 10px; }
+.channel-info-grid article strong, .channel-info-grid article code { overflow-wrap: anywhere; color: var(--text-strong); font-size: 12px; }
+.channel-config-form { max-width: 680px; margin: 0 auto; }
+.channel-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 14px; }
+.wide-field { grid-column: 1 / -1; }
+.channel-config-note, .channel-notice { padding: 10px 12px; color: var(--text-muted); background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 8px; font-size: 11px; line-height: 1.6; }
+.channel-notice.is-error { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 35%, var(--border)); }
+.channel-workspace-tabs { margin-top: -6px; }
+.image-stat-card.is-amber { background: linear-gradient(135deg, #fff9ed, #fff); border-color: #f3d39a; }
+.image-stat-card.is-amber span { color: #95600e; }
+.job-queue-card { padding: 0; overflow: hidden; }
+.attempts-card { padding: 0; overflow: hidden; }
+.attempts-card .admin-image-filter { margin: 0; padding: 14px 16px; border-bottom: 1px solid var(--border); }
+.attempt-thumbnail { width: 48px; height: 48px; overflow: hidden; padding: 0; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 6px; cursor: zoom-in; }
+.attempt-thumbnail img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.job-queue-card .admin-image-filter { margin: 0; padding: 14px 16px; border-bottom: 1px solid var(--border); }
+.job-status-counts { display: flex; gap: 6px; overflow-x: auto; padding: 12px 16px; border-bottom: 1px solid var(--border); }
+.job-status-counts button { display: flex; flex: 0 0 auto; align-items: center; gap: 7px; padding: 7px 10px; color: var(--text-muted); background: #fff; border: 1px solid var(--border); border-radius: 8px; cursor: pointer; font: inherit; font-size: 11px; }
+.job-status-counts button.active { color: var(--primary); background: color-mix(in srgb, var(--primary) 7%, white); border-color: color-mix(in srgb, var(--primary) 42%, var(--border)); }
+.job-status-counts strong { color: var(--text-strong); font-size: 12px; }
+.admin-job-primary { display: grid; min-width: 0; gap: 4px; }
+.admin-job-primary strong { overflow: hidden; color: var(--text-strong); font-size: 12px; font-weight: 550; text-overflow: ellipsis; white-space: nowrap; }
+.admin-job-primary code, .admin-job-primary span { overflow: hidden; color: var(--text-muted); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+.admin-job-error { color: var(--danger) !important; }
+.job-pagination { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 16px; color: var(--text-muted); font-size: 11px; }
+.admin-job-detail { display: flex; height: 100%; min-height: 0; flex-direction: column; }
+.admin-job-detail > header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 22px 24px 18px; border-bottom: 1px solid var(--border); }
+.admin-job-detail > header h2 { margin: 7px 0 4px; color: var(--text-strong); font-size: 19px; }
+.admin-job-detail > header code { color: var(--text-muted); font-size: 11px; }
+.admin-job-detail-content { min-height: 0; flex: 1; overflow: auto; padding: 20px 24px; }
+.admin-job-detail-section { display: grid; gap: 10px; margin-bottom: 20px; }
+.review-resolution-panel { padding: 14px; background: #fffaf0; border: 1px solid #f3d69a; border-radius: 10px; }
+.review-resolution-panel > div:first-child p { margin: 4px 0 0; color: #775a24; font-size: 11px; line-height: 1.5; }
+.review-resolution-panel label { display: grid; gap: 6px; color: var(--text-regular); font-size: 11px; font-weight: 550; }
+.review-resolution-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.admin-job-detail-section h3 { margin: 0; color: var(--text-strong); font-size: 13px; }
+.admin-job-detail-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 0; }
+.admin-job-detail-grid div { display: grid; gap: 5px; min-width: 0; padding: 10px; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 8px; }
+.admin-job-detail-grid dt { color: var(--text-muted); font-size: 10px; }
+.admin-job-detail-grid dd { overflow-wrap: anywhere; margin: 0; color: var(--text-strong); font-size: 11px; }
+.admin-job-prompt, .admin-job-prompt-muted, .admin-job-error-text { margin: 0; color: var(--text-regular); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.admin-job-prompt-muted, .admin-job-error-text { color: var(--text-muted); }
+.admin-job-detail-section pre { max-height: 260px; overflow: auto; margin: 0; padding: 12px; color: var(--text-regular); background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 8px; font-size: 10px; }
+.admin-job-assets { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.admin-job-assets button { overflow: hidden; padding: 0; background: #fff; border: 1px solid var(--border); border-radius: 8px; cursor: pointer; }
+.admin-job-assets img { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; }
+.admin-job-assets span { display: block; padding: 6px; color: var(--text-muted); font-size: 10px; }
+.admin-job-attempt { display: grid; gap: 4px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; }
+.admin-job-attempt strong { color: var(--text-strong); font-size: 11px; }
+.admin-job-attempt span, .admin-job-attempt p { margin: 0; color: var(--text-muted); font-size: 10px; overflow-wrap: anywhere; }
+.admin-job-detail > footer { display: flex; justify-content: flex-end; gap: 8px; padding: 14px 24px; border-top: 1px solid var(--border); }
+.media-library-card { padding: 0; overflow: hidden; }
+.media-library-card .admin-image-card-head { margin: 0; padding: 18px 20px; }
+.admin-media-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; padding: 16px; }
+.media-search-row { display: flex; gap: 8px; padding: 12px 16px 0; }
+.media-search-row .el-input { max-width: 420px; }
+.admin-media-item { position: relative; min-width: 0; overflow: hidden; aspect-ratio: 1; background: #fff; border: 1px solid var(--border); border-radius: 10px; }
+.admin-media-item.selected { border-color: var(--primary); box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 22%, transparent); }
+.admin-media-preview-button { display: block; width: 100%; height: 100%; padding: 0; background: var(--surface-subtle); border: 0; cursor: zoom-in; }
+.admin-media-preview-button > img { display: block; width: 100%; height: 100%; object-fit: cover; transition: transform .2s; }
+.admin-media-preview-button:hover > img { transform: scale(1.04); }
+.admin-media-meta { position: absolute; right: 0; bottom: 0; left: 0; display: grid; gap: 2px; padding: 16px 8px 7px; color: #fff; background: linear-gradient(transparent, rgba(0,0,0,.7)); text-align: left; }
+.admin-media-meta strong { font-size: 10px; font-weight: 500; }
+.admin-media-meta small { font-size: 9px; opacity: .85; }
+.admin-media-select { position: absolute; top: 7px; right: 7px; display: grid; width: 24px; height: 24px; place-items: center; color: var(--text-muted); background: rgba(255,255,255,.92); border: 1px solid rgba(16,24,40,.18); border-radius: 6px; cursor: pointer; }
+.admin-media-item.selected .admin-media-select { color: #fff; background: var(--primary); border-color: var(--primary); }
+.admin-media-missing { display: grid; height: 100%; place-content: center; justify-items: center; gap: 8px; color: var(--danger); font-size: 11px; }
+.admin-media-grid :deep(.el-empty) { grid-column: 1 / -1; }
+.admin-media-preview img { display: block; max-width: 100%; max-height: 58vh; margin: 0 auto; object-fit: contain; }
+.admin-media-preview dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 16px 0 0; }
+.admin-media-preview dl div { min-width: 0; padding: 8px; background: var(--surface-subtle); border-radius: 6px; }
+.admin-media-preview dt { color: var(--text-muted); font-size: 10px; }
+.admin-media-preview dd { overflow-wrap: anywhere; margin: 4px 0 0; color: var(--text-strong); font-size: 10px; }
+.admin-media-preview :deep(.el-dialog__body) { padding: 12px 20px 20px; }
+.billing-workspace { display: grid; gap: 16px; padding: 0 0 18px; overflow: hidden; }
+.billing-workspace > .admin-image-card-head { margin: 0; padding: 18px 20px 0; }
+.billing-workspace > .admin-image-card-head .el-date-editor { width: 170px; }
+.billing-summary-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; padding: 0 18px; }
+.billing-summary-grid article { display: grid; gap: 6px; padding: 14px; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 9px; }
+.billing-summary-grid article span, .billing-summary-grid article small { color: var(--text-muted); font-size: 10px; }
+.billing-summary-grid article strong { color: var(--text-strong); font-size: 16px; }
+.billing-summary-grid article small.is-over { color: var(--danger); }
+.billing-summary-grid article small.is-under { color: var(--success, #16803c); }
+.billing-summary-grid :deep(.el-empty) { grid-column: 1 / -1; }
+.billing-inner-panel { margin: 0 18px; border: 1px solid var(--border); border-radius: 9px; overflow: hidden; }
+.billing-inner-head { padding: 12px 14px; border-bottom: 1px solid var(--border); background: var(--surface-subtle); }
+.billing-inner-head h3 { margin: 0; color: var(--text-strong); font-size: 13px; }
+.billing-inner-head p { margin: 4px 0 0; color: var(--text-muted); font-size: 10px; }
+.billing-entry-form { display: grid; grid-template-columns: minmax(160px, 1fr) 160px 100px minmax(180px, 1.4fr) auto; align-items: end; gap: 12px; padding: 14px; }
+.billing-entry-form :deep(.el-form-item) { margin: 0; }
+.billing-entry-form :deep(.el-input-number) { width: 100%; }
+.billing-entry-form > .el-button { margin-bottom: 0; }
+.storage-config-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
+.storage-config-card { display: grid; align-content: start; gap: 14px; }
+.storage-governance-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; margin-top: 14px; }
+.storage-governance-card { display: grid; align-content: start; gap: 12px; }
+.storage-governance-copy { margin: 0; color: var(--text-muted); font-size: 12px; line-height: 1.55; }
+.storage-governance-error { margin: 0; color: var(--danger); font-size: 12px; overflow-wrap: anywhere; }
+.storage-governance-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; }
+.storage-lifecycle-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.storage-lifecycle-controls .el-input-number { width: 112px; }
+.storage-config-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.storage-config-heading h2 { margin: 5px 0 0; color: var(--text-strong); font-size: 15px; }
+.storage-config-list { display: grid; gap: 0; margin: 0; }
+.storage-config-list > div { display: grid; grid-template-columns: 100px minmax(0, 1fr); gap: 10px; padding: 9px 0; border-top: 1px solid var(--border); }
+.storage-config-list dt { color: var(--text-muted); font-size: 10px; }
+.storage-config-list dd { min-width: 0; margin: 0; color: var(--text-regular); font-size: 10px; overflow-wrap: anywhere; }
+.storage-config-list code { color: var(--text-strong); }
+.backup-scan-panel { padding: 0 0 16px; overflow: hidden; }
+.backup-scan-panel .admin-image-card-head { margin: 0; padding: 18px 20px; }
+.backup-stat-grid { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); padding: 0 16px 14px; }
+.backup-stat-grid .image-stat-card { min-height: 78px; }
+.backup-scan-panel > .channel-notice { margin: 0 16px 12px; }
+.backup-scan-panel > .el-table { margin-top: 8px; }
+.backup-row-thumb { display: block; width: 52px; height: 52px; object-fit: cover; border-radius: 6px; }
+.backup-orphans { display: grid; gap: 7px; margin: 14px 16px 0; padding: 12px; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 8px; }
+.backup-orphans h3 { display: flex; justify-content: space-between; margin: 0; color: var(--text-strong); font-size: 12px; }
+.backup-orphans code { overflow: hidden; color: var(--text-muted); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+.points-admin-grid { grid-template-columns: minmax(0, 1.2fr) minmax(280px, .8fr); align-items: start; }
+.points-rule-card, .points-grant-card { display: grid; align-content: start; }
+.points-rule-form, .points-grant-form { padding: 0 18px 18px; }
+.points-multiplier-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 12px; }
+.points-total-balance { color: var(--primary); font-size: 18px; }
+.points-ledger-card { padding: 0; overflow: hidden; }
+.points-ledger-card .admin-image-card-head { margin: 0; padding: 16px 20px; }
+@media (max-width: 900px) { .points-admin-grid { grid-template-columns: 1fr; } }
+@media (max-width: 760px) { .billing-entry-form { grid-template-columns: 1fr 1fr; }.billing-entry-form > .el-button { grid-column: 1 / -1; }.billing-workspace > .admin-image-card-head { align-items: flex-start; flex-direction: column; }.billing-workspace > .admin-image-card-head > .media-library-actions { width: 100%; justify-content: flex-start; } }
+.protocol-center-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.protocol-card { display: flex; min-width: 0; flex-direction: column; gap: 12px; }
+.protocol-card header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.protocol-card h2, .model-route-heading h3 { margin: 4px 0 0; color: var(--text-strong); font-size: 15px; }
+.protocol-card-kicker { color: var(--primary); font-size: 10px; font-weight: 650; letter-spacing: .04em; }
+.protocol-card > p { margin: 0; color: var(--text-regular); font-size: 12px; line-height: 1.55; }
+.protocol-card dl { display: grid; gap: 8px; margin: 0; }
+.protocol-card dl > div { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 10px; padding-top: 8px; border-top: 1px solid var(--border); }
+.protocol-card dt { color: var(--text-muted); font-size: 11px; }
+.protocol-card dd { min-width: 0; margin: 0; color: var(--text-regular); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+.protocol-card dd code, .logical-models-card code { color: var(--text-strong); font-size: 11px; }
+.protocol-card .el-button { align-self: flex-start; margin-top: auto; }
+.logical-models-card { padding: 0; overflow: hidden; }
+.logical-models-card .admin-image-card-head { margin: 0; padding: 18px 20px; }
+.logical-channel-list { display: flex; flex-wrap: wrap; gap: 5px; }
+.logical-capability-summary, .logical-editor-help { color: var(--text-muted); font-size: 10px; line-height: 1.5; }
+.logical-drawer-shell { display: flex; height: 100%; min-height: 0; flex-direction: column; }
+.logical-drawer-content { min-height: 0; flex: 1; overflow: auto; padding: 20px 24px; }
+.logical-config-form { display: grid; gap: 18px; }
+.logical-config-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 14px; }
+.logical-binding-editor { display: grid; gap: 10px; padding: 14px; border: 1px solid var(--border); border-radius: 9px; background: color-mix(in srgb, var(--surface-subtle) 55%, #fff); }
+.logical-binding-editor h3 { margin: 0; color: var(--text-strong); font-size: 13px; }
+.logical-binding-editor p { margin: 4px 0 0; color: var(--text-muted); font-size: 10px; }
+.logical-binding-row { display: grid; grid-template-columns: minmax(0, 1fr) 100px 100px 50px; align-items: center; gap: 8px; padding-top: 10px; border-top: 1px solid var(--border); }
+.logical-binding-row > div { display: grid; min-width: 0; gap: 4px; }
+.logical-binding-row strong { overflow: hidden; color: var(--text-strong); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.logical-binding-row code { color: var(--text-muted); font-size: 10px; }
+.logical-editor-help { margin: 4px 0 0; }
+.channel-advanced-settings { margin-top: 14px; padding: 0 14px; border: 1px solid var(--border); border-radius: 9px; background: color-mix(in srgb, var(--surface-subtle) 55%, #fff); }
+.channel-advanced-settings > summary { padding: 13px 0; color: var(--text-strong); font-size: 12px; font-weight: 600; cursor: pointer; }
+.channel-advanced-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+.model-route-editor { display: grid; gap: 12px; margin: 4px 0 14px; padding: 14px; border: 1px solid var(--border); border-radius: 9px; background: #fff; }
+.model-route-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.model-route-heading h3 { margin: 0; font-size: 13px; }
+.model-route-heading p, .template-help { margin: 4px 0 0; color: var(--text-muted); font-size: 11px; line-height: 1.5; }
+.channel-route-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 12px; }
+.template-help { margin-top: -8px; }
+.route-editor-actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.route-editor-actions > div { display: flex; align-items: center; gap: 4px; }
+.model-list-label { display: flex; width: 100%; align-items: center; justify-content: space-between; gap: 8px; }
+.model-catalog-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 14px; padding: 14px; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 9px; }
+.model-catalog-head h3 { margin: 0; color: var(--text-strong); font-size: 13px; }
+.model-catalog-head p { margin: 4px 0 0; color: var(--text-muted); font-size: 11px; }
+.model-catalog-list { border: 1px solid var(--border); border-radius: 9px; overflow: hidden; }
+.model-catalog-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border-bottom: 1px solid var(--border); }
+.model-catalog-row:last-child { border-bottom: 0; }
+.model-catalog-row > div { display: grid; min-width: 0; gap: 4px; }
+.model-catalog-row code { overflow-wrap: anywhere; color: var(--text-strong); font-size: 11px; }
+.model-catalog-row span, .model-index { color: var(--text-muted); font-size: 10px; }
 @media (max-width: 850px) { .image-stat-grid { grid-template-columns: repeat(2, 1fr); }.admin-image-overview-grid { grid-template-columns: 1fr; }.admin-image-head { flex-direction: column; }.admin-image-head-actions { align-self: stretch; }.admin-image-filter { flex-wrap: wrap; }.admin-image-filter .el-input { width: 100%; } }
+@media (max-width: 620px) { .channel-toolbar { grid-template-columns: 1fr; }.channel-form-grid, .channel-info-grid, .logical-config-grid { grid-template-columns: 1fr; }.wide-field { grid-column: auto; }.channel-drawer-header, .channel-drawer-tabs, .logical-drawer-content { padding-right: 16px; padding-left: 16px; }.channel-drawer-footer { padding-right: 16px; padding-left: 16px; }.logical-binding-row { grid-template-columns: minmax(0, 1fr) 80px 80px 40px; gap: 5px; } }
+@media (max-width: 720px) { .protocol-center-grid, .channel-advanced-grid, .channel-route-grid { grid-template-columns: 1fr; }.route-editor-actions { align-items: flex-start; flex-direction: column; }.route-editor-actions > div { width: 100%; justify-content: flex-end; } }
 </style>

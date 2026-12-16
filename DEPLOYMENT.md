@@ -86,6 +86,10 @@ docker compose --env-file .env.docker --profile internal-db up -d --build
 图片存储默认仍是挂载的 `data/images`。需要 MinIO 或 R2 时，在 `.env.docker` 中设置
 `IMAGE_STORAGE_MODE=s3`、`IMAGE_S3_ENDPOINT`、`IMAGE_S3_BUCKET`、`IMAGE_S3_ACCESS_KEY`
 和 `IMAGE_S3_SECRET_KEY`。本地 MinIO 可用 `--profile internal-storage` 启动。
+后台「数据备份」工作区要扫描、复制和恢复结果对象，另配置独立的
+`IMAGE_S3_BACKUP_ENDPOINT / REGION / BUCKET / ACCESS_KEY / SECRET_KEY`。隔离演练使用
+独立的 `IMAGE_S3_RESTORE_ENDPOINT / REGION / BUCKET / ACCESS_KEY / SECRET_KEY`。
+恢复桶只用于短暂写入 SHA-256 演练对象，演练后会清理临时对象。不要把恢复桶配置为生产主桶。
 
 ## 5. 验证部署
 

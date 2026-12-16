@@ -208,17 +208,104 @@ class ImageChannel(Base):
     provider: Mapped[str] = mapped_column(String(32), default="fake", server_default="fake")
     base_url: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
     model: Mapped[str] = mapped_column(String(200), default="temu-box-demo", server_default="temu-box-demo")
+    models_json: Mapped[str] = mapped_column(Text, default="[]", server_default="[]")
+    protocol: Mapped[str] = mapped_column(String(24), default="openai", server_default="openai")
+    auth_mode: Mapped[str] = mapped_column(String(24), default="bearer", server_default="bearer")
+    auth_header: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    auth_prefix: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    create_path: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    edit_path: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    query_path: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    model_routes_json: Mapped[str] = mapped_column(Text, default="[]", server_default="[]")
     api_key_ciphertext: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    api_key_updated_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    cost_per_image_cents: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    cost_currency: Mapped[str] = mapped_column(String(3), default="USD", server_default="USD")
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default=sa_true(), nullable=False)
     priority: Mapped[int] = mapped_column(Integer, default=100, server_default="100")
     health_status: Mapped[str] = mapped_column(String(20), default="healthy", server_default="healthy")
     consecutive_failures: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    cooldown_until: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
     last_error: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     last_probe_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     last_probe_ok: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
     last_probe_message: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class ImageLogicalModel(Base):
+    """站内逻辑模型及其可用上游绑定。主键沿用模型名，兼容旧客户端。"""
+
+    __tablename__ = "image_logical_models"
+
+    id: Mapped[str] = mapped_column(String(200), primary_key=True)
+    nickname: Mapped[str] = mapped_column(String(120), default="", server_default="")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default=sa_true(), nullable=False)
+    is_default: Mapped[bool] = mapped_column(Boolean, default=False, server_default=sa_false(), nullable=False)
+    bindings_json: Mapped[str] = mapped_column(Text, default="[]", server_default="[]")
+    capabilities_json: Mapped[str] = mapped_column(Text, default="{}", server_default="{}")
+    fallback_chain_json: Mapped[str] = mapped_column(Text, default="[]", server_default="[]")
+    base_points: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class ImageBillingEntry(Base):
+    """管理员人工录入的生图供应商月账单。"""
+
+    __tablename__ = "image_billing_entries"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    period: Mapped[str] = mapped_column(String(7), nullable=False, index=True)
+    channel_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    channel_name: Mapped[str] = mapped_column(String(120), default="", server_default="")
+    currency: Mapped[str] = mapped_column(String(3), nullable=False, default="USD", server_default="USD")
+    amount_cents: Mapped[int] = mapped_column(Integer, nullable=False)
+    reference: Mapped[str] = mapped_column(String(240), default="", server_default="")
+    created_by: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
+
+
+class ImagePointsRule(Base):
+    """生图积分开关、默认积分与画质倍率。"""
+
+    __tablename__ = "image_points_rules"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=sa_false(), nullable=False)
+    default_base_points: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    quality_multipliers_json: Mapped[str] = mapped_column(Text, default='{"auto":100,"low":50,"medium":100,"high":200}', server_default='{"auto":100,"low":50,"medium":100,"high":200}')
+    updated_by: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class ImagePointAccount(Base):
+    """用户生图积分余额。"""
+
+    __tablename__ = "image_point_accounts"
+
+    owner_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    balance: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class ImagePointTransaction(Base):
+    """生图积分的预扣、退款和人工赠送账本。"""
+
+    __tablename__ = "image_point_transactions"
+    __table_args__ = (UniqueConstraint("transaction_key", name="uq_image_point_transaction_key"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    transaction_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    job_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    kind: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
+    delta: Mapped[int] = mapped_column(Integer, nullable=False)
+    balance_after: Mapped[int] = mapped_column(Integer, nullable=False)
+    note: Mapped[str] = mapped_column(String(300), default="", server_default="")
+    created_by: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
 
 
 class ImagePreset(Base):
@@ -255,6 +342,7 @@ class ImageJob(Base):
     params_json: Mapped[str] = mapped_column(Text, default="{}", server_default="{}")
     provider: Mapped[str] = mapped_column(String(32), default="fake", server_default="fake")
     channel_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    logical_model_id: Mapped[Optional[str]] = mapped_column(String(200), nullable=True, index=True)
     model: Mapped[str] = mapped_column(String(200), default="temu-box-demo", server_default="temu-box-demo")
     requested_images: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     progress: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
@@ -306,6 +394,26 @@ class ImageUpload(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
 
 
+class ImageMaterial(Base):
+    """用户的持久化生图素材，生成结果会复制到独立对象。"""
+
+    __tablename__ = "image_materials"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    storage_key: Mapped[str] = mapped_column(String(1024), unique=True)
+    source_asset_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    source_job_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    mime: Mapped[str] = mapped_column(String(64), default="image/png", server_default="image/png")
+    bytes: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    width: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    height: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    filename: Mapped[str] = mapped_column(String(255), default="material.png", server_default="material.png")
+    last_used_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
+
+
 class ImageJobAttempt(Base):
     """一次真实上游调用的不可覆盖记录。"""
 
@@ -320,6 +428,7 @@ class ImageJobAttempt(Base):
     channel_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
     model: Mapped[str] = mapped_column(String(200), nullable=False)
     provider_task_id: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    next_poll_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
     worker_id: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     request_fingerprint: Mapped[str] = mapped_column(String(128), default="", server_default="")
     last_upstream_status: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
@@ -697,6 +806,14 @@ def _ensure_category_schema() -> None:
                 connection.execute(text(f"ALTER TABLE companies ADD COLUMN {name} {ddl}"))
         _unset_non_anchor_business_profiles(connection)
         if not inspector.has_table("categories"):
+            return
+        category_columns = {column["name"] for column in inspector.get_columns("categories")}
+        required_category_columns = {"company_id", "template_type", "is_default", "inventory_category"}
+        if not required_category_columns.issubset(category_columns):
+            logger.warning(
+                "跳过不完整的历史 categories 表迁移；缺少列：%s",
+                ", ".join(sorted(required_category_columns - category_columns)),
+            )
             return
         # 旧表档案留存，避免本地测试/升级迁移折叠时丢掉非默认业务配置。
         if not inspector.has_table("legacy_business_categories_20261210"):

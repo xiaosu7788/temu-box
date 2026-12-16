@@ -337,7 +337,7 @@ onBeforeUnmount(() => {
           </el-dropdown>
         </div>
       </header>
-      <main class="page-content" :class="{ 'page-content--fixed': fixedDataPage, 'page-content--inventory': inventoryPage }">
+      <main class="page-content" :class="{ 'page-content--fixed': fixedDataPage, 'page-content--inventory': inventoryPage, 'page-content--image': route.path === '/image' }">
         <!-- 页面本身按权限渲染，不再整页替换（无权限的地址由路由守卫处理） -->
         <router-view />
       </main>

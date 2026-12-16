@@ -67,14 +67,70 @@ export interface ImageChannel {
   id: string
   name: string
   provider: 'fake' | 'openai-compatible'
+  protocol: 'openai' | 'sub2api' | 'stable-diffusion' | 'compatible'
+  auth_mode: 'bearer' | 'x-api-key' | 'custom' | 'none'
+  auth_header: string
+  auth_prefix: string
+  create_path: string
+  edit_path: string
+  query_path: string
+  model_routes: Array<{
+    model: string
+    api_format: 'openai' | 'compatible'
+    protocol: ImageChannel['protocol'] | null
+    create_path: string | null
+    edit_path: string | null
+    query_path: string | null
+    result_field: string
+    request_template: string
+    supports_reference_image: boolean
+    stream_previews: boolean
+  }>
   base_url: string
   model: string
+  models: string[]
   enabled: boolean
   priority: number
   health_status: string
   consecutive_failures: number
+  cooldown_until?: string | null
   last_error: string
+  last_probe_at: string | null
+  last_probe_ok: boolean | null
+  last_probe_message: string
   has_api_key: boolean
+  masked_api_key: string
+  api_key_updated_at: string | null
+  cost_per_image_cents: number
+  cost_currency: string
+}
+
+export interface ImageLogicalModel {
+  id: string
+  model: string
+  nickname: string
+  enabled: boolean
+  is_default: boolean
+  capabilities: {
+    supports_reference_image?: boolean
+    supports_mask?: boolean
+    max_images_per_job?: number
+    sizes?: string[]
+    qualities?: string[]
+    output_formats?: string[]
+  }
+  fallback_chain: string[]
+  base_points: number
+  bindings: Array<{
+    channel_id: string
+    channel_name: string
+    upstream_model: string
+    priority: number
+    weight: number
+    enabled: boolean
+    channel_enabled: boolean
+    health_status: string
+  }>
 }
 
 export interface ImageJobAsset {
@@ -110,6 +166,13 @@ export interface ImageJob {
   finished_at: string | null
   outputs: Array<{ request_index: number; status: 'pending' | 'succeeded' | 'failed' | 'cancelled'; asset_id: string | null; error_message: string | null }>
   assets: ImageJobAsset[]
+  logical_model_id?: string | null
+  owner_id?: number
+  username?: string
+  worker_id?: string | null
+  lease_until?: string | null
+  latest_attempt?: Record<string, unknown> | null
+  attempts?: Array<Record<string, unknown>>
 }
 
 export async function getImageAvailability() {
@@ -124,6 +187,8 @@ export interface ImageUsage {
   active_limit: number
   storage_bytes: number
   storage_limit_bytes: number
+  points_balance: number
+  points_enabled: boolean
 }
 
 export async function getImageUsage() {
@@ -155,6 +220,47 @@ export interface ImagePresetPayload {
   quality: string
   output_format: string
   count: number
+}
+
+export interface ImageMaterial {
+  id: string
+  source_asset_id: string | null
+  source_job_id: string | null
+  url: string
+  mime: string
+  bytes: number
+  width: number | null
+  height: number | null
+  filename: string
+  last_used_at: string | null
+  created_at: string | null
+}
+
+export async function getImageMaterials(sort: 'recent' | 'used' = 'recent') {
+  const { data } = await http.get<{ items: ImageMaterial[]; total: number; total_bytes: number; limit: number }>('/image-materials', { params: { sort } })
+  return data
+}
+
+export async function uploadImageMaterial(file: File) {
+  const form = new FormData()
+  form.append('file', file)
+  const { data } = await uploadHttp.post<ImageMaterial>('/image-materials/upload', form)
+  return data
+}
+
+export async function saveImageAssetsAsMaterials(assetIds: string[]) {
+  const { data } = await http.post<{ items: ImageMaterial[]; saved: number }>('/image-materials/from-assets', { asset_ids: assetIds })
+  return data
+}
+
+export async function markImageMaterialsUsed(materialIds: string[]) {
+  const { data } = await http.post<{ used: number }>('/image-materials/use', { material_ids: materialIds })
+  return data
+}
+
+export async function deleteImageMaterials(materialIds: string[]) {
+  const { data } = await http.delete<{ deleted: number }>('/image-materials', { data: { material_ids: materialIds } })
+  return data
 }
 
 export async function getImagePresets() {
@@ -248,8 +354,75 @@ export async function getAdminImageSummary() {
   return data as { total: number; counts: Record<string, number>; channels: ImageChannel[]; availability: Record<string, unknown> }
 }
 
-export async function getAdminImageJobs(params: { query?: string; status?: string; limit?: number } = {}) {
-  const { data } = await http.get<{ items: ImageJob[]; total: number }>('/admin/image/jobs', { params })
+export interface ImagePointsOverview {
+  rule: { enabled: boolean; default_base_points: number; quality_multipliers: Record<'auto' | 'low' | 'medium' | 'high', number>; updated_by: number | null; updated_at: string | null }
+  total_balance: number
+  accounts: Array<{ owner_id: number; username: string; balance: number }>
+  entries: Array<{ id: string; owner_id: number; username: string; job_id: string | null; kind: string; delta: number; balance_after: number; note: string; created_by: number | null; created_at: string | null }>
+}
+
+export async function getAdminImagePoints() {
+  const { data } = await http.get<ImagePointsOverview>('/admin/image/points')
+  return data
+}
+
+export async function updateAdminImagePointsRule(payload: Omit<ImagePointsOverview['rule'], 'updated_by' | 'updated_at'>) {
+  const { data } = await http.put<ImagePointsOverview['rule']>('/admin/image/points/rule', payload)
+  return data
+}
+
+export async function grantAdminImagePoints(payload: { owner_id: number; amount: number; note: string; request_key: string }) {
+  const { data } = await http.post<{ owner_id: number; balance: number; delta: number; transaction_id: string }>('/admin/image/points/grant', payload)
+  return data
+}
+
+export async function getAdminImageLogicalModels() {
+  const { data } = await http.get<{ items: ImageLogicalModel[] }>('/admin/image/logical-models')
+  return data.items
+}
+
+export async function syncAdminImageLogicalModels() {
+  const { data } = await http.post<{ items: ImageLogicalModel[] }>('/admin/image/logical-models/sync')
+  return data.items
+}
+
+export async function saveAdminImageLogicalModel(payload: ImageLogicalModel) {
+  const { data } = await http.put<ImageLogicalModel>('/admin/image/logical-models', payload)
+  return data
+}
+
+export async function getAdminImageJobs(params: { query?: string; status?: string; page?: number; page_size?: number } = {}) {
+  const { data } = await http.get<{ items: ImageJob[]; total: number; counts: Record<string, number>; page: number; page_size: number; pages: number }>('/admin/image/jobs', { params })
+  return data
+}
+
+export async function getAdminImageJob(id: string) {
+  const { data } = await http.get<{ job: ImageJob }>(`/admin/image/jobs/${encodeURIComponent(id)}`)
+  return data.job
+}
+
+export async function cancelAdminImageJob(id: string) {
+  const { data } = await http.post<{ job: ImageJob }>(`/admin/image/jobs/${encodeURIComponent(id)}/cancel`)
+  return data.job
+}
+
+export async function retryAdminImageJob(id: string) {
+  const { data } = await http.post<{ job: ImageJob }>(`/admin/image/jobs/${encodeURIComponent(id)}/retry`)
+  return data.job
+}
+
+export async function confirmAdminImageJobFailed(id: string, reason: string) {
+  const { data } = await http.post<{ job: ImageJob }>(`/admin/image/jobs/${encodeURIComponent(id)}/review/confirm-failed`, { reason })
+  return data.job
+}
+
+export async function provideAdminImageJobResults(id: string, urls: string[], note = '') {
+  const { data } = await http.post<{ job: ImageJob }>(`/admin/image/jobs/${encodeURIComponent(id)}/review/provide-result`, { urls, note }, { timeout: 120 * 1000 })
+  return data.job
+}
+
+export async function resumeAdminImageJobQuery(id: string, providerTaskId = '') {
+  const { data } = await http.post<{ status: string; message: string; job?: ImageJob }>(`/admin/image/jobs/${encodeURIComponent(id)}/review/resume-query`, { provider_task_id: providerTaskId }, { timeout: 120 * 1000 })
   return data
 }
 
@@ -266,10 +439,12 @@ export interface ImageJobAttempt {
   channel_id: string | null
   model: string
   provider_task_id: string | null
+  next_poll_at: string | null
   worker_id: string | null
   last_upstream_status: string | null
   error_code: string | null
   error_message: string | null
+  assets: ImageJobAsset[]
   started_at: string | null
   finished_at: string | null
   created_at: string | null
@@ -280,9 +455,120 @@ export async function getAdminImageAttempts(params: { query?: string; status?: s
   return data
 }
 
-export async function getAdminImageAssets(limit = 200) {
-  const { data } = await http.get('/admin/image/assets', { params: { limit } })
-  return data as { items: Array<{ id: string; job_id: string; owner_id: number; storage_key: string; mime: string; bytes: number; width: number | null; height: number | null; exists: boolean; created_at: string | null }>; total: number; total_bytes: number }
+export async function getAdminImageAssets(limit = 100, offset = 0, query = '') {
+  const { data } = await http.get('/admin/image/assets', { params: { limit, offset, query } })
+  return data as { items: Array<{ id: string; url: string; job_id: string; owner_id: number; storage_key: string; mime: string; bytes: number; width: number | null; height: number | null; exists: boolean; created_at: string | null }>; total: number; total_bytes: number; limit: number; offset: number; storage_mode: string }
+}
+
+export async function deleteAdminImageAssets(assetIds: string[]) {
+  const { data } = await http.post<{ deleted: number; requested: number; missing: number; errors: Array<{ id: string; storage: string; error: string }> }>('/admin/image/assets/delete', { asset_ids: assetIds })
+  return data
+}
+
+export interface ImageBillingSummary {
+  period: string
+  totals_by_currency: Array<{ currency: string; estimated_cost_cents: number; actual_cost_cents: number; difference_cents: number }>
+  image_count: number
+  channels: Array<{
+    channel_id: string | null
+    channel_name: string
+    currency: string
+    image_count: number
+    estimated_cost_cents: number
+    actual_cost_cents: number
+    difference_cents: number
+  }>
+  entries: Array<{
+    id: string
+    period: string
+    channel_id: string | null
+    channel_name: string
+    currency: string
+    amount_cents: number
+    reference: string
+    created_by: number | null
+    created_at: string | null
+  }>
+}
+
+export async function getAdminImageBilling(period: string) {
+  const { data } = await http.get<ImageBillingSummary>('/admin/image/billing', { params: { period } })
+  return data
+}
+
+export async function addAdminImageBillingEntry(payload: { period: string; channel_id: string; currency: string; amount_cents: number; reference: string }) {
+  const { data } = await http.post('/admin/image/billing', payload)
+  return data
+}
+
+export async function deleteAdminImageBillingEntry(id: string) {
+  await http.delete(`/admin/image/billing/${encodeURIComponent(id)}`)
+}
+
+export interface ImageStorageConfiguration {
+  mode: string
+  primary: { endpoint: string; region: string; bucket: string; prefix: string; credentials_configured: boolean; active: boolean; governance: ImageStorageGovernance }
+  backup: { endpoint: string; region: string; bucket: string; prefix: string; credentials_configured: boolean; configured: boolean; governance: ImageStorageGovernance }
+  restore: { endpoint: string; region: string; bucket: string; prefix: string; credentials_configured: boolean; configured: boolean }
+}
+
+export interface ImageStorageGovernance {
+  versioning: 'enabled' | 'suspended' | 'disabled'
+  noncurrent_version_expiration_days: number | null
+  abort_incomplete_multipart_upload_days: number | null
+  error: string | null
+}
+
+export interface ImageBackupScan {
+  items: Array<{ id: string; job_id: string; owner_id: number; storage_key: string; mime: string; bytes: number; width: number | null; height: number | null; created_at: string | null; primary_exists: boolean; backup_exists: boolean; backup_key: string | null }>
+  total_assets: number
+  scanned_assets: number
+  truncated: boolean
+  primary_objects_truncated: boolean
+  backup_objects_truncated: boolean
+  orphan_scan_complete: boolean
+  primary_missing: number
+  backup_missing: number | null
+  primary_orphans: Array<{ key: string; bytes: number; last_modified: string | null }>
+  backup_orphans: Array<{ key: string; bytes: number; last_modified: string | null }>
+  backup_configured: boolean
+  limit: number
+  storage_mode: string
+}
+
+export async function getAdminImageStorageConfiguration() {
+  const { data } = await http.get<ImageStorageConfiguration>('/admin/image/storage/config')
+  return data
+}
+
+export async function updateAdminImageStorageVersioning(target: 'primary' | 'backup', enabled: boolean) {
+  const { data } = await http.post<{ target: 'primary' | 'backup'; governance: ImageStorageGovernance }>('/admin/image/storage/versioning', { target, enabled })
+  return data
+}
+
+export async function updateAdminImageStorageLifecycle(target: 'primary' | 'backup', days: number | null) {
+  const { data } = await http.post<{ target: 'primary' | 'backup'; governance: ImageStorageGovernance }>('/admin/image/storage/lifecycle', { target, days })
+  return data
+}
+
+export async function scanAdminImageBackup() {
+  const { data } = await http.get<ImageBackupScan>('/admin/image/storage/scan', { params: { limit: 5000 }, timeout: 120 * 1000 })
+  return data
+}
+
+export async function backupAdminImageAsset(id: string) {
+  const { data } = await http.post<{ id: string; backup_key: string; bytes: number; sha256: string }>(`/admin/image/assets/${encodeURIComponent(id)}/backup`)
+  return data
+}
+
+export async function restoreAdminImageAsset(id: string) {
+  const { data } = await http.post<{ id: string; bytes: number; sha256: string; restored: boolean }>(`/admin/image/assets/${encodeURIComponent(id)}/restore`)
+  return data
+}
+
+export async function runAdminImageRestoreDrill() {
+  const { data } = await http.post<{ verified: boolean; sha256: string; bytes: number }>('/admin/image/storage/restore-drill', null, { timeout: 60 * 1000 })
+  return data
 }
 
 export async function createAdminImageChannel(payload: Record<string, unknown>) {
@@ -300,8 +586,22 @@ export async function toggleAdminImageChannel(id: string, enabled: boolean) {
   return data
 }
 
+export async function probeAdminImageChannel(id: string, syncModels = false) {
+  const { data } = await http.post<{ ok: boolean; message: string; models: string[]; channel: ImageChannel }>(
+    `/admin/image/channels/${encodeURIComponent(id)}/probe`,
+    { sync_models: syncModels },
+    { timeout: 20 * 1000 },
+  )
+  return data
+}
+
 export async function deleteAdminImageChannel(id: string) {
   await http.delete(`/admin/image/channels/${encodeURIComponent(id)}`)
+}
+
+export async function discoverAdminImageModels(payload: { base_url: string; api_key?: string; channel_id?: string; protocol?: string; auth_mode?: string; auth_header?: string; auth_prefix?: string }) {
+  const { data } = await http.post<{ ok: boolean; models: string[]; count: number; endpoint: string }>('/admin/image/models/discover', payload, { timeout: 20 * 1000 })
+  return data
 }
 
 // ==================== 店铺管理（每用户登录自己的店铺） ====================

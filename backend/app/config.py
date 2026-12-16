@@ -38,6 +38,18 @@ IMAGE_S3_ACCESS_KEY = os.environ.get("IMAGE_S3_ACCESS_KEY", "").strip()
 IMAGE_S3_SECRET_KEY = os.environ.get("IMAGE_S3_SECRET_KEY", "").strip()
 IMAGE_S3_PREFIX = os.environ.get("IMAGE_S3_PREFIX", "temubox").strip("/") or "temubox"
 IMAGE_S3_PRESIGN_SECONDS = max(60, int(os.environ.get("IMAGE_S3_PRESIGN_SECONDS", "900")))
+IMAGE_S3_BACKUP_ENDPOINT = os.environ.get("IMAGE_S3_BACKUP_ENDPOINT", "").strip().rstrip("/")
+IMAGE_S3_BACKUP_REGION = os.environ.get("IMAGE_S3_BACKUP_REGION", IMAGE_S3_REGION).strip() or IMAGE_S3_REGION
+IMAGE_S3_BACKUP_BUCKET = os.environ.get("IMAGE_S3_BACKUP_BUCKET", "").strip()
+IMAGE_S3_BACKUP_ACCESS_KEY = os.environ.get("IMAGE_S3_BACKUP_ACCESS_KEY", "").strip()
+IMAGE_S3_BACKUP_SECRET_KEY = os.environ.get("IMAGE_S3_BACKUP_SECRET_KEY", "").strip()
+IMAGE_S3_BACKUP_PREFIX = os.environ.get("IMAGE_S3_BACKUP_PREFIX", "temubox-backup").strip("/") or "temubox-backup"
+IMAGE_S3_RESTORE_ENDPOINT = os.environ.get("IMAGE_S3_RESTORE_ENDPOINT", "").strip().rstrip("/")
+IMAGE_S3_RESTORE_REGION = os.environ.get("IMAGE_S3_RESTORE_REGION", IMAGE_S3_REGION).strip() or IMAGE_S3_REGION
+IMAGE_S3_RESTORE_BUCKET = os.environ.get("IMAGE_S3_RESTORE_BUCKET", "").strip()
+IMAGE_S3_RESTORE_ACCESS_KEY = os.environ.get("IMAGE_S3_RESTORE_ACCESS_KEY", "").strip()
+IMAGE_S3_RESTORE_SECRET_KEY = os.environ.get("IMAGE_S3_RESTORE_SECRET_KEY", "").strip()
+IMAGE_S3_RESTORE_PREFIX = os.environ.get("IMAGE_S3_RESTORE_PREFIX", "temubox-restore-drill").strip("/") or "temubox-restore-drill"
 
 INVENTORY_PATH = Path(
     os.environ.get("INVENTORY_PATH", INVENTORY_DIR / "库存统计表.xlsx")

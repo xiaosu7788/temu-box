@@ -160,7 +160,7 @@ def _module_rule(path: str, method: str) -> Optional[tuple[str, Optional[str]]]:
                 return ("store", "create")
             return ("store", "goods")
         return ("store", None)
-    if path.startswith(("/api/image/", "/api/image-jobs", "/api/image-batches", "/api/image-presets", "/api/image-uploads", "/api/images/")):
+    if path.startswith(("/api/image/", "/api/image-jobs", "/api/image-batches", "/api/image-presets", "/api/image-uploads", "/api/image-materials", "/api/images/")):
         return ("image", None)
     if path.startswith("/api/inventory"):
         return ("inventory", None)
@@ -2897,7 +2897,7 @@ def admin_reset_tool(tool_code: str, request: Request, _admin: dict = Depends(ad
 # ==================== 生图工作台 ====================
 
 def _image_error(exc: image_studio.ImageStudioError) -> HTTPException:
-    status_code = 429 if exc.code in {"IMAGE_DAILY_LIMIT", "IMAGE_CONCURRENCY_LIMIT", "IMAGE_STORAGE_QUOTA"} else 409
+    status_code = 429 if exc.code in {"IMAGE_DAILY_LIMIT", "IMAGE_CONCURRENCY_LIMIT", "IMAGE_STORAGE_QUOTA", "IMAGE_MATERIAL_LIMIT", "IMAGE_POINTS_INSUFFICIENT"} else 409
     return HTTPException(status_code=status_code, detail={"code": exc.code, "message": str(exc)})
 
 
@@ -2961,6 +2961,59 @@ def image_upload_file(upload_id: str, user: dict = Depends(current_user)):
         raise HTTPException(status_code=404, detail="参考图不存在")
     if item.get("url", "").startswith("http"):
         return RedirectResponse(item["url"], status_code=307)
+    return FileResponse(item["path"], media_type=item["mime"], filename=item["filename"])
+
+
+@app.get("/api/image-materials")
+def image_materials(sort: str = Query("recent", pattern="^(recent|used)$"), user: dict = Depends(current_user)):
+    return image_studio.list_materials(user["id"], sort)
+
+
+@app.post("/api/image-materials/upload", status_code=201)
+async def image_material_upload(file: UploadFile = File(...), user: dict = Depends(current_user)):
+    content = await file.read(20 * 1024 * 1024 + 1)
+    await file.close()
+    if len(content) > 20 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="素材不能超过 20 MB")
+    try:
+        return image_studio.upload_material(user["id"], content, file.filename or "material.png", file.content_type or "")
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+
+
+@app.post("/api/image-materials/from-assets", status_code=201)
+def image_materials_from_assets(payload: dict, user: dict = Depends(current_user)):
+    try:
+        return image_studio.save_assets_as_materials(user["id"], payload.get("asset_ids") or [])
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+
+
+@app.post("/api/image-materials/use")
+def image_materials_use(payload: dict, user: dict = Depends(current_user)):
+    try:
+        count = image_studio.mark_materials_used(user["id"], payload.get("material_ids") or [])
+        return {"used": count}
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+
+
+@app.delete("/api/image-materials")
+def image_materials_delete(payload: dict, user: dict = Depends(current_user)):
+    try:
+        count = image_studio.delete_materials(user["id"], payload.get("material_ids") or [])
+        return {"deleted": count}
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+
+
+@app.get("/api/image-materials/{material_id}/file")
+def image_material_file(material_id: str, user: dict = Depends(current_user)):
+    item = image_studio.get_material(material_id, user["id"])
+    if not item:
+        raise HTTPException(status_code=404, detail="素材不存在")
+    if item.get("storage_url", "").startswith("http"):
+        return RedirectResponse(item["storage_url"], status_code=307)
     return FileResponse(item["path"], media_type=item["mime"], filename=item["filename"])
 
 
@@ -3060,21 +3113,77 @@ def image_asset_file(asset_id: str, user: dict = Depends(current_user)):
 
 @app.get("/api/admin/image/summary")
 def admin_image_summary(_admin: dict = Depends(admin_access)):
-    jobs = image_studio.list_jobs(limit=200)
-    counts: dict[str, int] = {}
-    for item in jobs["items"]:
-        counts[item["status"]] = counts.get(item["status"], 0) + 1
-    return {"total": jobs["total"], "counts": counts, "channels": image_studio.list_channels(), "availability": image_studio.availability()}
+    jobs = image_studio.list_admin_jobs(page=1, page_size=1)
+    return {"total": jobs["total"], "counts": jobs["counts"], "channels": image_studio.list_channels(), "availability": image_studio.availability()}
+
+
+@app.get("/api/admin/image/points")
+def admin_image_points(_admin: dict = Depends(admin_access)):
+    return image_studio.image_points_overview()
+
+
+@app.put("/api/admin/image/points/rule")
+def admin_update_image_points_rule(payload: dict, request: Request, admin: dict = Depends(admin_access)):
+    try:
+        result = image_studio.update_image_points_rule(admin["id"], payload)
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    audit.record(admin, "image.points.rule.update", "image_points_rule", "1", "更新生图积分规则", request)
+    return result
+
+
+@app.post("/api/admin/image/points/grant", status_code=201)
+def admin_grant_image_points(payload: dict, request: Request, admin: dict = Depends(admin_access)):
+    try:
+        result = image_studio.grant_image_points(
+            admin["id"], payload.get("owner_id"), payload.get("amount"), payload.get("note"), payload.get("request_key"),
+        )
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    audit.record(admin, "image.points.grant", "image_point_account", str(result["owner_id"]), f"赠送生图积分 {result['delta']} 分", request)
+    return result
+
+
+@app.get("/api/admin/image/logical-models")
+def admin_image_logical_models(_admin: dict = Depends(admin_access)):
+    return {"items": image_studio.list_logical_models()}
+
+
+@app.post("/api/admin/image/logical-models/sync")
+def admin_sync_image_logical_models(request: Request, admin: dict = Depends(admin_access)):
+    items = image_studio.sync_logical_models()
+    audit.record(admin, "image.logical_models.sync", "image_logical_model", "all", f"同步逻辑模型目录 {len(items)} 个", request)
+    return {"items": items}
+
+
+@app.put("/api/admin/image/logical-models")
+def admin_save_image_logical_model(payload: dict, request: Request, admin: dict = Depends(admin_access)):
+    model_id = str(payload.get("id") or "")
+    try:
+        result = image_studio.save_logical_model(model_id, payload)
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    audit.record(admin, "image.logical_model.update", "image_logical_model", model_id, f"更新逻辑模型「{result['nickname']}」", request)
+    return result
 
 
 @app.get("/api/admin/image/jobs")
 def admin_image_jobs(
     query: str = Query("", max_length=120),
     status: str = Query("", max_length=24),
-    limit: int = Query(100, ge=1, le=200),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=100),
     _admin: dict = Depends(admin_access),
 ):
-    return image_studio.list_jobs(None, query, status, limit)
+    return image_studio.list_admin_jobs(query, status, page, page_size)
+
+
+@app.get("/api/admin/image/jobs/{job_id}")
+def admin_image_job_detail(job_id: str, _admin: dict = Depends(admin_access)):
+    job = image_studio.get_admin_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="生图任务不存在")
+    return {"job": job}
 
 
 @app.get("/api/admin/image/attempts")
@@ -3089,8 +3198,145 @@ def admin_image_attempts(
 
 
 @app.get("/api/admin/image/assets")
-def admin_image_assets(limit: int = Query(200, ge=1, le=1000), _admin: dict = Depends(admin_access)):
-    return image_studio.list_assets(limit)
+def admin_image_assets(
+    limit: int = Query(100, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    query: str = Query("", max_length=120),
+    _admin: dict = Depends(admin_access),
+):
+    return image_studio.list_assets(limit, offset, query)
+
+
+@app.post("/api/admin/image/assets/delete")
+def admin_delete_image_assets(payload: dict, request: Request, admin: dict = Depends(admin_access)):
+    try:
+        result = image_studio.delete_admin_assets(payload.get("asset_ids") or [])
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    audit.record(admin, "image.assets.delete", "image_assets", "batch", f"批量删除生图资产 {result['deleted']} 个，失败 {len(result['errors'])} 个", request)
+    return result
+
+
+@app.get("/api/admin/image/assets/{asset_id}/file")
+def admin_image_asset_file(asset_id: str, _admin: dict = Depends(admin_access)):
+    item = image_studio.get_asset(asset_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="生图结果不存在")
+    if item.get("url", "").startswith("http"):
+        return RedirectResponse(item["url"], status_code=307)
+    return FileResponse(item["path"], media_type=item["mime"], filename=item["filename"])
+
+
+@app.get("/api/admin/image/billing")
+def admin_image_billing(period: str = Query("", max_length=7), _admin: dict = Depends(admin_access)):
+    return image_studio.image_billing(period)
+
+
+@app.get("/api/admin/image/storage/config")
+def admin_image_storage_config(_admin: dict = Depends(admin_access)):
+    return image_studio.image_storage_overview()
+
+
+@app.post("/api/admin/image/storage/versioning")
+def admin_set_image_storage_versioning(payload: dict, request: Request, admin: dict = Depends(admin_access)):
+    target = str(payload.get("target") or "")
+    enabled = payload.get("enabled")
+    if target not in {"primary", "backup"} or not isinstance(enabled, bool):
+        raise HTTPException(status_code=400, detail="存储目标或版本保留状态无效")
+    try:
+        governance = image_studio.image_storage.set_bucket_versioning(target, enabled)
+    except image_studio.image_storage.ImageStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    audit.record(
+        admin,
+        "image.storage.versioning",
+        "image_storage",
+        target,
+        f"{'启用' if enabled else '暂停'}{('主桶' if target == 'primary' else '备份桶')}版本保留",
+        request,
+    )
+    return {"target": target, "governance": governance}
+
+
+@app.post("/api/admin/image/storage/lifecycle")
+def admin_set_image_storage_lifecycle(payload: dict, request: Request, admin: dict = Depends(admin_access)):
+    target = str(payload.get("target") or "")
+    days = payload.get("days")
+    if target not in {"primary", "backup"}:
+        raise HTTPException(status_code=400, detail="存储目标无效")
+    if days == 0:
+        days = None
+    if days is not None and (not isinstance(days, int) or isinstance(days, bool) or not 1 <= days <= 3650):
+        raise HTTPException(status_code=400, detail="非当前版本保留天数必须是 1–3650 的整数")
+    try:
+        governance = image_studio.image_storage.set_bucket_lifecycle(target, days)
+    except image_studio.image_storage.ImageStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    audit.record(
+        admin,
+        "image.storage.lifecycle",
+        "image_storage",
+        target,
+        f"设置{('主桶' if target == 'primary' else '备份桶')}非当前版本保留：{'关闭' if days is None else f'{days} 天'}",
+        request,
+    )
+    return {"target": target, "governance": governance}
+
+
+@app.get("/api/admin/image/storage/scan")
+def admin_scan_image_backup(limit: int = Query(5000, ge=1, le=5000), _admin: dict = Depends(admin_access)):
+    try:
+        return image_studio.scan_image_backup(limit)
+    except image_studio.image_storage.ImageStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post("/api/admin/image/assets/{asset_id}/backup")
+def admin_backup_image_asset(asset_id: str, request: Request, admin: dict = Depends(admin_access)):
+    try:
+        result = image_studio.backup_image_asset(asset_id)
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    audit.record(admin, "image.storage.backup", "image_asset", asset_id, f"备份生图对象 {result['bytes']} 字节", request)
+    return result
+
+
+@app.post("/api/admin/image/assets/{asset_id}/restore")
+def admin_restore_image_asset(asset_id: str, request: Request, admin: dict = Depends(admin_access)):
+    try:
+        result = image_studio.restore_image_asset(asset_id)
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    audit.record(admin, "image.storage.restore", "image_asset", asset_id, f"从备份恢复生图对象 {result['bytes']} 字节", request)
+    return result
+
+
+@app.post("/api/admin/image/storage/restore-drill")
+def admin_image_restore_drill(request: Request, admin: dict = Depends(admin_access)):
+    try:
+        result = image_studio.image_storage.restore_drill()
+    except image_studio.ImageStorageError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    audit.record(admin, "image.storage.restore_drill", "image_storage", "restore", "完成独立恢复桶 SHA-256 隔离演练", request)
+    return result
+
+
+@app.post("/api/admin/image/billing", status_code=201)
+def admin_add_image_billing(payload: dict, request: Request, admin: dict = Depends(admin_access)):
+    try:
+        result = image_studio.add_image_billing_entry(admin["id"], payload)
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    audit.record(admin, "image.billing.add", "image_billing_entry", result["id"], f"录入 {result['period']} 生图供应商账单", request)
+    return result
+
+
+@app.delete("/api/admin/image/billing/{entry_id}")
+def admin_delete_image_billing(entry_id: str, request: Request, admin: dict = Depends(admin_access)):
+    if not image_studio.delete_image_billing_entry(entry_id):
+        raise HTTPException(status_code=404, detail="供应商账单记录不存在")
+    audit.record(admin, "image.billing.delete", "image_billing_entry", entry_id, "删除生图供应商账单记录", request)
+    return {"deleted": True, "id": entry_id}
 
 
 @app.post("/api/admin/image/channels", status_code=201)
@@ -3113,6 +3359,23 @@ def admin_update_image_channel(channel_id: str, payload: dict, request: Request,
     return result
 
 
+@app.post("/api/admin/image/channels/{channel_id}/probe")
+def admin_probe_image_channel(channel_id: str, payload: dict, request: Request, admin: dict = Depends(admin_access)):
+    try:
+        result = image_studio.probe_channel_models(channel_id, bool(payload.get("sync_models")))
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    audit.record(
+        admin,
+        "image.channel.probe",
+        "image_channel",
+        channel_id,
+        f"{'探测并同步' if payload.get('sync_models') else '探测'}生图渠道模型目录：{result['message']}",
+        request,
+    )
+    return result
+
+
 @app.patch("/api/admin/image/channels/{channel_id}/enabled")
 def admin_toggle_image_channel(channel_id: str, payload: dict, request: Request, admin: dict = Depends(admin_access)):
     try:
@@ -3131,6 +3394,38 @@ def admin_delete_image_channel(channel_id: str, request: Request, admin: dict = 
     return {"message": "生图渠道已删除"}
 
 
+@app.post("/api/admin/image/models/discover")
+def admin_discover_image_models(payload: dict, request: Request, admin: dict = Depends(admin_access)):
+    base_url = str(payload.get("base_url") or "")
+    api_key = str(payload.get("api_key") or "")
+    channel_id = str(payload.get("channel_id") or "")
+    protocol = str(payload.get("protocol") or "openai")
+    auth_mode = str(payload.get("auth_mode") or "bearer")
+    auth_header = str(payload.get("auth_header") or "")
+    auth_prefix = str(payload.get("auth_prefix") or "")
+    if channel_id and not api_key:
+        with image_studio.SessionLocal() as session:
+            channel = session.get(image_studio.ImageChannel, channel_id)
+            if channel is None:
+                raise HTTPException(status_code=404, detail="生图渠道不存在")
+            base_url = base_url or channel.base_url or ""
+            protocol = str(payload.get("protocol") or channel.protocol or "openai")
+            auth_mode = str(payload.get("auth_mode") or channel.auth_mode or "bearer")
+            auth_header = str(payload.get("auth_header") or channel.auth_header or "")
+            auth_prefix = str(payload.get("auth_prefix") or channel.auth_prefix or "")
+            if channel.api_key_ciphertext:
+                try:
+                    api_key = credential_cipher.decrypt(channel.api_key_ciphertext)
+                except credential_cipher.CredentialError as exc:
+                    raise HTTPException(status_code=409, detail="渠道密钥无法解密，请重新保存密钥") from exc
+    try:
+        result = image_studio.discover_channel_models(base_url, api_key, protocol, auth_mode, auth_header, auth_prefix)
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    audit.record(admin, "image.channel.models_discover", "image_channel", channel_id or "unsaved", f"探测生图渠道模型目录（发现 {result['count']} 个模型）", request)
+    return {"ok": bool(result["models"]), **result}
+
+
 @app.post("/api/admin/image/jobs/{job_id}/cancel")
 def admin_cancel_image_job(job_id: str, request: Request, admin: dict = Depends(admin_access)):
     try:
@@ -3138,6 +3433,50 @@ def admin_cancel_image_job(job_id: str, request: Request, admin: dict = Depends(
     except image_studio.ImageStudioError as exc:
         raise _image_error(exc) from exc
     audit.record(admin, "image.cancel", "image_job", job_id, "后台取消生图任务", request)
+    return {"job": result}
+
+
+@app.post("/api/admin/image/jobs/{job_id}/review/confirm-failed")
+def admin_confirm_image_job_failed(job_id: str, payload: dict, request: Request, admin: dict = Depends(admin_access)):
+    try:
+        reason = str(payload.get("reason") or "")
+        result = image_studio.confirm_review_failed(job_id, reason)
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    audit.record(admin, "image.review.confirm_failed", "image_job", job_id, f"人工确认生图任务失败：{reason[:240]}", request)
+    return {"job": result}
+
+
+@app.post("/api/admin/image/jobs/{job_id}/review/provide-result")
+def admin_provide_image_job_result(job_id: str, payload: dict, request: Request, admin: dict = Depends(admin_access)):
+    try:
+        urls = payload.get("urls") or []
+        if isinstance(urls, str):
+            urls = [item.strip() for item in urls.splitlines() if item.strip()]
+        result = image_studio.provide_review_results(job_id, urls, str(payload.get("note") or ""))
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    audit.record(admin, "image.review.provide_result", "image_job", job_id, f"人工补录生图结果 {len(result['assets'])} 张", request)
+    return {"job": result}
+
+
+@app.post("/api/admin/image/jobs/{job_id}/review/resume-query")
+def admin_resume_image_job_query(job_id: str, payload: dict, request: Request, admin: dict = Depends(admin_access)):
+    try:
+        result = image_studio.resume_review_query(job_id, str(payload.get("provider_task_id") or ""))
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    audit.record(admin, "image.review.resume_query", "image_job", job_id, f"继续查询生图上游状态：{result.get('status', 'unknown')}", request)
+    return result
+
+
+@app.post("/api/admin/image/jobs/{job_id}/retry", status_code=202)
+def admin_retry_image_job(job_id: str, request: Request, admin: dict = Depends(admin_access)):
+    try:
+        result = image_studio.retry_job(job_id)
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    audit.record(admin, "image.retry", "image_job", job_id, "后台重试生图任务", request)
     return {"job": result}
 
 
