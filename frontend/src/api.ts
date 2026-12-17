@@ -137,6 +137,7 @@ export interface ImageLogicalModel {
 export interface ImageJobAsset {
   id: string
   url: string
+  thumbnail_url?: string
   mime: string
   bytes: number
   width: number | null
@@ -165,6 +166,7 @@ export interface ImageJob {
   updated_at: string
   started_at: string | null
   finished_at: string | null
+  assets_cleaned?: boolean
   outputs: Array<{ request_index: number; status: 'pending' | 'succeeded' | 'failed' | 'cancelled'; asset_id: string | null; error_message: string | null; prompt?: string }>
   assets: ImageJobAsset[]
   batch_jobs?: ImageJob[]
@@ -189,6 +191,8 @@ export interface ImageStudioDefaults {
   default_quality: string
   default_output_format: string
   default_negative_prompt: string
+  image_retention_enabled: boolean
+  image_retention_days: number
 }
 
 export interface ImageUsage {
@@ -1987,6 +1991,8 @@ export async function getVersion() {
 export interface ToolCard {
   code: string
   name: string
+  default_name?: string
+  title_customized?: boolean
   desc: string
   category: string
   icon: string
@@ -2058,6 +2064,21 @@ export async function calcEuPricing(weight: number) {
 
 export async function getAdminTools() {
   const { data } = await http.get<ToolList>('/admin/tools')
+  return data
+}
+
+export async function updateAdminToolTitle(code: string, name: string) {
+  const { data } = await http.put<{ message: string; tool: ToolCard }>(
+    `/admin/tools/${encodeURIComponent(code)}/title`,
+    { name },
+  )
+  return data
+}
+
+export async function resetAdminToolTitle(code: string) {
+  const { data } = await http.delete<{ message: string; tool: ToolCard }>(
+    `/admin/tools/${encodeURIComponent(code)}/title`,
+  )
   return data
 }
 

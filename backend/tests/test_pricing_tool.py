@@ -210,3 +210,55 @@ def test_tool_config_is_company_scoped():
     assert alpha_config["profit_rate"] == 0.4
     assert beta_config["profit_rate"] == 0.30
     assert beta_meta["customized"] is False
+
+
+def test_admin_can_edit_tool_title_and_user_side_syncs():
+    from app.tool_catalog import tool_module_key
+
+    tool_key = tool_module_key("eu-pricing")
+    _make_user("tools_title_admin", "ToolsTitle12345", ["tools", tool_key], ["tools"])
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"username": "tools_title_admin", "password": "ToolsTitle12345"}).status_code == 200
+        try:
+            saved = client.put("/api/admin/tools/eu-pricing/title", json={"name": "  欧盟   定价中心  "})
+            assert saved.status_code == 200, saved.text
+            assert saved.json()["tool"]["name"] == "欧盟 定价中心"
+            assert saved.json()["tool"]["default_name"] == "泛欧定价计算器"
+            assert saved.json()["tool"]["title_customized"] is True
+
+            admin_item = next(item for item in client.get("/api/admin/tools").json()["items"] if item["code"] == "eu-pricing")
+            user_item = next(item for item in client.get("/api/tools").json()["items"] if item["code"] == "eu-pricing")
+            detail = client.get("/api/tools/eu-pricing")
+            assert admin_item["name"] == "欧盟 定价中心"
+            assert user_item["name"] == "欧盟 定价中心"
+            assert detail.status_code == 200
+            assert detail.json()["tool"]["name"] == "欧盟 定价中心"
+
+            assert client.put("/api/admin/tools/eu-pricing/title", json={"name": "   "}).status_code == 400
+            too_long = "长" * (tool_service.TOOL_TITLE_MAX_LENGTH + 1)
+            assert client.put("/api/admin/tools/eu-pricing/title", json={"name": too_long}).status_code == 400
+            assert client.delete("/api/admin/tools/missing-tool/title").status_code == 404
+
+            reset = client.delete("/api/admin/tools/eu-pricing/title")
+            assert reset.status_code == 200
+            assert reset.json()["tool"]["name"] == "泛欧定价计算器"
+            assert reset.json()["tool"]["title_customized"] is False
+            assert next(item for item in client.get("/api/tools").json()["items"] if item["code"] == "eu-pricing")["name"] == "泛欧定价计算器"
+        finally:
+            client.delete("/api/admin/tools/eu-pricing/title")
+
+
+def test_tool_title_is_company_scoped():
+    from app.database import create_company
+
+    alpha = create_company("tool-title-alpha", "工具标题A公司")
+    beta = create_company("tool-title-beta", "工具标题B公司")
+    assert alpha and beta
+    alpha_tool = tool_service.update_title("eu-pricing", "A公司定价工具", alpha["id"])
+    beta_tool = tool_service.get_tool("eu-pricing", beta["id"])
+    try:
+        assert alpha_tool["name"] == "A公司定价工具"
+        assert beta_tool and beta_tool["name"] == "泛欧定价计算器"
+        assert beta_tool["title_customized"] is False
+    finally:
+        tool_service.reset_title("eu-pricing", alpha["id"])

@@ -60,6 +60,8 @@ const imageBasicSettings = reactive<ImageStudioDefaults>({
   default_quality: 'auto',
   default_output_format: 'png',
   default_negative_prompt: '',
+  image_retention_enabled: false,
+  image_retention_days: 30,
 })
 const storageConfiguration = ref<ImageStorageConfiguration | null>(null)
 const storageLifecycleDays = reactive({ primary: 30, backup: 30 })
@@ -132,6 +134,7 @@ function normalizeBasicSettingsSelection() {
   if (!basicQualityOptions.value.includes(imageBasicSettings.default_quality)) imageBasicSettings.default_quality = basicQualityOptions.value[0] || 'auto'
   if (!basicFormatOptions.value.includes(imageBasicSettings.default_output_format)) imageBasicSettings.default_output_format = basicFormatOptions.value[0] || 'png'
   imageBasicSettings.default_count = Math.max(1, Math.min(Number(imageBasicSettings.default_count || 1), basicMaxCount.value))
+  imageBasicSettings.image_retention_days = Math.max(1, Math.min(Number(imageBasicSettings.image_retention_days || 30), 3650))
 }
 
 async function loadImageBasicSettings() {
@@ -153,7 +156,7 @@ async function saveImageBasicSettings() {
     const saved = await updateAdminImageBasicSettings({ ...imageBasicSettings })
     Object.assign(imageBasicSettings, saved)
     await loadSummary()
-    notifySuccess('生图基础配置已保存，新打开工作台将使用这些默认值')
+    notifySuccess('生图基础配置已保存')
   } catch (error) { notifyError(error) } finally { imageBasicSaving.value = false }
 }
 
@@ -366,6 +369,13 @@ async function loadAttempts() {
 function changeAttemptFilter() {
   attemptsPage.value = 1
   void loadAttempts()
+}
+
+function fallbackThumbnailToOriginal(event: Event, originalUrl: string) {
+  const image = event.target
+  if (!(image instanceof HTMLImageElement) || image.dataset.thumbnailFallback === '1') return
+  image.dataset.thumbnailFallback = '1'
+  image.src = originalUrl
 }
 
 function previewAttemptAsset(asset: ImageJobAttempt['assets'][number], attempt: ImageJobAttempt) {
@@ -785,7 +795,7 @@ onMounted(() => { void loadSummary() })
           <div class="admin-image-card-head">
             <div>
               <h2>生图基础配置</h2>
-              <p>设置新打开工作台时自动带入的默认模型、画面比例、张数、画质和输出格式，用户仍可在提交前自行调整。</p>
+              <p>设置新打开工作台的默认参数，以及服务器生成结果的自动清理周期。</p>
             </div>
           </div>
           <el-form label-position="top" class="image-basic-form">
@@ -821,6 +831,22 @@ onMounted(() => { void loadSummary() })
             <el-form-item label="默认反向提示词">
               <el-input v-model="imageBasicSettings.default_negative_prompt" type="textarea" :rows="3" maxlength="4000" show-word-limit placeholder="可选，例如：模糊，畸变，水印" />
             </el-form-item>
+            <div class="image-retention-panel">
+              <div class="image-retention-head">
+                <div>
+                  <strong>生成结果自动清理</strong>
+                  <p>按图片写入服务器的时间计算保留周期，到期后由后台定时清理。</p>
+                </div>
+                <el-switch v-model="imageBasicSettings.image_retention_enabled" active-text="启用" inactive-text="关闭" />
+              </div>
+              <el-form-item label="图片保留周期">
+                <div class="image-retention-control">
+                  <el-input-number v-model="imageBasicSettings.image_retention_days" :min="1" :max="3650" :step="1" :disabled="!imageBasicSettings.image_retention_enabled" controls-position="right" />
+                  <span>天</span>
+                </div>
+              </el-form-item>
+              <p class="image-retention-note">到期后会删除生成结果的原图、缩略图和备份副本。任务记录、提示词、积分、账单，以及主动保存到素材库的独立副本会继续保留。</p>
+            </div>
             <div class="image-basic-form-actions">
               <el-button type="primary" :loading="imageBasicSaving" @click="saveImageBasicSettings">保存基础配置</el-button>
             </div>
@@ -840,8 +866,9 @@ onMounted(() => { void loadSummary() })
             <div><dt>画质</dt><dd>{{ ({ auto: '自动', low: '快速', medium: '标准', high: '高清' } as Record<string, string>)[imageBasicSettings.default_quality] || imageBasicSettings.default_quality }}</dd></div>
             <div><dt>输出格式</dt><dd>{{ imageBasicSettings.default_output_format.toUpperCase() }}</dd></div>
             <div><dt>反向提示词</dt><dd>{{ imageBasicSettings.default_negative_prompt || '未设置' }}</dd></div>
+            <div><dt>自动清理</dt><dd>{{ imageBasicSettings.image_retention_enabled ? `开启，保留 ${imageBasicSettings.image_retention_days} 天` : '已关闭' }}</dd></div>
           </dl>
-          <p class="image-basic-tip">这里的配置只影响新建任务的初始表单，不会修改历史任务和用户已保存的预设。</p>
+          <p class="image-basic-tip">默认值只影响新打开工作台的初始表单；图片保留策略只作用于到期的生成结果，不修改任务记录和用户已保存的预设。</p>
         </section>
       </div>
     </template>
@@ -869,7 +896,7 @@ onMounted(() => { void loadSummary() })
         <el-table :data="attempts" v-loading="loading" stripe>
           <el-table-column prop="created_at" label="开始时间" width="180" />
           <el-table-column label="用户" width="150"><template #default="scope">{{ scope.row.username || `用户 ${scope.row.owner_id}` }}</template></el-table-column>
-          <el-table-column label="调用结果" width="100"><template #default="scope"><button v-if="scope.row.assets[0]" type="button" class="attempt-thumbnail" aria-label="预览调用结果" @click="previewAttemptAsset(scope.row.assets[0], scope.row)"><img :src="scope.row.assets[0].url" alt="" /></button><span v-else>—</span></template></el-table-column>
+          <el-table-column label="调用结果" width="100"><template #default="scope"><button v-if="scope.row.assets[0]" type="button" class="attempt-thumbnail" aria-label="预览调用结果" @click="previewAttemptAsset(scope.row.assets[0], scope.row)"><img :src="scope.row.assets[0].thumbnail_url || scope.row.assets[0].url" alt="" loading="lazy" decoding="async" @error="fallbackThumbnailToOriginal($event, scope.row.assets[0].url)" /></button><span v-else>—</span></template></el-table-column>
           <el-table-column prop="job_id" label="任务 ID" min-width="180" />
           <el-table-column label="执行次数" width="100"><template #default="scope">第 {{ scope.row.attempt_no }} 次</template></el-table-column>
           <el-table-column label="状态" width="110"><template #default="scope"><el-tag size="small" :type="scope.row.status === 'succeeded' ? 'success' : ['failed', 'timed_out', 'needs_review'].includes(scope.row.status) ? 'danger' : scope.row.status === 'cancelled' ? 'info' : 'warning'">{{ statusLabel(scope.row.status) }}</el-tag></template></el-table-column>
@@ -1071,7 +1098,8 @@ onMounted(() => { void loadSummary() })
             <label>核对说明<el-input v-model="reviewFailureReason" maxlength="300" placeholder="可选说明，确认失败时必填" /></label>
             <div class="review-resolution-actions"><el-button type="success" plain :loading="jobActionPending" :disabled="!reviewResultUrls.trim()" @click="provideReviewResults">补录结果图片</el-button><el-button type="danger" plain :loading="jobActionPending" :disabled="!reviewFailureReason.trim()" @click="confirmReviewFailed">确认上游未创建</el-button></div>
           </section>
-          <section v-if="activeJob.assets.length" class="admin-job-detail-section"><h3>生成结果</h3><div class="admin-job-assets"><button v-for="asset in activeJob.assets" :key="asset.id" type="button" @click="previewJobAsset(asset, activeJob)"><img :src="asset.url" alt="生成结果" /><span>{{ asset.width && asset.height ? `${asset.width}×${asset.height}` : asset.mime }}</span></button></div></section>
+          <section v-if="activeJob.assets.length" class="admin-job-detail-section"><h3>生成结果</h3><div class="admin-job-assets"><button v-for="asset in activeJob.assets" :key="asset.id" type="button" @click="previewJobAsset(asset, activeJob)"><img :src="asset.thumbnail_url || asset.url" alt="生成结果" loading="lazy" decoding="async" @error="fallbackThumbnailToOriginal($event, asset.url)" /><span>{{ asset.width && asset.height ? `${asset.width}×${asset.height}` : asset.mime }}</span></button></div></section>
+          <div v-else-if="activeJob.assets_cleaned" class="channel-notice">该任务的生成结果原图、缩略图和备份副本已超过保留期或被管理员清理，任务记录仍然保留。</div>
           <section v-if="activeJob.attempts?.length" class="admin-job-detail-section"><h3>调用记录</h3><div v-for="attempt in activeJob.attempts" :key="String(attempt.id)" class="admin-job-attempt"><strong>第 {{ attempt.attempt_no }} 次 · {{ statusLabel(String(attempt.status)) }}</strong><span>{{ attempt.worker_id || 'Worker 未领取' }}<template v-if="attempt.provider_task_id"> · 上游 ID {{ attempt.provider_task_id }}</template><template v-if="attempt.next_poll_at"> · 下次查询 {{ new Date(String(attempt.next_poll_at)).toLocaleString() }}</template></span><p v-if="attempt.error_message">{{ attempt.error_code }} · {{ attempt.error_message }}</p></div></section>
         </div>
         <footer><el-button v-if="['queued', 'running', 'needs_review'].includes(activeJob.status)" type="warning" plain :loading="jobActionPending" @click="runJobAction('cancel')">取消任务</el-button><el-button v-if="['failed', 'timed_out', 'cancelled'].includes(activeJob.status)" type="primary" :loading="jobActionPending" @click="runJobAction('retry')">重试任务</el-button></footer>
@@ -1380,6 +1408,14 @@ onMounted(() => { void loadSummary() })
 .image-basic-form { display: grid; gap: 2px; }
 .image-basic-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 14px; }
 .image-basic-form-grid .wide-field { grid-column: 1 / -1; }
+.image-retention-panel { margin: 2px 0 16px; padding: 14px; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 10px; }
+.image-retention-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.image-retention-head strong { display: block; color: var(--text-strong); font-size: 13px; }
+.image-retention-head p { margin: 4px 0 0; color: var(--text-muted); font-size: 11px; line-height: 1.55; }
+.image-retention-panel :deep(.el-form-item) { margin: 14px 0 0; }
+.image-retention-control { display: flex; align-items: center; gap: 8px; color: var(--text-muted); font-size: 12px; }
+.image-retention-control .el-input-number { width: 132px; }
+.image-retention-note { margin: 12px 0 0; padding-top: 12px; color: var(--text-muted); border-top: 1px solid var(--border); font-size: 11px; line-height: 1.6; }
 .image-basic-form :deep(.el-form-item) { margin-bottom: 16px; }
 .image-basic-form-actions { display: flex; justify-content: flex-end; padding-top: 4px; }
 .basic-preview-list { display: grid; gap: 0; margin: 0; }

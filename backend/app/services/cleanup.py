@@ -20,7 +20,7 @@ from app.database import (
     prune_temu_kefu_actions,
     prune_temu_login_logs,
 )
-from app.services import system
+from app.services import image_studio, system
 from app.services.activity_tasks import activity_task_manager
 from app.services.tasks import task_manager
 
@@ -113,10 +113,22 @@ def _cleanup_activities(cutoff_utc: datetime) -> int:
     return removed
 
 
+def _cleanup_image_assets() -> dict:
+    try:
+        settings = image_studio.image_studio_settings()
+        if not settings.get("image_retention_enabled"):
+            return {"skipped": True, "reason": "image_retention_disabled"}
+        return image_studio.cleanup_expired_image_assets(int(settings["image_retention_days"]))
+    except Exception as exc:  # noqa: BLE001 - 图片清理失败不能阻断其他历史数据清理
+        logger.exception("Image retention cleanup failed")
+        return {"skipped": True, "reason": "image_retention_failed", "error": type(exc).__name__}
+
+
 def run_once() -> dict:
+    image_result = _cleanup_image_assets()
     settings = system.get()
     if not settings["cleanup_enabled"]:
-        return {"skipped": True, "reason": "cleanup_disabled"}
+        return {"skipped": True, "reason": "cleanup_disabled", "image_assets": image_result}
     now = datetime.now()
     cutoff = now - timedelta(days=settings["cleanup_retention_days"])
     cutoff_utc = datetime.now(timezone.utc) - timedelta(days=settings["cleanup_retention_days"])
@@ -131,13 +143,14 @@ def run_once() -> dict:
         "pruned_kefu_actions": prune_temu_kefu_actions(
             utc_now - timedelta(days=settings.get("kefu_action_retention_days", 180))
         ),
+        "image_assets": image_result,
         "retention_days": settings["cleanup_retention_days"],
     }
     cleaned = (
         "removed_task_dirs", "removed_activity_dirs", "pruned_audit_logs",
         "pruned_store_login_logs", "pruned_kefu_actions",
     )
-    if any(result[key] for key in cleaned):
+    if any(result[key] for key in cleaned) or image_result.get("deleted_assets"):
         logger.info("Cleanup finished: %s", json.dumps(result, ensure_ascii=False))
     return result
 

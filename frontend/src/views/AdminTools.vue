@@ -1,16 +1,16 @@
 <script setup lang="ts">
 /**
- * 工具管理（列表页）：与用户端一样先展示工具卡片，点卡片再进参数页。
+ * 工具管理（列表页）：展示工具卡片，可直接编辑公司自定义标题，点卡片进入参数页。
  *
- * 这样以后工具变多时，列表页只负责「有哪些工具、哪个能配参数」，
+ * 列表页负责「有哪些工具、标题是什么、哪个能配参数」，
  * 参数编辑放在 `/admin/tools/:code`，职责分明。
  */
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { Box, Coin, Document, Grid, Money, Odometer, Refresh, Search, Setting, Star } from '@element-plus/icons-vue'
-import { getAdminTools } from '../api'
+import { Box, Coin, Document, EditPen, Grid, Money, Odometer, Refresh, Search, Setting, Star } from '@element-plus/icons-vue'
+import { getAdminTools, resetAdminToolTitle, updateAdminToolTitle } from '../api'
 import type { ToolCard } from '../api'
-import { notifyError } from '../feedback'
+import { confirmAction, notifyError, notifySuccess } from '../feedback'
 import AdminPageHeader from '../components/AdminPageHeader.vue'
 
 const router = useRouter()
@@ -19,6 +19,11 @@ const tools = ref<ToolCard[]>([])
 const categories = ref<string[]>([])
 const activeCategory = ref('全部')
 const keyword = ref('')
+const titleDialogVisible = ref(false)
+const titleEditingTool = ref<ToolCard | null>(null)
+const titleDraft = ref('')
+const titleSaving = ref(false)
+const titleResetting = ref(false)
 
 const ICONS: Record<string, unknown> = { Money, Coin, Grid, Box, Setting, Document, Odometer, Star }
 
@@ -48,6 +53,52 @@ function open(tool: ToolCard) {
   router.push(`/admin/tools/${tool.code}`)
 }
 
+function replaceTool(updated: ToolCard) {
+  tools.value = tools.value.map((tool) => tool.code === updated.code ? updated : tool)
+}
+
+function openTitleEditor(tool: ToolCard) {
+  titleEditingTool.value = tool
+  titleDraft.value = tool.name
+  titleDialogVisible.value = true
+}
+
+async function saveToolTitle() {
+  const tool = titleEditingTool.value
+  const name = titleDraft.value.trim()
+  if (!tool || !name || titleSaving.value) return
+  titleSaving.value = true
+  try {
+    const result = await updateAdminToolTitle(tool.code, name)
+    replaceTool(result.tool)
+    titleEditingTool.value = result.tool
+    titleDialogVisible.value = false
+    notifySuccess('工具标题已保存，该公司用户端会同步显示')
+  } catch (error) {
+    notifyError(error)
+  } finally {
+    titleSaving.value = false
+  }
+}
+
+async function resetToolTitle() {
+  const tool = titleEditingTool.value
+  if (!tool || titleResetting.value) return
+  if (!await confirmAction(`恢复「${tool.default_name || tool.name}」为默认标题？`, '恢复默认标题')) return
+  titleResetting.value = true
+  try {
+    const result = await resetAdminToolTitle(tool.code)
+    replaceTool(result.tool)
+    titleEditingTool.value = result.tool
+    titleDialogVisible.value = false
+    notifySuccess('已恢复默认标题，用户端会同步更新')
+  } catch (error) {
+    notifyError(error)
+  } finally {
+    titleResetting.value = false
+  }
+}
+
 async function load() {
   loading.value = true
   try {
@@ -68,7 +119,7 @@ onMounted(load)
   <div class="admin-page">
     <AdminPageHeader
       title="工具管理"
-      description="工具箱里各工具的参数。点卡片进去编辑；参数按公司隔离，切到哪家公司改的就是那家。"
+      description="工具标题和参数按公司隔离。点「编辑」可修改标题并同步到用户端，点卡片进入参数配置。"
     >
       <template #actions>
         <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
@@ -93,11 +144,26 @@ onMounted(load)
     </div>
 
     <div v-loading="loading" class="tools-grid">
-      <button v-for="tool in filtered" :key="tool.code" type="button" class="tool-card" @click="open(tool)">
-        <span class="tool-card__icon">
-          <el-icon :size="22"><component :is="iconOf(tool)" /></el-icon>
+      <article
+        v-for="tool in filtered"
+        :key="tool.code"
+        class="tool-card"
+        role="button"
+        tabindex="0"
+        @click="open(tool)"
+        @keydown.enter="open(tool)"
+        @keydown.space.prevent="open(tool)"
+      >
+        <div class="tool-card__header">
+          <span class="tool-card__icon">
+            <el-icon :size="22"><component :is="iconOf(tool)" /></el-icon>
+          </span>
+          <el-button link size="small" :icon="EditPen" aria-label="编辑工具标题" @click.stop="openTitleEditor(tool)" @keydown.stop>编辑</el-button>
+        </div>
+        <span class="tool-card__title-row">
+          <span class="tool-card__name">{{ tool.name }}</span>
+          <small v-if="tool.title_customized" class="tool-card__title-custom">已自定义</small>
         </span>
-        <span class="tool-card__name">{{ tool.name }}</span>
         <span class="tool-card__desc">{{ tool.desc }}</span>
         <span class="tool-card__foot">
           <span v-if="tool.has_config" class="tool-card__badge" :class="{ custom: tool.config_customized }">
@@ -106,9 +172,23 @@ onMounted(load)
           <span v-else class="tool-card__badge">无参数</span>
           <span class="tool-card__action">{{ tool.has_config ? '配置参数 →' : '查看 →' }}</span>
         </span>
-      </button>
+      </article>
       <el-empty v-if="!loading && !filtered.length" description="没有匹配的工具" />
     </div>
+
+    <el-dialog v-model="titleDialogVisible" title="编辑工具标题" width="min(480px, 94vw)" :close-on-click-modal="false">
+      <el-form label-position="top" @submit.prevent="saveToolTitle">
+        <el-form-item label="工具卡片标题">
+          <el-input v-model="titleDraft" maxlength="40" show-word-limit clearable placeholder="请输入工具标题" @keyup.enter="saveToolTitle" />
+        </el-form-item>
+      </el-form>
+      <p class="title-edit-help">保存后，该公司所有用户看到的工具卡片和工具详情标题都会同步更新。默认标题：{{ titleEditingTool?.default_name || titleEditingTool?.name }}</p>
+      <template #footer>
+        <el-button v-if="titleEditingTool?.title_customized" type="warning" plain :loading="titleResetting" :disabled="titleSaving" @click="resetToolTitle">恢复默认标题</el-button>
+        <el-button @click="titleDialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="titleSaving" :disabled="!titleDraft.trim() || titleResetting" @click="saveToolTitle">保存标题</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -134,12 +214,17 @@ onMounted(load)
   transition: border-color .15s ease, box-shadow .15s ease, transform .15s ease;
 }
 .tool-card:hover { border-color: #c7d7f5; box-shadow: 0 6px 18px rgba(31, 78, 168, .08); transform: translateY(-1px); }
+.tool-card:focus-visible { outline: 2px solid color-mix(in srgb, var(--primary) 45%, transparent); outline-offset: 2px; }
+.tool-card__header { display: flex; align-items: flex-start; justify-content: space-between; width: 100%; }
+.tool-card__header .el-button { color: var(--text-muted); }
 .tool-card__icon {
   display: inline-flex; align-items: center; justify-content: center;
-  width: 40px; height: 40px; margin-bottom: 4px; color: var(--primary);
+  width: 40px; height: 40px; color: var(--primary);
   background: #eef4ff; border-radius: 10px;
 }
+.tool-card__title-row { display: flex; align-items: center; gap: 7px; min-width: 0; }
 .tool-card__name { font-size: 15px; font-weight: 600; color: var(--text-strong); }
+.tool-card__title-custom { padding: 1px 6px; color: #8a4b00; background: #fff7e6; border: 1px solid #f5c77e; border-radius: 999px; font-size: 10px; font-weight: 500; }
 .tool-card__desc { font-size: 12px; line-height: 1.6; color: var(--text-muted); }
 .tool-card__foot { display: flex; align-items: center; justify-content: space-between; width: 100%; margin-top: 8px; }
 .tool-card__badge {
@@ -148,4 +233,5 @@ onMounted(load)
 }
 .tool-card__badge.custom { color: #8a4b00; background: #fff7e6; border-color: #f5c77e; }
 .tool-card__action { font-size: 12px; color: var(--primary); }
+.title-edit-help { margin: 2px 0 0; padding: 10px 12px; color: var(--text-muted); background: var(--surface-subtle); border-radius: 8px; font-size: 12px; line-height: 1.6; }
 </style>

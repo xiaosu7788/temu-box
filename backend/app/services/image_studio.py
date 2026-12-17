@@ -32,7 +32,7 @@ from zoneinfo import ZoneInfo
 from openpyxl import load_workbook  # noqa: F401  # 保持后端依赖按现有项目方式加载
 from sqlalchemy import and_, func, or_, select
 
-from app.config import IMAGE_RESULTS_DIR, IMAGE_UPLOADS_DIR, IMAGE_WORKER_ENABLED, IMAGE_STORAGE_MODE, REDIS_URL
+from app.config import IMAGE_RESULTS_DIR, IMAGE_THUMBNAILS_DIR, IMAGE_UPLOADS_DIR, IMAGE_WORKER_ENABLED, IMAGE_STORAGE_MODE, REDIS_URL
 from app.database import AppSetting, ImageAsset, ImageBillingEntry, ImageChannel, ImageJob, ImageJobAttempt, ImageJobBatch, ImageJobOutput, ImageLogicalModel, ImageMaterial, ImagePointAccount, ImagePointTransaction, ImagePointsRule, ImagePreset, ImageUpload, SYSTEM_COMPANY_ID, SessionLocal, User
 from app.services import credential_cipher, image_queue, image_storage
 
@@ -49,6 +49,9 @@ IMAGE_MAX_STORAGE_BYTES_PER_USER = 256 * 1024 * 1024
 IMAGE_UPLOAD_MAX_BYTES = 20 * 1024 * 1024
 IMAGE_REFERENCE_TOTAL_MAX_BYTES = 40 * 1024 * 1024
 IMAGE_RESULT_MAX_BYTES = 20 * 1024 * 1024
+IMAGE_THUMBNAIL_MAX_SIZE = 480
+IMAGE_THUMBNAIL_VERSION = 1
+IMAGE_THUMBNAIL_QUALITY = 78
 IMAGE_UPSTREAM_RESPONSE_MAX_BYTES = 100 * 1024 * 1024
 IMAGE_QUERY_RESPONSE_MAX_BYTES = 2 * 1024 * 1024
 IMAGE_POLL_DELAY_SECONDS = 5
@@ -70,7 +73,12 @@ DEFAULT_IMAGE_STUDIO_SETTINGS = {
     "default_quality": "auto",
     "default_output_format": "png",
     "default_negative_prompt": "",
+    "image_retention_enabled": False,
+    "image_retention_days": 30,
 }
+IMAGE_RETENTION_MAX_DAYS = 3650
+IMAGE_RETENTION_BATCH_SIZE = 200
+IMAGE_RETENTION_MAX_BATCHES = 25
 IMAGE_ALLOWED_MIME = {"image/png", "image/jpeg", "image/webp"}
 IMAGE_FORMAT_MIME = {"png": "image/png", "jpeg": "image/jpeg", "webp": "image/webp"}
 IMAGE_MIME_SUFFIX = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}
@@ -805,6 +813,13 @@ def _read_image_studio_settings(session) -> dict:
     if output_format in IMAGE_FORMAT_MIME:
         result["default_output_format"] = output_format
     result["default_negative_prompt"] = _safe_text(stored.get("default_negative_prompt"), 4000)
+    result["image_retention_enabled"] = stored.get("image_retention_enabled") is True
+    try:
+        retention_days = int(stored.get("image_retention_days", 30))
+        if 1 <= retention_days <= IMAGE_RETENTION_MAX_DAYS:
+            result["image_retention_days"] = retention_days
+    except (TypeError, ValueError):
+        pass
     return result
 
 
@@ -837,6 +852,21 @@ def save_image_studio_settings(payload: dict) -> dict:
     if default_output_format not in IMAGE_FORMAT_MIME:
         raise ImageStudioError("默认输出格式仅支持 png、jpeg、webp。", "IMAGE_SETTINGS_FORMAT_INVALID")
     default_negative_prompt = _safe_text(payload.get("default_negative_prompt"), 4000)
+    image_retention_enabled = payload.get("image_retention_enabled", False)
+    if not isinstance(image_retention_enabled, bool):
+        raise ImageStudioError("图片自动清理开关格式无效。", "IMAGE_SETTINGS_RETENTION_INVALID")
+    raw_retention_days = payload.get("image_retention_days", 30)
+    if isinstance(raw_retention_days, bool):
+        raise ImageStudioError("图片保留周期必须是整数。", "IMAGE_SETTINGS_RETENTION_INVALID")
+    try:
+        image_retention_days = int(raw_retention_days)
+    except (TypeError, ValueError) as exc:
+        raise ImageStudioError("图片保留周期必须是整数。", "IMAGE_SETTINGS_RETENTION_INVALID") from exc
+    if not 1 <= image_retention_days <= IMAGE_RETENTION_MAX_DAYS:
+        raise ImageStudioError(
+            f"图片保留周期必须在 1–{IMAGE_RETENTION_MAX_DAYS} 天之间。",
+            "IMAGE_SETTINGS_RETENTION_INVALID",
+        )
 
     with SessionLocal.begin() as session:
         if default_model_id:
@@ -867,6 +897,8 @@ def save_image_studio_settings(payload: dict) -> dict:
             "default_quality": default_quality,
             "default_output_format": default_output_format,
             "default_negative_prompt": default_negative_prompt,
+            "image_retention_enabled": image_retention_enabled,
+            "image_retention_days": image_retention_days,
         }
         encoded = json.dumps(settings, ensure_ascii=False)
         row = session.get(AppSetting, (SYSTEM_COMPANY_ID, IMAGE_STUDIO_SETTINGS_KEY))
@@ -1609,6 +1641,11 @@ def _job_dict(session, row: ImageJob) -> dict:
     outputs = session.scalars(select(ImageJobOutput).where(ImageJobOutput.job_id == row.id).order_by(ImageJobOutput.request_index)).all()
     output_by_index = {output.request_index: output for output in outputs}
     asset_by_index = {asset.sort_order: asset for asset in assets}
+    active_asset_ids = {asset.id for asset in assets}
+    assets_cleaned = not assets and any(
+        output.status == "succeeded" and output.asset_id and output.asset_id not in active_asset_ids
+        for output in outputs
+    )
     output_slots = []
     for index in range(row.requested_images or 1):
         output = output_by_index.get(index)
@@ -1617,7 +1654,7 @@ def _job_dict(session, row: ImageJob) -> dict:
             output_slots.append({
                 "request_index": index,
                 "status": output.status,
-                "asset_id": output.asset_id,
+                "asset_id": output.asset_id if output.asset_id in active_asset_ids else None,
                 "error_message": output.error_message,
             })
         else:
@@ -1649,9 +1686,21 @@ def _job_dict(session, row: ImageJob) -> dict:
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
         "started_at": row.started_at.isoformat() if row.started_at else None,
         "finished_at": row.finished_at.isoformat() if row.finished_at else None,
+        "assets_cleaned": assets_cleaned,
         "outputs": output_slots,
         "assets": [
-            {"id": asset.id, "url": f"/api/images/{asset.id}", "mime": asset.mime, "bytes": asset.bytes, "width": asset.width, "height": asset.height, "sort_order": asset.sort_order, "actual_params": _json(asset.actual_params_json, {}), "revised_prompt": asset.revised_prompt}
+            {
+                "id": asset.id,
+                "url": f"/api/images/{asset.id}",
+                "thumbnail_url": f"/api/images/{asset.id}/thumbnail?v={IMAGE_THUMBNAIL_VERSION}",
+                "mime": asset.mime,
+                "bytes": asset.bytes,
+                "width": asset.width,
+                "height": asset.height,
+                "sort_order": asset.sort_order,
+                "actual_params": _json(asset.actual_params_json, {}),
+                "revised_prompt": asset.revised_prompt,
+            }
             for asset in assets
         ],
     }
@@ -3611,6 +3660,7 @@ def delete_job(job_id: str, owner_id: Optional[int] = None) -> bool:
                 image_storage.delete(asset.storage_key)
             except OSError:
                 logger.warning("无法删除生图结果：%s", asset.storage_key)
+            delete_asset_thumbnail_cache(asset.id)
             if backup_configured:
                 try:
                     image_storage.delete_backup_object(asset.id, asset.mime)
@@ -4169,6 +4219,35 @@ def delete_materials(owner_id: int, material_ids: list[str]) -> int:
     return len(storage_keys)
 
 
+def _thumbnail_cache_path(asset_id: str) -> Path:
+    digest = hashlib.sha256(asset_id.encode("utf-8")).hexdigest()
+    return IMAGE_THUMBNAILS_DIR / f"{digest}.v{IMAGE_THUMBNAIL_VERSION}.webp"
+
+
+def delete_asset_thumbnail_cache(asset_id: str) -> None:
+    try:
+        _thumbnail_cache_path(asset_id).unlink(missing_ok=True)
+    except OSError as exc:
+        logger.warning("清理生图缩略图缓存失败：%s (%s)", asset_id, type(exc).__name__)
+
+
+def _render_image_thumbnail(content: bytes) -> bytes:
+    from PIL import Image, ImageOps
+
+    with Image.open(io.BytesIO(content)) as source:
+        source.load()
+        image = ImageOps.exif_transpose(source)
+        image.thumbnail((IMAGE_THUMBNAIL_MAX_SIZE, IMAGE_THUMBNAIL_MAX_SIZE), Image.Resampling.LANCZOS)
+        has_alpha = image.mode in {"RGBA", "LA"} or "transparency" in image.info
+        if has_alpha and image.mode != "RGBA":
+            image = image.convert("RGBA")
+        elif not has_alpha and image.mode != "RGB":
+            image = image.convert("RGB")
+        output = io.BytesIO()
+        image.save(output, format="WEBP", quality=IMAGE_THUMBNAIL_QUALITY, method=4)
+        return output.getvalue()
+
+
 def get_asset(asset_id: str, owner_id: Optional[int] = None) -> Optional[dict]:
     with SessionLocal() as session:
         row = session.get(ImageAsset, asset_id)
@@ -4183,6 +4262,45 @@ def get_asset(asset_id: str, owner_id: Optional[int] = None) -> Optional[dict]:
             "width": row.width,
             "height": row.height,
         }
+
+
+def get_asset_thumbnail(asset_id: str, owner_id: Optional[int] = None) -> Optional[bytes]:
+    item = get_asset(asset_id, owner_id)
+    if not item:
+        return None
+    cache_path = _thumbnail_cache_path(asset_id)
+    try:
+        return cache_path.read_bytes()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        logger.warning("读取生图缩略图缓存失败：%s (%s)", asset_id, type(exc).__name__)
+    try:
+        content = image_storage.read_bytes(item["path"])
+        thumbnail = _render_image_thumbnail(content)
+    except Exception as exc:  # noqa: BLE001 - 图片解码和存储后端异常统一转为业务错误
+        logger.warning("生图缩略图生成失败：%s (%s)", asset_id, type(exc).__name__)
+        raise ImageStudioError("生图结果暂时无法生成缩略图。", "IMAGE_THUMBNAIL_FAILED") from exc
+    temporary_path = cache_path.with_name(f"{cache_path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary_path.write_bytes(thumbnail)
+        os.replace(temporary_path, cache_path)
+    except OSError as exc:
+        logger.warning("写入生图缩略图缓存失败：%s (%s)", asset_id, type(exc).__name__)
+        try:
+            temporary_path.unlink(missing_ok=True)
+        except OSError as cleanup_exc:
+            logger.warning("清理生图缩略图临时文件失败：%s (%s)", asset_id, type(cleanup_exc).__name__)
+    return thumbnail
+
+
+def read_asset_bytes(item: dict) -> bytes:
+    try:
+        return image_storage.read_bytes(item["path"])
+    except Exception as exc:  # noqa: BLE001 - 存储后端异常转为统一业务错误
+        logger.warning("读取生图结果失败：%s (%s)", item.get("filename", ""), type(exc).__name__)
+        raise ImageStudioError("生图结果内容暂时无法读取。", "IMAGE_ASSET_UNAVAILABLE") from exc
 
 
 def list_assets(limit: int = 100, offset: int = 0, query: str = "") -> dict:
@@ -4261,6 +4379,7 @@ def delete_admin_assets(asset_ids: list[str]) -> dict:
         except Exception as exc:  # noqa: BLE001 - 继续逐项清理并向后台返回失败资产
             errors.append({"id": asset_id, "storage": "primary", "error": type(exc).__name__})
             logger.warning("删除主生图对象失败：%s (%s)", asset_id, type(exc).__name__)
+        delete_asset_thumbnail_cache(asset_id)
         if backup_configured:
             try:
                 image_storage.delete_backup_object(asset_id, mime)
@@ -4268,6 +4387,112 @@ def delete_admin_assets(asset_ids: list[str]) -> dict:
                 errors.append({"id": asset_id, "storage": "backup", "error": type(exc).__name__})
                 logger.warning("删除备份生图对象失败：%s (%s)", asset_id, type(exc).__name__)
     return {"deleted": len(staged), "requested": len(ids), "missing": len(ids) - len(staged), "errors": errors}
+
+
+def cleanup_expired_image_assets(
+    retention_days: int,
+    batch_size: int = IMAGE_RETENTION_BATCH_SIZE,
+    max_batches: int = IMAGE_RETENTION_MAX_BATCHES,
+) -> dict:
+    if isinstance(retention_days, bool):
+        raise ImageStudioError("图片保留周期必须是整数。", "IMAGE_SETTINGS_RETENTION_INVALID")
+    try:
+        parsed_retention_days = int(retention_days)
+    except (TypeError, ValueError) as exc:
+        raise ImageStudioError("图片保留周期必须是整数。", "IMAGE_SETTINGS_RETENTION_INVALID") from exc
+    if not 1 <= parsed_retention_days <= IMAGE_RETENTION_MAX_DAYS:
+        raise ImageStudioError(
+            f"图片保留周期必须在 1–{IMAGE_RETENTION_MAX_DAYS} 天之间。",
+            "IMAGE_SETTINGS_RETENTION_INVALID",
+        )
+    retention_days = parsed_retention_days
+    batch_size = max(1, int(batch_size))
+    max_batches = max(1, int(max_batches))
+    cutoff = now() - timedelta(days=retention_days)
+    backup_configured = image_storage.admin_configuration()["backup"]["configured"]
+    failed_ids: set[str] = set()
+    errors: list[dict] = []
+    deleted_assets = 0
+    deleted_backups = 0
+    freed_bytes = 0
+    truncated = False
+
+    for _batch_index in range(max_batches):
+        with SessionLocal() as session:
+            statement = (
+                select(ImageAsset)
+                .join(ImageJob, ImageJob.id == ImageAsset.job_id)
+                .where(
+                    ImageAsset.deleted_at.is_(None),
+                    ImageAsset.created_at <= cutoff,
+                    ImageJob.status.notin_(("queued", "running", "needs_review")),
+                )
+                .order_by(ImageAsset.created_at.asc(), ImageAsset.id.asc())
+            )
+            if failed_ids:
+                statement = statement.where(ImageAsset.id.notin_(failed_ids))
+            candidates = [
+                (row.id, row.storage_key, row.mime, int(row.bytes or 0))
+                for row in session.scalars(statement.limit(batch_size)).all()
+            ]
+        if not candidates:
+            break
+
+        ready: list[tuple[str, int]] = []
+        for asset_id, storage_key, mime, size_bytes in candidates:
+            try:
+                image_storage.delete(storage_key)
+            except Exception as exc:  # noqa: BLE001 - 单个对象清理失败时保留记录，下次继续重试
+                failed_ids.add(asset_id)
+                errors.append({"id": asset_id, "storage": "primary", "error": type(exc).__name__})
+                logger.warning("自动清理生图对象失败：%s (%s)", asset_id, type(exc).__name__)
+                continue
+            delete_asset_thumbnail_cache(asset_id)
+            if backup_configured:
+                try:
+                    image_storage.delete_backup_object(asset_id, mime)
+                    deleted_backups += 1
+                except Exception as exc:  # noqa: BLE001 - 主对象已清理，备份清理错误单独记录
+                    errors.append({"id": asset_id, "storage": "backup", "error": type(exc).__name__})
+                    logger.warning("自动清理生图备份失败：%s (%s)", asset_id, type(exc).__name__)
+            ready.append((asset_id, size_bytes))
+
+        if ready:
+            ready_ids = [asset_id for asset_id, _size in ready]
+            size_by_id = dict(ready)
+            deleted_at = now()
+            with SessionLocal.begin() as session:
+                rows = session.scalars(select(ImageAsset).where(
+                    ImageAsset.id.in_(ready_ids),
+                    ImageAsset.deleted_at.is_(None),
+                ).with_for_update()).all()
+                for row in rows:
+                    row.deleted_at = deleted_at
+                updated_ids = [row.id for row in rows]
+            deleted_assets += len(updated_ids)
+            freed_bytes += sum(size_by_id[asset_id] for asset_id in updated_ids)
+
+        if len(candidates) < batch_size:
+            break
+    else:
+        truncated = True
+
+    result = {
+        "deleted_assets": deleted_assets,
+        "deleted_backups": deleted_backups,
+        "freed_bytes": freed_bytes,
+        "failed": len(errors),
+        "errors": errors[:50],
+        "retention_days": retention_days,
+        "cutoff": cutoff.isoformat(),
+        "truncated": truncated,
+    }
+    if deleted_assets or errors:
+        logger.info(
+            "Image retention cleanup finished: deleted=%s backups=%s freed_bytes=%s failed=%s truncated=%s",
+            deleted_assets, deleted_backups, freed_bytes, len(errors), truncated,
+        )
+    return result
 
 
 def image_storage_overview() -> dict:
@@ -4419,7 +4644,7 @@ def image_billing(period: str = "") -> dict:
     with SessionLocal() as session:
         rows = session.execute(
             select(ImageAsset, ImageJob).join(ImageJob, ImageJob.id == ImageAsset.job_id).where(
-                ImageAsset.deleted_at.is_(None), ImageJob.deleted_at.is_(None),
+                ImageJob.deleted_at.is_(None),
                 ImageAsset.created_at >= start_utc, ImageAsset.created_at < end_utc,
             )
         ).all()

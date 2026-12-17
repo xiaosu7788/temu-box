@@ -339,10 +339,14 @@ def test_image_basic_settings_round_trip_and_validation():
             "default_quality": "high",
             "default_output_format": "webp",
             "default_negative_prompt": "模糊，畸变",
+            "image_retention_enabled": True,
+            "image_retention_days": 45,
         })
         assert saved["default_model_id"] == "settings-model"
         assert saved["default_size"] == "16:9"
         assert saved["default_count"] == 3
+        assert saved["image_retention_enabled"] is True
+        assert saved["image_retention_days"] == 45
         assert image_studio.image_studio_settings() == saved
         state = image_studio.availability()
         assert state["default_model_id"] == "settings-model"
@@ -354,6 +358,9 @@ def test_image_basic_settings_round_trip_and_validation():
         with pytest.raises(image_studio.ImageStudioError) as model_error:
             image_studio.save_image_studio_settings({**saved, "default_model_id": "missing-model"})
         assert model_error.value.code == "IMAGE_SETTINGS_MODEL_INVALID"
+        with pytest.raises(image_studio.ImageStudioError) as retention_error:
+            image_studio.save_image_studio_settings({**saved, "image_retention_days": 0})
+        assert retention_error.value.code == "IMAGE_SETTINGS_RETENTION_INVALID"
     finally:
         image_studio.save_image_studio_settings(dict(image_studio.DEFAULT_IMAGE_STUDIO_SETTINGS))
         image_studio.delete_channel(channel["id"])

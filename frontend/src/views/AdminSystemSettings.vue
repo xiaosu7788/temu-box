@@ -69,14 +69,17 @@ async function save() {
 }
 
 async function cleanupNow() {
-  if (!await confirmAction('立即执行一次清理？将删除超过保留期限的任务文件和审计日志。', '手动清理')) return
+  if (!await confirmAction('立即执行一次清理？将删除超过保留期限的任务文件、审计日志和已启用的生成结果图片。', '手动清理')) return
   cleaning.value = true
   try {
     const result = await runAdminCleanup()
+    const deletedImages = Number(result.image_assets?.deleted_assets || 0)
     if (result.skipped) {
-      notifySuccess('自动清理当前已关闭，未执行清理')
+      notifySuccess(deletedImages
+        ? `生图图片清理完成：删除 ${deletedImages} 张；其他自动清理当前已关闭`
+        : '自动清理当前已关闭，未执行清理')
     } else {
-      notifySuccess(`清理完成：删除 ${result.removed_task_dirs} 个订单任务、${result.removed_activity_dirs} 个活动任务、${result.pruned_audit_logs} 条过期审计日志`)
+      notifySuccess(`清理完成：删除 ${result.removed_task_dirs} 个订单任务、${result.removed_activity_dirs} 个活动任务、${result.pruned_audit_logs} 条过期审计日志、${deletedImages} 张生成图片`)
     }
     await load()
   } catch (error) {

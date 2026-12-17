@@ -655,6 +655,13 @@ function showJobDetails(job: ImageJob, assetIndex = 0) {
     : assetIndex
 }
 
+function fallbackThumbnailToOriginal(event: Event, originalUrl: string) {
+  const image = event.target
+  if (!(image instanceof HTMLImageElement) || image.dataset.thumbnailFallback === '1') return
+  image.dataset.thumbnailFallback = '1'
+  image.src = originalUrl
+}
+
 function openJobImage(job: ImageJob, asset: ImageJob['assets'][number] | null = job.assets[0]) {
   previewJob.value = job
   const sortedIndex = asset ? [...job.assets].sort((left, right) => left.sort_order - right.sort_order).findIndex((item) => item.id === asset.id) : 0
@@ -789,25 +796,34 @@ function beginResultSelection(event: PointerEvent) {
 
 function updateResultSelectionAt(clientX: number, clientY: number) {
   if (!selectionOrigin || !resultGrid.value) return
-  const bounds = resultGrid.value.getBoundingClientRect()
-  const currentX = clientX - bounds.left + resultGrid.value.scrollLeft
-  const currentY = clientY - bounds.top + resultGrid.value.scrollTop
-  const left = Math.min(selectionOrigin.gridX, currentX)
-  const top = Math.min(selectionOrigin.gridY, currentY)
-  const right = Math.max(selectionOrigin.gridX, currentX)
-  const bottom = Math.max(selectionOrigin.gridY, currentY)
-  selectionBox.value = { left, top, width: right - left, height: bottom - top }
+  const grid = resultGrid.value
+  const bounds = grid.getBoundingClientRect()
+  const scrollLeft = grid.scrollLeft
+  const scrollTop = grid.scrollTop
+  const currentX = clientX - bounds.left + scrollLeft
+  const currentY = clientY - bounds.top + scrollTop
+  const contentLeft = Math.min(selectionOrigin.gridX, currentX)
+  const contentTop = Math.min(selectionOrigin.gridY, currentY)
+  const contentRight = Math.max(selectionOrigin.gridX, currentX)
+  const contentBottom = Math.max(selectionOrigin.gridY, currentY)
 
-  const viewportBox = {
-    left: Math.min(selectionOrigin.clientX, clientX),
-    top: Math.min(selectionOrigin.clientY, clientY),
-    right: Math.max(selectionOrigin.clientX, clientX),
-    bottom: Math.max(selectionOrigin.clientY, clientY),
-  }
+  // 框选矩形绘制在滚动容器外的覆盖层中，只显示当前可见部分，不参与 scrollHeight 计算。
+  const boxLeft = Math.max(0, Math.min(bounds.width, contentLeft - scrollLeft))
+  const boxTop = Math.max(0, Math.min(bounds.height, contentTop - scrollTop))
+  const boxRight = Math.max(0, Math.min(bounds.width, contentRight - scrollLeft))
+  const boxBottom = Math.max(0, Math.min(bounds.height, contentBottom - scrollTop))
+  selectionBox.value = boxRight > boxLeft && boxBottom > boxTop
+    ? { left: boxLeft, top: boxTop, width: boxRight - boxLeft, height: boxBottom - boxTop }
+    : null
+
   const selected = new Set(selectionOrigin.initial)
-  for (const card of resultGrid.value.querySelectorAll<HTMLElement>('[data-job-id]')) {
+  for (const card of grid.querySelectorAll<HTMLElement>('[data-job-id]')) {
     const cardBounds = card.getBoundingClientRect()
-    if (cardBounds.left < viewportBox.right && cardBounds.right > viewportBox.left && cardBounds.top < viewportBox.bottom && cardBounds.bottom > viewportBox.top) {
+    const cardLeft = cardBounds.left - bounds.left + scrollLeft
+    const cardRight = cardBounds.right - bounds.left + scrollLeft
+    const cardTop = cardBounds.top - bounds.top + scrollTop
+    const cardBottom = cardBounds.bottom - bounds.top + scrollTop
+    if (cardLeft < contentRight && cardRight > contentLeft && cardTop < contentBottom && cardBottom > contentTop) {
       const id = card.dataset.jobId
       if (id) selected.add(id)
     }
@@ -1113,21 +1129,22 @@ function aggregateBatchCard(batchId: string, children: ImageJob[], activeBatch: 
   const allChildrenCreated = ordered.length >= prompts.length
   const allOutputsTerminal = outputs.length > 0 && outputs.every((output) => terminalStatuses.has(output.status))
   const hasAssets = assets.length > 0
+  const hasSuccessfulOutputs = outputs.some((output) => output.status === 'succeeded')
   let status = 'queued'
   if (batchData?.status === 'cancelled' || !hasAssets && allOutputsTerminal && outputs.every((output) => output.status === 'cancelled')) {
     status = 'cancelled'
   } else if (batchData?.status === 'paused') {
     status = ordered.some((job) => job.status === 'needs_review') ? 'needs_review' : 'paused'
   } else if (batchData?.status === 'failed') {
-    status = hasAssets ? 'succeeded' : 'failed'
+    status = hasAssets || hasSuccessfulOutputs ? 'succeeded' : 'failed'
   } else if (allChildrenCreated && allOutputsTerminal) {
-    status = hasAssets ? 'succeeded' : ordered.every((job) => job.status === 'cancelled') ? 'cancelled' : 'failed'
+    status = hasAssets || hasSuccessfulOutputs ? 'succeeded' : ordered.every((job) => job.status === 'cancelled') ? 'cancelled' : 'failed'
   } else if (ordered.some((job) => job.status === 'needs_review')) {
     status = 'needs_review'
   } else if (ordered.some((job) => job.status === 'running')) {
     status = 'running'
   } else if (batchData?.status === 'completed') {
-    status = hasAssets ? 'succeeded' : 'failed'
+    status = hasAssets || hasSuccessfulOutputs ? 'succeeded' : 'failed'
   }
 
   const completedOutputs = outputs.filter((output) => output.status !== 'pending').length
@@ -1526,17 +1543,19 @@ onBeforeUnmount(() => {
             <el-select v-model="status" clearable placeholder="全部状态"><el-option label="排队中" value="queued" /><el-option label="生成中" value="running" /><el-option label="已完成" value="succeeded" /><el-option label="失败" value="failed" /><el-option label="超时" value="timed_out" /><el-option label="待确认" value="needs_review" /><el-option label="已取消" value="cancelled" /></el-select>
           </div>
         </div>
-        <div ref="resultGrid" v-loading="loading" class="result-grid" :class="{ 'has-selection': selectedJobIds.size }" @pointerdown="beginResultSelection" @click.self="onResultGridClick">
-          <article v-for="job in displayJobs" :key="job.id" :data-job-id="job.id" class="result-job-card" :class="{ 'is-selected': selectedJobIds.has(job.id) }" @click="onJobCardClick(job, $event)">
+        <div class="result-grid-shell">
+          <div ref="resultGrid" v-loading="loading" class="result-grid" :class="{ 'has-selection': selectedJobIds.size }" @pointerdown="beginResultSelection" @click.self="onResultGridClick">
+            <article v-for="job in displayJobs" :key="job.id" :data-job-id="job.id" class="result-job-card" :class="{ 'is-selected': selectedJobIds.has(job.id) }" @click="onJobCardClick(job, $event)">
             <div class="result-image-stage">
               <button v-if="job.assets.length" type="button" class="result-image-open" aria-label="预览生成图片" @click.stop="onResultImageClick(job, job.assets[0], $event)">
-                <img class="result-image-preview" :src="job.assets[0].url" alt="生成结果" loading="lazy" draggable="false" data-image-quick-menu="true" :data-image-job-id="job.id" :data-image-asset-id="job.assets[0].id" :data-image-original-src="job.assets[0].url" :data-image-mime="job.assets[0].mime" :data-image-output-count="job.assets.length" @dragstart.prevent />
+                <img class="result-image-preview" :src="job.assets[0].thumbnail_url || job.assets[0].url" alt="生成结果" loading="lazy" decoding="async" draggable="false" data-image-quick-menu="true" :data-image-job-id="job.id" :data-image-asset-id="job.assets[0].id" :data-image-original-src="job.assets[0].url" :data-image-mime="job.assets[0].mime" :data-image-output-count="job.assets.length" @dragstart.prevent @error="fallbackThumbnailToOriginal($event, job.assets[0].url)" />
               </button>
               <div v-else class="result-placeholder">
                 <el-icon v-if="['queued', 'running'].includes(job.status)" class="is-spinning"><Refresh /></el-icon>
                 <el-icon v-else><Picture /></el-icon>
-                <strong>{{ job.status === 'running' ? '生成中' : job.status === 'queued' ? '排队中' : job.status === 'needs_review' ? '待确认' : job.status === 'timed_out' ? '任务超时' : job.status === 'failed' ? '生成失败' : '暂无结果' }}</strong>
-                <span v-if="job.status === 'running'">{{ job.stage === 'running' ? '正在处理图片' : '正在提交任务' }}</span>
+                <strong>{{ job.assets_cleaned ? '图片已清理' : job.status === 'running' ? '生成中' : job.status === 'queued' ? '排队中' : job.status === 'needs_review' ? '待确认' : job.status === 'timed_out' ? '任务超时' : job.status === 'failed' ? '生成失败' : '暂无结果' }}</strong>
+                <span v-if="job.assets_cleaned">生成结果已超过保留期或被管理员清理</span>
+                <span v-else-if="job.status === 'running'">{{ job.stage === 'running' ? '正在处理图片' : '正在提交任务' }}</span>
                 <span v-else-if="job.error_message">{{ job.error_message }}</span>
                 <el-progress v-if="['queued', 'running'].includes(job.status)" :percentage="job.progress || 8" :show-text="false" />
               </div>
@@ -1544,7 +1563,7 @@ onBeforeUnmount(() => {
                 <el-tag v-if="job.status !== 'succeeded' || job.outputs.some((output) => output.status === 'failed' || output.status === 'cancelled')" size="small" :type="jobStatusType(job)">{{ jobStatusLabel(job) }}</el-tag>
                 <span class="result-duration"><el-icon><Timer /></el-icon>{{ durationLabel(job) }}</span>
               </div>
-              <span v-if="job.params.batch_id" class="result-image-count">{{ job.assets.length }} / {{ job.requested_images }} 张</span>
+              <span v-if="job.params.batch_id" class="result-image-count">{{ job.assets_cleaned ? '图片已清理' : `${job.assets.length} / ${job.requested_images} 张` }}</span>
               <span v-else-if="job.status === 'succeeded' && job.outputs.some((output) => output.status === 'failed' || output.status === 'cancelled')" class="result-image-count">成功 {{ job.assets.length }} · 失败 {{ job.outputs.filter((output) => output.status === 'failed' || output.status === 'cancelled').length }}</span>
               <span v-else-if="job.assets.length > 1" class="result-image-count">{{ job.assets.length }} 张</span>
               <span v-if="job.assets.length" class="result-image-hover"><el-icon><Picture /></el-icon>预览</span>
@@ -1570,12 +1589,13 @@ onBeforeUnmount(() => {
                 <el-button link type="danger" :icon="Delete" aria-label="删除任务" title="删除任务" @click.stop="remove(job)" />
               </div>
             </div>
-          </article>
-          <div v-if="selectionBox" class="result-selection-box" :style="{ left: `${selectionBox.left}px`, top: `${selectionBox.top}px`, width: `${selectionBox.width}px`, height: `${selectionBox.height}px` }" />
-          <div v-if="!loading && !displayJobs.length" class="results-empty-canvas"><el-icon><Picture /></el-icon><strong>还没有生成结果</strong><span>写下提示词或添加参考图，第一张作品会出现在这里。</span></div>
-          <div v-if="nextCursor || loadingMore" ref="loadMoreSentinel" class="load-more-sentinel">
-            {{ loadingMore ? '正在加载更多任务…' : '继续下滑加载历史任务' }}
+            </article>
+            <div v-if="!loading && !displayJobs.length" class="results-empty-canvas"><el-icon><Picture /></el-icon><strong>还没有生成结果</strong><span>写下提示词或添加参考图，第一张作品会出现在这里。</span></div>
+            <div v-if="nextCursor || loadingMore" ref="loadMoreSentinel" class="load-more-sentinel">
+              {{ loadingMore ? '正在加载更多任务…' : '继续下滑加载历史任务' }}
+            </div>
           </div>
+          <div v-if="selectionBox" class="result-selection-box" :style="{ left: `${selectionBox.left}px`, top: `${selectionBox.top}px`, width: `${selectionBox.width}px`, height: `${selectionBox.height}px` }" />
         </div>
         <div v-if="selectedJobIds.size" class="result-selection-toolbar" role="toolbar" aria-label="已选任务操作">
           <span>已选择 {{ selectedJobIds.size }} 个任务</span>
@@ -1680,12 +1700,12 @@ onBeforeUnmount(() => {
           </button>
           <div v-else class="result-detail-empty" :class="{ 'is-error': activeOutput?.status === 'failed' || activeOutput?.status === 'cancelled' || ['failed', 'timed_out', 'cancelled'].includes(activeResult.status) }">
             <el-icon><Close /></el-icon>
-            <strong>{{ activeOutput?.status === 'failed' || activeOutput?.status === 'cancelled' ? `第 ${activeAssetIndex + 1} 张生成失败` : jobStatusLabel(activeResult) }}</strong>
-            <span>{{ activeOutput?.error_message || activeResult.error_message || '这个任务暂时没有可查看的图片。' }}</span>
+            <strong>{{ activeResult.assets_cleaned ? '图片已清理' : activeOutput?.status === 'failed' || activeOutput?.status === 'cancelled' ? `第 ${activeAssetIndex + 1} 张生成失败` : jobStatusLabel(activeResult) }}</strong>
+            <span>{{ activeResult.assets_cleaned ? '生成结果已超过服务器保留期或被管理员清理，任务记录仍然保留。' : activeOutput?.error_message || activeResult.error_message || '这个任务暂时没有可查看的图片。' }}</span>
           </div>
           <div v-if="activeResultSlots.length > 1" class="result-detail-thumbnails">
             <button v-for="slot in activeResultSlots" :key="`${activeResult.id}-${slot.index}`" type="button" :class="{ active: activeAssetIndex === slot.index }" :aria-label="slot.asset ? `查看第 ${slot.index + 1} 张图片` : `查看第 ${slot.index + 1} 张任务状态`" @click="activeAssetIndex = slot.index">
-              <img v-if="slot.asset" :src="slot.asset.url" :alt="`结果 ${slot.index + 1}`" data-image-quick-menu="true" :data-image-job-id="activeResult.id" :data-image-asset-id="slot.asset.id" :data-image-original-src="slot.asset.url" :data-image-mime="slot.asset.mime" :data-image-output-count="activeResult.assets.length" />
+              <img v-if="slot.asset" :src="slot.asset.thumbnail_url || slot.asset.url" :alt="`结果 ${slot.index + 1}`" loading="lazy" decoding="async" data-image-quick-menu="true" :data-image-job-id="activeResult.id" :data-image-asset-id="slot.asset.id" :data-image-original-src="slot.asset.url" :data-image-mime="slot.asset.mime" :data-image-output-count="activeResult.assets.length" @error="fallbackThumbnailToOriginal($event, slot.asset.url)" />
               <el-icon v-else><Refresh v-if="['queued', 'running'].includes(activeResult.status) && slot.output?.status === 'pending'" /><Close v-else /></el-icon>
             </button>
           </div>
@@ -1874,7 +1894,8 @@ onBeforeUnmount(() => {
 .batch-error, .result-output-warning { margin: 0; color: var(--danger, #d92d20); }
 .results-filters .el-input { width: 220px; }
 .results-filters .el-select { width: 110px; }
-.result-grid { min-height: 0; flex: 1; overflow: auto; overscroll-behavior: contain; scroll-padding-block: 12px; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); grid-auto-rows: max-content; align-content: start; gap: 12px; padding: 16px; }
+.result-grid-shell { position: relative; display: flex; min-width: 0; min-height: 0; flex: 1; overflow: hidden; }
+.result-grid { min-width: 0; min-height: 0; flex: 1; overflow: auto; overscroll-behavior: contain; scroll-padding-block: 12px; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); grid-auto-rows: max-content; align-content: start; gap: 12px; padding: 16px; }
 .load-more-sentinel { grid-column: 1 / -1; padding: 12px; color: var(--text-muted); font-size: 12px; text-align: center; }
 .result-job-card { min-width: 0; overflow: hidden; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 9px; }
 .result-job-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 10px 8px; color: var(--text-muted); font-size: 11px; }
@@ -2014,7 +2035,7 @@ onBeforeUnmount(() => {
 .result-placeholder > span { display: -webkit-box; max-width: 100%; overflow: hidden; line-height: 1.5; text-overflow: ellipsis; white-space: normal; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
 .result-placeholder .is-spinning { animation: image-studio-spin 1.2s linear infinite; }
 @keyframes image-studio-spin { to { transform: rotate(360deg); } }
-.result-selection-box { position: absolute; z-index: 3; pointer-events: none; background: color-mix(in srgb, var(--primary) 14%, transparent); border: 1px solid color-mix(in srgb, var(--primary) 60%, transparent); }
+.result-selection-box { position: absolute; z-index: 3; box-sizing: border-box; pointer-events: none; background: color-mix(in srgb, var(--primary) 14%, transparent); border: 1px solid color-mix(in srgb, var(--primary) 60%, transparent); }
 .result-selection-toolbar { position: absolute; bottom: 14px; left: 50%; z-index: 6; display: flex; align-items: center; gap: 4px; width: max-content; max-width: calc(100% - 24px); margin: 0; padding: 4px 8px; color: var(--text-strong); background: rgba(255,255,255,.94); border: 1px solid var(--border); border-radius: 999px; box-shadow: 0 12px 32px rgba(16,24,40,.16); backdrop-filter: blur(12px); font-size: 11px; transform: translateX(-50%); }
 :global(body.image-studio-drag-selecting), :global(body.image-studio-drag-selecting *) { user-select: none !important; }
 :global(body.image-studio-drag-selecting) .result-grid { cursor: crosshair; }

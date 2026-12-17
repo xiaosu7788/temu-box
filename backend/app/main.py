@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import urllib.request
@@ -2814,7 +2815,7 @@ def tools_index(_user: dict = Depends(current_user), company: Optional[int] = De
 
 @app.get("/api/tools/{tool_code}")
 def tool_detail(tool_code: str, _user: dict = Depends(current_user), company: Optional[int] = Depends(company_scope)):
-    tool = tool_service.get_tool(tool_code)
+    tool = tool_service.get_tool(tool_code, company)
     if tool is None:
         raise HTTPException(status_code=404, detail="工具不存在")
     config, meta = tool_service.resolve_config(tool_code, company)
@@ -2846,11 +2847,31 @@ def admin_tools(_admin: dict = Depends(admin_access), company: Optional[int] = D
 
 @app.get("/api/admin/tools/{tool_code}")
 def admin_tool_detail(tool_code: str, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
-    tool = tool_service.get_tool(tool_code)
+    tool = tool_service.get_tool(tool_code, company)
     if tool is None:
         raise HTTPException(status_code=404, detail="工具不存在")
     config, meta = tool_service.resolve_config(tool_code, company)
     return {"tool": tool, "config": config, "meta": meta, "defaults": tool_service.DEFAULTS.get(tool_code, {})}
+
+
+@app.put("/api/admin/tools/{tool_code}/title")
+def admin_update_tool_title(tool_code: str, payload: dict, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
+    try:
+        tool = tool_service.update_title(tool_code, payload.get("name"), company)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    audit.record(_admin, "tool.title.update", "tool", tool_code, f"更新工具标题为「{tool['name']}」", request)
+    return {"message": "工具标题已保存", "tool": tool}
+
+
+@app.delete("/api/admin/tools/{tool_code}/title")
+def admin_reset_tool_title(tool_code: str, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
+    try:
+        tool = tool_service.reset_title(tool_code, company)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    audit.record(_admin, "tool.title.reset", "tool", tool_code, f"恢复工具默认标题「{tool['name']}」", request)
+    return {"message": "已恢复默认标题", "tool": tool}
 
 
 @app.put("/api/admin/tools/{tool_code}")
@@ -2896,9 +2917,32 @@ def admin_reset_tool(tool_code: str, request: Request, _admin: dict = Depends(ad
 
 # ==================== 生图工作台 ====================
 
+_PRIVATE_IMAGE_CACHE_CONTROL = "private, max-age=31536000, immutable"
+
+
 def _image_error(exc: image_studio.ImageStudioError) -> HTTPException:
     status_code = 429 if exc.code in {"IMAGE_DAILY_LIMIT", "IMAGE_CONCURRENCY_LIMIT", "IMAGE_STORAGE_QUOTA", "IMAGE_MATERIAL_LIMIT", "IMAGE_POINTS_INSUFFICIENT"} else 409
     return HTTPException(status_code=status_code, detail={"code": exc.code, "message": str(exc)})
+
+
+def _private_image_cache_headers() -> dict[str, str]:
+    return {"Cache-Control": _PRIVATE_IMAGE_CACHE_CONTROL, "Vary": "Cookie"}
+
+
+def _image_asset_response(item: dict) -> Response:
+    headers = _private_image_cache_headers()
+    if item.get("url", "").startswith("http"):
+        return Response(
+            content=image_studio.read_asset_bytes(item),
+            media_type=item["mime"],
+            headers=headers,
+        )
+    return FileResponse(
+        item["path"],
+        media_type=item["mime"],
+        filename=item["filename"],
+        headers=headers,
+    )
 
 
 @app.get("/api/image/availability")
@@ -3116,14 +3160,32 @@ def bulk_delete_image_jobs(payload: Optional[dict] = Body(default=None), user: d
         raise _image_error(exc) from exc
 
 
+@app.get("/api/images/{asset_id}/thumbnail")
+def image_asset_thumbnail(asset_id: str, request: Request, user: dict = Depends(current_user)):
+    try:
+        content = image_studio.get_asset_thumbnail(asset_id, user["id"])
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    if content is None:
+        raise HTTPException(status_code=404, detail="生图结果不存在")
+    etag = f'"{hashlib.sha256(content).hexdigest()}"'
+    headers = _private_image_cache_headers()
+    headers["ETag"] = etag
+    requested_etags = {value.strip() for value in request.headers.get("if-none-match", "").split(",") if value.strip()}
+    if etag in requested_etags:
+        return Response(status_code=304, headers=headers)
+    return Response(content=content, media_type="image/webp", headers=headers)
+
+
 @app.get("/api/images/{asset_id}")
 def image_asset_file(asset_id: str, user: dict = Depends(current_user)):
     item = image_studio.get_asset(asset_id, user["id"])
     if not item:
         raise HTTPException(status_code=404, detail="生图结果不存在")
-    if item.get("url", "").startswith("http"):
-        return RedirectResponse(item["url"], status_code=307)
-    return FileResponse(item["path"], media_type=item["mime"], filename=item["filename"])
+    try:
+        return _image_asset_response(item)
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
 
 
 @app.get("/api/image-gallery/export")
@@ -3184,7 +3246,11 @@ def admin_update_image_basic_settings(payload: dict, request: Request, admin: di
         "image.settings.update",
         "image_settings",
         "defaults",
-        f"更新生图基础配置：模型 {result['default_model_id'] or '自动'}，比例 {result['default_size']}，{result['default_count']} 张",
+        (
+            f"更新生图基础配置：模型 {result['default_model_id'] or '自动'}，比例 {result['default_size']}，"
+            f"{result['default_count']} 张；图片自动清理"
+            f"{'开启，保留 ' + str(result['image_retention_days']) + ' 天' if result['image_retention_enabled'] else '关闭'}"
+        ),
         request,
     )
     return result
@@ -3295,9 +3361,10 @@ def admin_image_asset_file(asset_id: str, _admin: dict = Depends(admin_access)):
     item = image_studio.get_asset(asset_id)
     if not item:
         raise HTTPException(status_code=404, detail="生图结果不存在")
-    if item.get("url", "").startswith("http"):
-        return RedirectResponse(item["url"], status_code=307)
-    return FileResponse(item["path"], media_type=item["mime"], filename=item["filename"])
+    try:
+        return _image_asset_response(item)
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
 
 
 @app.get("/api/admin/image/billing")

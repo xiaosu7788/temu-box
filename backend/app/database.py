@@ -127,8 +127,8 @@ class Region(Base):
 class ToolConfig(Base):
     """工具参数（按公司隔离）。
 
-    工具本身（名称/说明/分类/图标）是代码里的静态目录，只有**参数**需要落库，
-    这样新增工具不用建表，改参数又不用发版。
+    工具的默认名称/说明/分类/图标是代码里的静态目录；公司自定义标题存 AppSetting，
+    这里只保存可调整参数，这样新增工具不用建表，改标题和参数又不用发版。
     """
 
     __tablename__ = "tool_configs"
@@ -3391,6 +3391,46 @@ def load_batch_state(user_id: int) -> Optional[dict]:
 
 
 # ==================== 工具参数（按公司隔离） ====================
+
+TOOL_TITLE_SETTING_PREFIX = "tool_title:"
+
+
+def _tool_title_setting_key(tool_code: str) -> str:
+    return f"{TOOL_TITLE_SETTING_PREFIX}{tool_code}"
+
+
+def get_tool_title(tool_code: str, company_id: Optional[int] = None) -> Optional[str]:
+    """读取公司自定义的工具标题；未设置时返回 None，由调用方使用目录默认标题。"""
+    with db_session() as session:
+        cid = _company_or_default(session, company_id)
+        row = session.get(AppSetting, (cid, _tool_title_setting_key(tool_code)))
+        title = (row.value or "").strip() if row else ""
+        return title or None
+
+
+def save_tool_title(tool_code: str, title: str, company_id: Optional[int] = None) -> str:
+    """保存公司自定义工具标题。"""
+    with db_session() as session:
+        cid = _company_or_default(session, company_id)
+        key = _tool_title_setting_key(tool_code)
+        row = session.get(AppSetting, (cid, key))
+        if row is None:
+            session.add(AppSetting(company_id=cid, key=key, value=title))
+        else:
+            row.value = title
+            row.updated_at = datetime.now(timezone.utc)
+        return title
+
+
+def reset_tool_title(tool_code: str, company_id: Optional[int] = None) -> bool:
+    """删除公司自定义标题，恢复工具目录里的默认标题。"""
+    with db_session() as session:
+        cid = _company_or_default(session, company_id)
+        row = session.get(AppSetting, (cid, _tool_title_setting_key(tool_code)))
+        if row is None:
+            return False
+        session.delete(row)
+        return True
 
 
 def get_tool_config(tool_code: str, company_id: Optional[int] = None) -> Optional[dict]:

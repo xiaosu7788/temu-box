@@ -1085,6 +1085,14 @@ export interface CleanupResult {
   removed_task_dirs: number
   removed_activity_dirs: number
   pruned_audit_logs: number
+  image_assets?: {
+    skipped?: boolean
+    reason?: string
+    deleted_assets?: number
+    deleted_backups?: number
+    freed_bytes?: number
+    failed?: number
+  }
   retention_days: number
 }
 
