@@ -1671,6 +1671,7 @@ def _batch_dict(session, batch: ImageJobBatch) -> dict:
         "status": batch.status,
         "prompts": prompts,
         "prompt_counts": _json(batch.prompt_counts_json, []),
+        "params": _json(batch.params_json, {}),
         "next_index": batch.next_index,
         "created_jobs": batch.created_jobs,
         "completed_jobs": batch.completed_jobs,
@@ -1688,7 +1689,7 @@ def _create_next_batch_job(session, batch: ImageJobBatch) -> Optional[str]:
     if _active_job_count(session, batch.owner_id) >= IMAGE_ACTIVE_JOB_LIMIT:
         return None
     if batch.status != "active" or batch.next_index >= len(prompts):
-        if batch.next_index >= len(prompts) and batch.status == "active":
+        if batch.status == "active" and batch.next_index >= len(prompts) and batch.completed_jobs >= len(prompts):
             batch.status, batch.finished_at, batch.updated_at = "completed", now(), now()
         return None
     index = batch.next_index
@@ -1713,6 +1714,8 @@ def _create_next_batch_job(session, batch: ImageJobBatch) -> Optional[str]:
         model=normalized["model"] or channel.model,
         requested_images=normalized["count"],
         progress=0,
+        created_at=batch.created_at,
+        updated_at=batch.created_at,
     ))
     for request_index in range(normalized["count"]):
         session.add(ImageJobOutput(id=uuid.uuid4().hex, job_id=job_id, request_index=request_index))
@@ -1733,7 +1736,7 @@ def _advance_batch_after_job(session, job: ImageJob) -> Optional[str]:
         return None
     batch.completed_jobs += 1
     prompts = _json(batch.prompts_json, [])
-    if batch.status == "active" and batch.next_index >= len(prompts):
+    if batch.status == "active" and batch.next_index >= len(prompts) and batch.completed_jobs >= len(prompts):
         batch.status, batch.finished_at, batch.updated_at = "completed", now(), now()
     return None
 
@@ -1747,30 +1750,24 @@ def _schedule_pending_batches(session, owner_id: int) -> list[str]:
         ImageJobBatch.status == "active",
     ).order_by(ImageJobBatch.created_at)).all()
     for batch_id in batch_ids:
-        if _active_job_count(session, owner_id) >= IMAGE_ACTIVE_JOB_LIMIT:
-            break
         batch = session.scalar(select(ImageJobBatch).where(
             ImageJobBatch.id == batch_id,
             ImageJobBatch.status == "active",
         ).with_for_update())
         if batch is None:
             continue
-        has_active_job = session.scalar(select(ImageJob.id).where(
-            ImageJob.owner_id == int(owner_id),
-            ImageJob.params_json.like(f'%"batch_id": "{batch.id}"%'),
-            ImageJob.status.in_(("queued", "running")),
-            ImageJob.deleted_at.is_(None),
-        ).limit(1))
-        if has_active_job:
-            continue
-        try:
-            job_id = _create_next_batch_job(session, batch)
-        except ImageStudioError as exc:
-            batch.status, batch.last_error, batch.finished_at, batch.updated_at = "failed", str(exc)[:500], now(), now()
-            continue
-        if job_id:
+        while _active_job_count(session, owner_id) < IMAGE_ACTIVE_JOB_LIMIT:
+            try:
+                job_id = _create_next_batch_job(session, batch)
+            except ImageStudioError as exc:
+                batch.status, batch.last_error, batch.finished_at, batch.updated_at = "failed", str(exc)[:500], now(), now()
+                break
+            if not job_id:
+                break
             scheduled_job_ids.append(job_id)
             session.flush()
+        if _active_job_count(session, owner_id) >= IMAGE_ACTIVE_JOB_LIMIT:
+            break
     return scheduled_job_ids
 
 

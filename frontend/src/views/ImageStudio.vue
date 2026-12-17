@@ -30,6 +30,8 @@ const batchMode = ref(false)
 const batchCounts = ref<number[]>([])
 const batch = ref<ImageBatch | null>(null)
 const batchControlPending = ref(false)
+const batchDismissedKey = 'temu-box:image-studio:dismissed-batch'
+const dismissedBatchId = ref(localStorage.getItem(batchDismissedKey) || '')
 const bulkRetrying = ref(false)
 const galleryDialogVisible = ref(false)
 const activeResult = ref<ImageJob | null>(null)
@@ -138,6 +140,8 @@ const estimatedPoints = computed(() => {
 const insufficientPoints = computed(() => pointsRule.value.enabled && estimatedPoints.value > Number(usage.value?.points_balance || 0))
 const batchPrompts = computed(() => batchMode.value ? prompt.value.split(/\r?\n(?:[ \t]*\r?\n)+/).map((item) => item.trim()).filter(Boolean) : [])
 const activeJobs = computed(() => jobs.value.filter((job) => ['queued', 'running'].includes(job.status)))
+const displayJobs = computed(() => collapseJobCards(jobs.value, batch.value))
+const activeCardCount = computed(() => displayJobs.value.filter((job) => ['queued', 'running'].includes(job.status)).length)
 const resultCount = computed(() => jobs.value.reduce((total, job) => total + job.assets.length, 0))
 const batchFinishedJobs = computed(() => batch.value?.completed_jobs || 0)
 const batchProgress = computed(() => batch.value?.prompts.length ? Math.round(batchFinishedJobs.value / batch.value.prompts.length * 100) : 0)
@@ -153,6 +157,12 @@ const activeResultSlots = computed(() => {
 const activeResultSlot = computed(() => activeResultSlots.value.find((slot) => slot.index === activeAssetIndex.value) || activeResultSlots.value.find((slot) => slot.asset) || activeResultSlots.value[0] || null)
 const activeAsset = computed(() => activeResultSlot.value?.asset || null)
 const activeOutput = computed(() => activeResultSlot.value?.output || null)
+const activePrompt = computed(() => {
+  const assetPrompt = activeAsset.value?.actual_params?.prompt
+  if (typeof assetPrompt === 'string' && assetPrompt.trim()) return assetPrompt
+  if (activeOutput.value?.prompt) return activeOutput.value.prompt
+  return activeResult.value?.prompt || ''
+})
 const activeResultPoints = computed(() => {
   const job = activeResult.value
   const snapshot = job?.params.points_snapshot
@@ -196,11 +206,12 @@ const activeJobMaterializing = computed(() => Boolean(
   activeResult.value?.assets.some((asset) => materializingAssetIds.value.has(asset.id)),
 ))
 const visiblePresets = computed(() => presets.value.filter((item) => !item.system))
-const selectedJobs = computed(() => jobs.value.filter((job) => selectedJobIds.value.has(job.id)))
+const selectedJobs = computed(() => displayJobs.value.filter((job) => selectedJobIds.value.has(job.id)))
 const activeJobCount = computed(() => activeJobs.value.length)
-const retryableFailureCount = computed(() => jobs.value.filter((job) => ['failed', 'cancelled', 'timed_out'].includes(job.status) || job.status === 'succeeded' && job.outputs.some((output) => output.status === 'failed')).length)
+const retryableFailureCount = computed(() => displayJobs.value.filter((job) => ['failed', 'cancelled', 'timed_out'].includes(job.status) || job.status === 'succeeded' && job.outputs.some((output) => output.status === 'failed')).length)
 const retryableSelectedCount = computed(() => selectedJobs.value.filter((job) => ['failed', 'cancelled', 'timed_out'].includes(job.status) || job.status === 'succeeded' && job.outputs.some((output) => output.status === 'failed')).length)
-const pureFailedCount = computed(() => jobs.value.filter((job) => !job.assets.length && ['failed', 'timed_out', 'cancelled'].includes(job.status)).length)
+const pureFailedCount = computed(() => displayJobs.value.filter((job) => !job.assets.length && ['failed', 'timed_out', 'cancelled'].includes(job.status)).length)
+const batchPanelVisible = computed(() => Boolean(batch.value && batch.value.id !== dismissedBatchId.value))
 
 watch(batchPrompts, (prompts) => {
   batchCounts.value = prompts.map((_item, index) => batchCounts.value[index] || count.value)
@@ -331,6 +342,7 @@ async function loadJobs() {
     jobs.value = data.items
     totalJobs.value = data.total
     nextCursor.value = data.next_cursor
+    refreshOpenResult()
     await loadUsage()
   } catch (error) { notifyError(error) } finally { loading.value = false }
 }
@@ -345,6 +357,7 @@ async function loadMoreJobs() {
     jobs.value = [...merged.values()].sort((left, right) => right.created_at.localeCompare(left.created_at) || right.id.localeCompare(left.id))
     totalJobs.value = data.total
     nextCursor.value = data.next_cursor
+    refreshOpenResult()
   } catch (error) { notifyError(error) } finally { loadingMore.value = false }
 }
 
@@ -355,6 +368,7 @@ async function refreshActiveJobs() {
   const updates = new Map(results.flatMap((result) => result.status === 'fulfilled' ? [[result.value.id, result.value] as const] : []))
   if (updates.size) {
     jobs.value = jobs.value.map((job) => updates.get(job.id) || job)
+    refreshOpenResult()
     await loadUsage()
   }
 }
@@ -660,7 +674,15 @@ function reuseActiveConfiguration() {
   const job = activeResult.value
   if (!job) return
   const params = job.params || {}
-  prompt.value = job.prompt
+  const batchPromptList = Array.isArray(params.batch_prompts) ? params.batch_prompts.filter((item): item is string => typeof item === 'string') : []
+  if (batchPromptList.length > 1) {
+    batchMode.value = true
+    prompt.value = batchPromptList.join('\n\n')
+    batchCounts.value = batchPromptList.map((_item, index) => Math.max(1, Number((Array.isArray(params.batch_prompt_counts) ? params.batch_prompt_counts[index] : 0) || 1)))
+  } else {
+    batchMode.value = false
+    prompt.value = batchPromptList[0] || job.prompt
+  }
   negativePrompt.value = job.negative_prompt || ''
   model.value = String(params.requested_logical_model_id || params.model || job.model || model.value)
   size.value = String(params.size || '1:1')
@@ -712,7 +734,7 @@ async function saveJobAssetsToMaterials(job: ImageJob) {
 async function copyActivePrompt() {
   if (!activeResult.value) return
   try {
-    await navigator.clipboard.writeText(activeResult.value.prompt)
+    await navigator.clipboard.writeText(activePrompt.value)
     notifySuccess('提示词已复制')
   } catch {
     notifyError(new Error('复制失败，请检查浏览器剪贴板权限'))
@@ -880,28 +902,55 @@ function onResultImageClick(job: ImageJob, asset: ImageJob['assets'][number], ev
 }
 
 async function retrySelectedJobs() {
-  const retryable = selectedJobs.value.filter((job) => ['failed', 'cancelled', 'timed_out'].includes(job.status) || job.status === 'succeeded' && job.outputs.some((output) => output.status === 'failed'))
+  const retryable = selectedJobs.value.filter((job) => ['failed', 'cancelled', 'timed_out'].includes(job.status) || job.status === 'succeeded' && job.outputs.some((output) => output.status === 'failed' || output.status === 'cancelled'))
   if (!retryable.length) return
-  const results = await Promise.allSettled(retryable.map((job) => retryImageJob(job.id, job.status === 'succeeded' ? 'failed' : 'all')))
-  const created = results.flatMap((result) => result.status === 'fulfilled' ? [result.value] : [])
+  const created: ImageJob[] = []
+  let failures = 0
+  for (const job of retryable) {
+    if (job.batch_jobs?.length) {
+      try {
+        const result = await retryCardJobs(job)
+        created.push(...result.created)
+        failures += result.failures
+      } catch {
+        failures += 1
+      }
+    } else {
+      try {
+        created.push(await retryImageJob(job.id, job.status === 'succeeded' ? 'failed' : 'all'))
+      } catch {
+        failures += 1
+      }
+    }
+  }
   jobs.value = [...created, ...jobs.value].filter((job, index, all) => all.findIndex((item) => item.id === job.id) === index)
   selectedJobIds.value = new Set()
   await loadUsage()
   if (created.length) notifySuccess(`已重新提交 ${created.length} 个任务`)
-  if (created.length < retryable.length) notifyError(new Error(`${retryable.length - created.length} 个任务重试失败`))
+  if (failures) notifyError(new Error(`${failures} 个任务重试失败`))
 }
 
 async function retryAllFailedJobs() {
-  const targets = jobs.value.filter((job) => ['failed', 'cancelled', 'timed_out'].includes(job.status) || job.status === 'succeeded' && job.outputs.some((output) => output.status === 'failed'))
+  const targets = displayJobs.value.filter((job) => ['failed', 'cancelled', 'timed_out'].includes(job.status) || job.status === 'succeeded' && job.outputs.some((output) => output.status === 'failed' || output.status === 'cancelled'))
   if (!targets.length || bulkRetrying.value) return
   bulkRetrying.value = true
   const created: ImageJob[] = []
   let failures = 0
   for (const job of targets) {
-    try {
-      created.push(await retryImageJob(job.id, job.status === 'succeeded' ? 'failed' : 'all'))
-    } catch {
-      failures += 1
+    if (job.batch_jobs?.length) {
+      try {
+        const result = await retryCardJobs(job)
+        created.push(...result.created)
+        failures += result.failures
+      } catch {
+        failures += 1
+      }
+    } else {
+      try {
+        created.push(await retryImageJob(job.id, job.status === 'succeeded' ? 'failed' : 'all'))
+      } catch {
+        failures += 1
+      }
     }
   }
   jobs.value = [...created, ...jobs.value].filter((job, index, all) => all.findIndex((item) => item.id === job.id) === index)
@@ -912,17 +961,14 @@ async function retryAllFailedJobs() {
 }
 
 async function clearPureFailedJobs() {
-  const targets = jobs.value.filter((job) => !job.assets.length && ['failed', 'timed_out', 'cancelled'].includes(job.status))
+  const targets = displayJobs.value.filter((job) => !job.assets.length && ['failed', 'timed_out', 'cancelled'].includes(job.status))
   if (!targets.length || !await confirmAction(`清除 ${targets.length} 个纯失败任务？`, '清除纯失败任务')) return
+  const rawIds = [...new Set((await Promise.all(targets.map((job) => fullChildrenOf(job)))).flatMap((children) => children.map((child) => child.id)))]
   try {
-    const result = await bulkDeleteImageJobs(targets.map((job) => job.id))
-    const deletedIds = new Set(targets.map((job) => job.id).filter((id) => !result.failures.some((failure) => failure.id === id)))
-    jobs.value = jobs.value.filter((job) => !deletedIds.has(job.id))
-    totalJobs.value = Math.max(0, totalJobs.value - deletedIds.size)
-    selectedJobIds.value = new Set([...selectedJobIds.value].filter((id) => !deletedIds.has(id)))
-    await loadUsage()
-    if (result.failed) notifyError(new Error(`已清除 ${deletedIds.size} 个纯失败任务，${result.failed} 个未能删除`))
-    else notifySuccess(`已清除 ${deletedIds.size} 个纯失败任务`)
+    const result = await bulkDeleteImageJobs(rawIds)
+    await Promise.all([loadJobs(), loadUsage()])
+    if (result.failed) notifyError(new Error(`已清除 ${targets.length} 个纯失败任务，${result.failed} 个子任务未能删除`))
+    else notifySuccess(`已清除 ${targets.length} 个纯失败任务`)
   } catch (error) {
     notifyError(error)
   }
@@ -931,14 +977,16 @@ async function clearPureFailedJobs() {
 async function deleteSelectedJobs() {
   const selected = [...selectedJobs.value]
   if (!selected.length || !await confirmAction(`删除选中的 ${selected.length} 个任务及其图片？`, '批量删除')) return
-  const results = await Promise.allSettled(selected.map((job) => deleteImageJob(job.id)))
-  const deletedIds = new Set(results.flatMap((result, index) => result.status === 'fulfilled' ? [selected[index].id] : []))
-  jobs.value = jobs.value.filter((job) => !deletedIds.has(job.id))
-  totalJobs.value = Math.max(0, totalJobs.value - deletedIds.size)
+  const rawIds = [...new Set((await Promise.all(selected.map((job) => fullChildrenOf(job)))).flatMap((children) => children.map((child) => child.id)))]
+  const result = await bulkDeleteImageJobs(rawIds).catch((error) => {
+    notifyError(error)
+    return null
+  })
+  if (!result) return
   selectedJobIds.value = new Set()
-  await loadUsage()
-  if (deletedIds.size) notifySuccess(`已删除 ${deletedIds.size} 个任务`)
-  if (deletedIds.size < selected.length) notifyError(new Error(`${selected.length - deletedIds.size} 个任务删除失败`))
+  await Promise.all([loadJobs(), loadUsage()])
+  if (result.deleted) notifySuccess(`已删除 ${selected.length} 个任务`)
+  if (result.failed) notifyError(new Error(`${result.failed} 个任务删除失败`))
 }
 
 async function downloadSelectedJobs() {
@@ -978,7 +1026,7 @@ async function submit() {
       }, crypto.randomUUID())
       mergeBatchJobs(batch.value)
       clearBatchDraft()
-      notifySuccess(`批次已保存，后台将逐条提交 ${prompts.length} 条提示词`)
+      notifySuccess(`已创建 1 个批量任务，将生成 ${prompts.reduce((sum, _item, index) => sum + Number(batchCounts.value[index] || count.value), 0)} 张图片`)
     } else {
       const job = await createImageJob({
         prompt: prompts[0],
@@ -1011,6 +1059,190 @@ function mergeBatchJobs(value: ImageBatch) {
   }
   jobs.value = [...map.values()].sort((left, right) => right.created_at.localeCompare(left.created_at))
   totalJobs.value = Math.max(totalJobs.value, jobs.value.length)
+  refreshOpenResult()
+}
+
+function aggregateBatchCard(batchId: string, children: ImageJob[], activeBatch: ImageBatch | null): ImageJob {
+  const ordered = [...children].sort((left, right) => Number(left.params.batch_index || 0) - Number(right.params.batch_index || 0))
+  const batchData = activeBatch?.id === batchId ? activeBatch : null
+  const prompts = batchData?.prompts?.length ? batchData.prompts : ordered.map((job) => job.prompt)
+  const promptCounts = batchData?.prompt_counts?.length === prompts.length
+    ? batchData.prompt_counts
+    : prompts.map((_item, index) => Math.max(1, Number(ordered[index]?.requested_images || 1)))
+  const childByIndex = new Map(ordered.map((job) => [Number(job.params.batch_index || 0), job]))
+  const outputs: ImageJob['outputs'] = []
+  const assets: ImageJob['assets'] = []
+  let globalIndex = 0
+
+  for (let promptIndex = 0; promptIndex < prompts.length; promptIndex += 1) {
+    const prompt = prompts[promptIndex]
+    const imageCount = Math.max(1, Number(promptCounts[promptIndex] || 1))
+    const child = childByIndex.get(promptIndex + 1)
+    for (let slotIndex = 0; slotIndex < imageCount; slotIndex += 1) {
+      const output = child?.outputs.find((item) => item.request_index === slotIndex)
+      const asset = child?.assets.find((item) => item.sort_order === slotIndex)
+      const cancelled = batchData?.status === 'cancelled' || child?.status === 'cancelled'
+      const fallbackStatus = asset
+        ? 'succeeded'
+        : cancelled
+          ? 'cancelled'
+          : !child
+            ? 'pending'
+            : child.status === 'succeeded'
+              ? 'failed'
+              : 'pending'
+      outputs.push({
+        request_index: globalIndex,
+        status: output?.status || fallbackStatus,
+        asset_id: asset?.id || output?.asset_id || null,
+        error_message: output?.error_message || (!asset ? child?.error_message || null : null),
+        prompt,
+      })
+      if (asset) {
+        assets.push({
+          ...asset,
+          sort_order: globalIndex,
+          actual_params: { ...(asset.actual_params || {}), prompt },
+        })
+      }
+      globalIndex += 1
+    }
+  }
+
+  const terminalStatuses = new Set(['succeeded', 'failed', 'cancelled', 'timed_out'])
+  const allChildrenCreated = ordered.length >= prompts.length
+  const allOutputsTerminal = outputs.length > 0 && outputs.every((output) => terminalStatuses.has(output.status))
+  const hasAssets = assets.length > 0
+  let status = 'queued'
+  if (batchData?.status === 'cancelled' || !hasAssets && allOutputsTerminal && outputs.every((output) => output.status === 'cancelled')) {
+    status = 'cancelled'
+  } else if (batchData?.status === 'paused') {
+    status = ordered.some((job) => job.status === 'needs_review') ? 'needs_review' : 'paused'
+  } else if (batchData?.status === 'failed') {
+    status = hasAssets ? 'succeeded' : 'failed'
+  } else if (allChildrenCreated && allOutputsTerminal) {
+    status = hasAssets ? 'succeeded' : ordered.every((job) => job.status === 'cancelled') ? 'cancelled' : 'failed'
+  } else if (ordered.some((job) => job.status === 'needs_review')) {
+    status = 'needs_review'
+  } else if (ordered.some((job) => job.status === 'running')) {
+    status = 'running'
+  } else if (batchData?.status === 'completed') {
+    status = hasAssets ? 'succeeded' : 'failed'
+  }
+
+  const completedOutputs = outputs.filter((output) => output.status !== 'pending').length
+  const baseParams = ordered[0]?.params || batchData?.params || {}
+  const finishedJobs = ordered.filter((job) => job.finished_at)
+  const startedJobs = ordered.filter((job) => job.started_at)
+  const firstJob = ordered[0]
+  return {
+    id: batchId,
+    status,
+    stage: status,
+    prompt: prompts.length > 1 ? `${prompts[0]} 等 ${prompts.length} 条` : prompts[0] || '批量提示词',
+    negative_prompt: firstJob?.negative_prompt || String(baseParams.negative_prompt || ''),
+    params: {
+      ...baseParams,
+      batch_id: batchId,
+      batch_prompts: prompts,
+      batch_prompt_counts: promptCounts,
+      batch_status: batchData?.status || status,
+      batch_completed: batchData?.completed_jobs ?? ordered.filter((job) => terminalStatuses.has(job.status)).length,
+      batch_total: prompts.length,
+    },
+    provider: firstJob?.provider || '',
+    channel_id: firstJob?.channel_id || null,
+    logical_model_id: firstJob?.logical_model_id || null,
+    model: firstJob?.model || String(baseParams.model || ''),
+    requested_images: globalIndex,
+    progress: globalIndex ? Math.round(completedOutputs / globalIndex * 100) : 0,
+    error_code: batchData?.last_error ? 'IMAGE_BATCH_FAILED' : firstJob?.error_code || null,
+    error_message: batchData?.last_error || ordered.find((job) => job.error_message)?.error_message || null,
+    retry_of_id: null,
+    created_at: batchData?.created_at || firstJob?.created_at || new Date().toISOString(),
+    updated_at: batchData?.updated_at || finishedJobs.reduce((latest, job) => job.updated_at > latest ? job.updated_at : latest, firstJob?.updated_at || ''),
+    started_at: startedJobs.length ? startedJobs.map((job) => job.started_at!).sort()[0] : null,
+    finished_at: allChildrenCreated && allOutputsTerminal
+      ? finishedJobs.map((job) => job.finished_at!).sort().slice(-1)[0] || null
+      : null,
+    outputs,
+    assets,
+    batch_jobs: ordered,
+  }
+}
+
+function collapseJobCards(rawJobs: ImageJob[], activeBatch: ImageBatch | null): ImageJob[] {
+  const groups = new Map<string, ImageJob[]>()
+  const cards: ImageJob[] = []
+  for (const job of rawJobs) {
+    const batchId = typeof job.params.batch_id === 'string' ? job.params.batch_id : ''
+    if (!batchId) {
+      cards.push(job)
+      continue
+    }
+    groups.set(batchId, [...(groups.get(batchId) || []), job])
+  }
+  for (const [batchId, children] of groups) cards.push(aggregateBatchCard(batchId, children, activeBatch))
+  return cards.sort((left, right) => right.created_at.localeCompare(left.created_at) || right.id.localeCompare(left.id))
+}
+
+function refreshOpenResult() {
+  if (!activeResult.value) return
+  const next = collapseJobCards(jobs.value, batch.value).find((job) => job.id === activeResult.value?.id)
+  activeResult.value = next || null
+}
+
+function findAssetById(assetId: string) {
+  for (const job of jobs.value) {
+    const asset = job.assets.find((item) => item.id === assetId)
+    if (asset) return asset
+  }
+  return null
+}
+
+async function fullChildrenOf(job: ImageJob) {
+  if (!job.batch_jobs?.length) return [job]
+  const batchId = String(job.params.batch_id || '')
+  if (batchId) {
+    try {
+      const fullBatch = await getImageBatch(batchId)
+      if (fullBatch?.jobs.length) return fullBatch.jobs
+    } catch {
+      // 读取完整批次失败时退回当前已加载的子任务
+    }
+  }
+  return job.batch_jobs
+}
+
+function batchSize(job: ImageJob) {
+  const prompts = job.params.batch_prompts
+  return Math.max(1, Number(job.params.batch_size || (Array.isArray(prompts) ? prompts.length : 0) || 1))
+}
+
+async function retryCardJobs(job: ImageJob, failedOnly = false) {
+  const children = await fullChildrenOf(job)
+  const targets = children.filter((child) => {
+    if (child.status === 'succeeded') return child.outputs.some((output) => output.status === 'failed' || output.status === 'cancelled')
+    return ['failed', 'cancelled', 'timed_out'].includes(child.status)
+  })
+  if (!targets.length) {
+    if (!failedOnly && job.status !== 'succeeded') throw new Error('当前任务状态不能重试')
+    throw new Error('这个任务没有失败的图片需要补生成')
+  }
+  const created: ImageJob[] = []
+  let failures = 0
+  for (const child of targets) {
+    const mode = child.status === 'succeeded' ? 'failed' : 'all'
+    try {
+      created.push(await retryImageJob(child.id, mode))
+    } catch {
+      failures += 1
+    }
+  }
+  if (!created.length && failures) {
+    throw new Error(`已重新提交 ${created.length} 个任务，${failures} 个提交失败`)
+  }
+  return { created, failures }
 }
 
 async function refreshBatch() {
@@ -1031,15 +1263,61 @@ async function controlBatch(action: 'pause' | 'resume' | 'cancel') {
   } catch (error) { notifyError(error) } finally { batchControlPending.value = false }
 }
 
+function dismissBatch() {
+  if (!batch.value) return
+  dismissedBatchId.value = batch.value.id
+  try {
+    localStorage.setItem(batchDismissedKey, batch.value.id)
+  } catch {
+    // 本地存储不可用时只在当前页面隐藏
+  }
+}
+
 async function cancel(job: ImageJob) {
+  if (job.batch_jobs?.length) {
+    const batchId = String(job.params.batch_id || '')
+    if (!batchId) return
+    try {
+      const value = await controlImageBatch(batchId, 'cancel')
+      batch.value = value
+      mergeBatchJobs(value)
+      await loadUsage()
+      notifySuccess('已取消该批量任务')
+    } catch (error) { notifyError(error) }
+    return
+  }
   try { Object.assign(job, await cancelImageJob(job.id)); await loadUsage(); notifySuccess('已提交取消请求') } catch (error) { notifyError(error) }
 }
 
 async function retry(job: ImageJob, failedOnly = false) {
+  if (job.batch_jobs?.length) {
+    try {
+      const result = await retryCardJobs(job, failedOnly)
+      if (result.created.length) {
+        jobs.value = [...result.created, ...jobs.value].filter((item, index, all) => all.findIndex((candidate) => candidate.id === item.id) === index)
+      }
+      await loadUsage()
+      if (result.created.length) notifySuccess(`已重新提交 ${result.created.length} 个提示词任务`)
+      if (result.failures) notifyError(new Error(`${result.failures} 个提示词任务重试失败`))
+    } catch (error) { notifyError(error) }
+    return
+  }
   try { const next = await retryImageJob(job.id, failedOnly ? 'failed' : 'all'); jobs.value.unshift(next); await loadUsage(); notifySuccess(failedOnly ? '已提交失败图片补生成' : '已重新提交') } catch (error) { notifyError(error) }
 }
 
 async function remove(job: ImageJob) {
+  if (job.batch_jobs?.length) {
+    if (!await confirmAction(`删除该批量任务及其 ${job.assets.length} 张图片？`, '确认删除批量任务')) return
+    try {
+      const rawIds = (await fullChildrenOf(job)).map((child) => child.id)
+      const result = await bulkDeleteImageJobs(rawIds)
+      if (activeResult.value?.id === job.id) activeResult.value = null
+      await Promise.all([loadJobs(), loadUsage()])
+      if (result.failed) notifyError(new Error(`批量任务已删除，但有 ${result.failed} 个子任务未能删除`))
+      else notifySuccess('批量任务已删除')
+    } catch (error) { notifyError(error) }
+    return
+  }
   if (!await confirmAction('删除该任务及其图片？', '确认删除')) return
   try { await deleteImageJob(job.id); jobs.value = jobs.value.filter((item) => item.id !== job.id); if (activeResult.value?.id === job.id) activeResult.value = null; await loadUsage() } catch (error) { notifyError(error) }
 }
@@ -1106,7 +1384,7 @@ function durationLabel(job: ImageJob) {
 
 function jobStatusLabel(job: ImageJob) {
   if (job.status === 'succeeded' && job.outputs.some((output) => output.status === 'failed' || output.status === 'cancelled')) return '部分成功'
-  return ({ queued: '排队中', running: '生成中', succeeded: '已完成', failed: '失败', timed_out: '超时', needs_review: '待确认', cancelled: '已取消' } as Record<string, string>)[job.status] || job.status
+  return ({ queued: '排队中', running: '生成中', paused: '已暂停', succeeded: '已完成', failed: '失败', timed_out: '超时', needs_review: '待确认', cancelled: '已取消' } as Record<string, string>)[job.status] || job.status
 }
 
 function qualityLabel(quality: string) {
@@ -1117,7 +1395,7 @@ const sizeLabel = imageSizeLabel
 
 function jobStatusType(job: ImageJob): 'success' | 'warning' | 'danger' | 'info' {
   if (job.status === 'failed' || job.status === 'timed_out') return 'danger'
-  if (job.status === 'needs_review' || job.status === 'succeeded' && job.outputs.some((output) => output.status === 'failed' || output.status === 'cancelled')) return 'warning'
+  if (job.status === 'needs_review' || job.status === 'paused' || job.status === 'succeeded' && job.outputs.some((output) => output.status === 'failed' || output.status === 'cancelled')) return 'warning'
   if (job.status === 'queued' || job.status === 'running') return 'info'
   return 'success'
 }
@@ -1160,7 +1438,7 @@ onBeforeUnmount(() => {
 
     <nav class="mobile-workspace-tabs" aria-label="生图工作区">
       <button type="button" :class="{ active: mobileSection === 'creator' }" :aria-pressed="mobileSection === 'creator'" @click="mobileSection = 'creator'">创作</button>
-      <button type="button" :class="{ active: mobileSection === 'results' }" :aria-pressed="mobileSection === 'results'" @click="mobileSection = 'results'">结果{{ totalJobs ? ` · ${totalJobs}` : '' }}</button>
+      <button type="button" :class="{ active: mobileSection === 'results' }" :aria-pressed="mobileSection === 'results'" @click="mobileSection = 'results'">结果{{ displayJobs.length ? ` · ${displayJobs.length}` : '' }}</button>
     </nav>
 
     <div class="image-studio-workspace" :class="`mobile-show-${mobileSection}`">
@@ -1188,7 +1466,7 @@ onBeforeUnmount(() => {
           <input ref="fileInput" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden @change="onFiles(($event.target as HTMLInputElement).files)" />
         </div>
         <div class="studio-block studio-prompt-block">
-          <div class="studio-label-row"><label>提示词</label><span v-if="batchMode">用两个空行分隔批量提示词</span></div>
+          <div class="studio-label-row"><label>提示词</label><span v-if="batchMode">用两个空行分隔，同一批次合并为一张任务卡片</span></div>
           <el-input v-model="prompt" type="textarea" :rows="5" resize="vertical" maxlength="8000" placeholder="描述主体、构图、光线、材质、风格和画面限制…" />
           <div class="prompt-tools">
             <el-button size="small" :type="batchMode ? 'primary' : 'default'" plain :disabled="!usable" @click="batchMode = !batchMode">{{ batchMode ? '批量模式' : '批量提示词' }}</el-button>
@@ -1221,34 +1499,35 @@ onBeforeUnmount(() => {
               <el-input-number v-model="batchCounts[index]" :min="1" :max="maxImagesPerJob" :disabled="!usable" controls-position="right" />
             </div>
           </div>
-          <div v-if="batch" class="batch-inline-panel">
+          <div v-if="batchPanelVisible && batch" class="batch-inline-panel">
             <div class="batch-inline-heading">
               <div><strong>批次进度</strong><span>{{ batchFinishedJobs }} / {{ batch.prompts.length }} · {{ batch.status === 'active' ? '执行中' : batch.status === 'paused' ? '已暂停' : batch.status === 'completed' ? '已完成' : batch.status === 'cancelled' ? '已取消' : '执行失败' }}</span></div>
               <div class="batch-inline-actions">
                 <el-button v-if="batch.status === 'active'" text size="small" :loading="batchControlPending" @click="controlBatch('pause')">暂停</el-button>
                 <el-button v-if="batch.status === 'paused' || batch.status === 'failed'" text size="small" type="primary" :loading="batchControlPending" @click="controlBatch('resume')">恢复</el-button>
                 <el-button v-if="['active', 'paused', 'failed'].includes(batch.status)" text size="small" type="danger" :loading="batchControlPending" @click="controlBatch('cancel')">取消剩余</el-button>
+                <el-button text circle size="small" :icon="Close" aria-label="关闭批次进度" title="关闭批次进度" @click="dismissBatch" />
               </div>
             </div>
             <el-progress :percentage="batchProgress" :status="batch.status === 'failed' ? 'exception' : batch.status === 'completed' ? 'success' : undefined" :show-text="false" />
             <p v-if="batch.last_error" class="batch-error">{{ batch.last_error }}</p>
           </div>
           <div v-if="pointsRule.enabled" class="image-point-summary"><span>预计扣除 {{ estimatedPoints }} 分</span><span>当前余额 {{ usage?.points_balance || 0 }} 分</span><strong v-if="insufficientPoints">积分不足，请联系管理员充值</strong></div>
-          <el-button class="studio-submit" type="primary" size="large" :loading="submitting" :disabled="!usable || insufficientPoints" :icon="VideoPlay" @click="submit">{{ batchMode ? `提交 ${batchPrompts.length || 0} 条提示词` : '开始生图' }}</el-button>
+          <el-button class="studio-submit" type="primary" size="large" :loading="submitting" :disabled="!usable || insufficientPoints" :icon="VideoPlay" @click="submit">{{ batchMode ? `合并为 1 个任务生成 · ${batchPrompts.length || 0} 条` : '开始生图' }}</el-button>
           <div v-if="batchDraft && batchDraft.prompt !== prompt" class="batch-draft-restore"><span>{{ batchDraftStorageAvailable ? '发现未提交的批量草稿' : '暂存功能当前不可用' }}</span><el-button size="small" text type="primary" @click="applyBatchDraft">恢复草稿</el-button></div>
         </div>
       </aside>
 
       <section class="image-studio-results">
         <div class="results-toolbar">
-          <div class="results-toolbar-heading"><div><div class="studio-panel-title">生成结果</div><p>已加载 {{ jobs.length }} 个任务、{{ resultCount }} 张结果 · 运行中 {{ activeJobCount }}</p></div><div class="results-toolbar-tools"><el-button v-if="retryableFailureCount" :icon="Refresh" :disabled="bulkRetrying" @click="retryAllFailedJobs">重试失败任务 {{ retryableFailureCount }}</el-button><el-button v-if="pureFailedCount" :icon="Delete" @click="clearPureFailedJobs">清除纯失败 {{ pureFailedCount }}</el-button><span class="results-toolbar-icon-group"><el-button :icon="Setting" aria-label="图库设置" title="图库设置" @click="galleryDialogVisible = true" /><el-button :icon="Refresh" :loading="loading" aria-label="刷新结果" title="刷新结果" @click="loadJobs" /></span></div></div>
+          <div class="results-toolbar-heading"><div><div class="studio-panel-title">生成结果</div><p>已加载 {{ displayJobs.length }} 个任务、{{ resultCount }} 张结果 · 运行中 {{ activeCardCount }}</p></div><div class="results-toolbar-tools"><el-button v-if="retryableFailureCount" :icon="Refresh" :disabled="bulkRetrying" @click="retryAllFailedJobs">重试失败任务 {{ retryableFailureCount }}</el-button><el-button v-if="pureFailedCount" :icon="Delete" @click="clearPureFailedJobs">清除纯失败 {{ pureFailedCount }}</el-button><span class="results-toolbar-icon-group"><el-button :icon="Setting" aria-label="图库设置" title="图库设置" @click="galleryDialogVisible = true" /><el-button :icon="Refresh" :loading="loading" aria-label="刷新结果" title="刷新结果" @click="loadJobs" /></span></div></div>
           <div class="results-toolbar-actions">
             <el-input v-model="query" :prefix-icon="Search" clearable placeholder="搜索提示词、模型或任务 ID" @keyup.enter="loadJobs" />
             <el-select v-model="status" clearable placeholder="全部状态"><el-option label="排队中" value="queued" /><el-option label="生成中" value="running" /><el-option label="已完成" value="succeeded" /><el-option label="失败" value="failed" /><el-option label="超时" value="timed_out" /><el-option label="待确认" value="needs_review" /><el-option label="已取消" value="cancelled" /></el-select>
           </div>
         </div>
         <div ref="resultGrid" v-loading="loading" class="result-grid" :class="{ 'has-selection': selectedJobIds.size }" @pointerdown="beginResultSelection" @click.self="onResultGridClick">
-          <article v-for="job in jobs" :key="job.id" :data-job-id="job.id" class="result-job-card" :class="{ 'is-selected': selectedJobIds.has(job.id) }" @click="onJobCardClick(job, $event)">
+          <article v-for="job in displayJobs" :key="job.id" :data-job-id="job.id" class="result-job-card" :class="{ 'is-selected': selectedJobIds.has(job.id) }" @click="onJobCardClick(job, $event)">
             <div class="result-image-stage">
               <button v-if="job.assets.length" type="button" class="result-image-open" aria-label="预览生成图片" @click.stop="onResultImageClick(job, job.assets[0], $event)">
                 <img class="result-image-preview" :src="job.assets[0].url" alt="生成结果" loading="lazy" draggable="false" data-image-quick-menu="true" :data-image-job-id="job.id" :data-image-asset-id="job.assets[0].id" :data-image-original-src="job.assets[0].url" :data-image-mime="job.assets[0].mime" :data-image-output-count="job.assets.length" @dragstart.prevent />
@@ -1265,7 +1544,8 @@ onBeforeUnmount(() => {
                 <el-tag v-if="job.status !== 'succeeded' || job.outputs.some((output) => output.status === 'failed' || output.status === 'cancelled')" size="small" :type="jobStatusType(job)">{{ jobStatusLabel(job) }}</el-tag>
                 <span class="result-duration"><el-icon><Timer /></el-icon>{{ durationLabel(job) }}</span>
               </div>
-              <span v-if="job.status === 'succeeded' && job.outputs.some((output) => output.status === 'failed' || output.status === 'cancelled')" class="result-image-count">成功 {{ job.assets.length }} · 失败 {{ job.outputs.filter((output) => output.status === 'failed' || output.status === 'cancelled').length }}</span>
+              <span v-if="job.params.batch_id" class="result-image-count">{{ job.assets.length }} / {{ job.requested_images }} 张</span>
+              <span v-else-if="job.status === 'succeeded' && job.outputs.some((output) => output.status === 'failed' || output.status === 'cancelled')" class="result-image-count">成功 {{ job.assets.length }} · 失败 {{ job.outputs.filter((output) => output.status === 'failed' || output.status === 'cancelled').length }}</span>
               <span v-else-if="job.assets.length > 1" class="result-image-count">{{ job.assets.length }} 张</span>
               <span v-if="job.assets.length" class="result-image-hover"><el-icon><Picture /></el-icon>预览</span>
             </div>
@@ -1273,6 +1553,7 @@ onBeforeUnmount(() => {
               <p class="result-prompt" :title="job.prompt">{{ job.prompt }}</p>
               <div class="result-job-meta">
                 <span class="result-model-wrap">
+                  <small v-if="job.params.batch_id" class="result-job-badge is-batch">批量 {{ batchSize(job) }} 条</small>
                   <small v-if="job.params.retryMode === 'failed'" class="result-job-badge">补生成</small>
                   <small v-if="job.params.derivedFromId" class="result-job-badge is-neutral">编辑</small>
                   <small v-if="job.params.fallback_used" class="result-job-badge is-fallback">回退</small>
@@ -1291,7 +1572,7 @@ onBeforeUnmount(() => {
             </div>
           </article>
           <div v-if="selectionBox" class="result-selection-box" :style="{ left: `${selectionBox.left}px`, top: `${selectionBox.top}px`, width: `${selectionBox.width}px`, height: `${selectionBox.height}px` }" />
-          <div v-if="!loading && !jobs.length" class="results-empty-canvas"><el-icon><Picture /></el-icon><strong>还没有生成结果</strong><span>写下提示词或添加参考图，第一张作品会出现在这里。</span></div>
+          <div v-if="!loading && !displayJobs.length" class="results-empty-canvas"><el-icon><Picture /></el-icon><strong>还没有生成结果</strong><span>写下提示词或添加参考图，第一张作品会出现在这里。</span></div>
           <div v-if="nextCursor || loadingMore" ref="loadMoreSentinel" class="load-more-sentinel">
             {{ loadingMore ? '正在加载更多任务…' : '继续下滑加载历史任务' }}
           </div>
@@ -1416,7 +1697,7 @@ onBeforeUnmount(() => {
               <span v-if="activeResult.params.retryMode === 'failed'" class="result-detail-retry-badge">补生成失败图片</span>
             </div>
             <h3>输入内容<el-button text :icon="DocumentCopy" aria-label="复制提示词" title="复制提示词" @click="copyActivePrompt" /></h3>
-            <p class="result-detail-prompt">{{ activeResult.prompt }}</p>
+            <p class="result-detail-prompt">{{ activePrompt }}</p>
             <h4>参数配置</h4>
             <div class="result-detail-source"><span>来源</span><strong>{{ activeResult.provider === 'fake' ? '本地演示' : 'OpenAI 兼容' }}<template v-if="activeResult.model"> · {{ activeResult.model }}</template></strong></div>
             <dl class="result-detail-meta">
@@ -1490,19 +1771,19 @@ onBeforeUnmount(() => {
       :materialized-asset-ids="materializedAssetIds"
       :materializing-asset-ids="materializingAssetIds"
       :on-download="(jobId: string, assetId: string) => {
-        const asset = jobs.find((job) => job.id === jobId)?.assets.find((item) => item.id === assetId)
+        const asset = findAssetById(assetId)
         if (asset) download(asset)
       }"
       :on-download-all="(jobId: string) => {
-        const job = jobs.find((item) => item.id === jobId)
+        const job = displayJobs.find((item) => item.id === jobId)
         if (job) void downloadJobAssets(job)
       }"
       :on-add-reference="(jobId: string, assetId: string) => {
-        const asset = jobs.find((job) => job.id === jobId)?.assets.find((item) => item.id === assetId)
+        const asset = findAssetById(assetId)
         if (asset) void addAssetAsReference(asset)
       }"
       :on-save-material="(jobId: string, assetId: string) => {
-        const asset = jobs.find((job) => job.id === jobId)?.assets.find((item) => item.id === assetId)
+        const asset = findAssetById(assetId)
         if (asset) void saveAssetToMaterials(asset)
       }"
     />
@@ -1593,7 +1874,7 @@ onBeforeUnmount(() => {
 .batch-error, .result-output-warning { margin: 0; color: var(--danger, #d92d20); }
 .results-filters .el-input { width: 220px; }
 .results-filters .el-select { width: 110px; }
-.result-grid { min-height: 0; flex: 1; overflow: auto; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); align-content: start; gap: 12px; padding: 16px; }
+.result-grid { min-height: 0; flex: 1; overflow: auto; overscroll-behavior: contain; scroll-padding-block: 12px; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); grid-auto-rows: max-content; align-content: start; gap: 12px; padding: 16px; }
 .load-more-sentinel { grid-column: 1 / -1; padding: 12px; color: var(--text-muted); font-size: 12px; text-align: center; }
 .result-job-card { min-width: 0; overflow: hidden; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 9px; }
 .result-job-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 10px 8px; color: var(--text-muted); font-size: 11px; }
@@ -1640,10 +1921,10 @@ onBeforeUnmount(() => {
 .results-empty-canvas .el-icon { font-size: 36px; }
 .results-empty-canvas strong { color: var(--text-strong); font-size: 16px; font-weight: 500; }
 .results-empty-canvas span { font-size: 12px; }
-.result-job-card { position: relative; min-width: 0; overflow: hidden; background: #fff; border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 1px 2px rgba(16,24,40,.04); cursor: pointer; user-select: none; transition: border-color .18s, box-shadow .18s, transform .18s; }
+.result-job-card { position: relative; min-width: 0; overflow: hidden; display: flex; flex-direction: column; background: #fff; border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 1px 2px rgba(16,24,40,.04); cursor: pointer; user-select: none; transition: border-color .18s, box-shadow .18s, transform .18s; }
 .result-job-card:hover { border-color: color-mix(in srgb, var(--primary) 40%, var(--border)); box-shadow: 0 8px 22px rgba(16,24,40,.10); transform: translateY(-1px); }
 .result-job-card.is-selected { border-color: var(--primary); box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 22%, transparent), 0 10px 24px rgba(16,24,40,.10); }
-.result-image-stage { position: relative; overflow: hidden; aspect-ratio: 4 / 3; background: var(--surface-subtle); }
+.result-image-stage { position: relative; width: 100%; flex: 0 0 auto; overflow: hidden; aspect-ratio: 4 / 3; background: var(--surface-subtle); }
 .result-image-open { display: block; width: 100%; height: 100%; overflow: hidden; padding: 0; background: transparent; border: 0; cursor: zoom-in; }
 .result-image-preview { display: block; width: 100%; height: 100%; object-fit: cover; transition: transform .5s; }
 .result-job-card:hover .result-image-preview { transform: scale(1.035); }
@@ -1652,12 +1933,13 @@ onBeforeUnmount(() => {
 .result-image-count { position: absolute; right: 8px; bottom: 8px; padding: 3px 7px; color: #fff; background: rgba(0,0,0,.68); border-radius: 999px; font-size: 10px; }
 .result-image-hover { position: absolute; bottom: 8px; left: 8px; display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; color: #fff; background: rgba(0,0,0,.62); border-radius: 999px; font-size: 10px; opacity: 0; transition: opacity .18s; backdrop-filter: blur(8px); }
 .result-job-card:hover .result-image-hover { opacity: 1; }
-.result-card-content { display: grid; min-height: 98px; gap: 6px; padding: 10px; }
+.result-card-content { display: flex; min-height: 98px; flex: 1 0 auto; flex-direction: column; gap: 6px; padding: 10px; }
 .result-job-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--text-muted); font-size: 10px; }
 .result-job-meta span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .result-model-wrap { display: flex; min-width: 0; align-items: center; gap: 4px; }
 .result-model-name { min-width: 0; overflow: hidden; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; text-overflow: ellipsis; white-space: nowrap; }
 .result-job-badge { flex: 0 0 auto; padding: 1px 4px; color: #1d4ed8; background: #dbeafe; border-radius: 4px; font-size: 9px; font-weight: 600; line-height: 1.35; }
+.result-job-badge.is-batch { color: #6d28d9; background: #ede9fe; }
 .result-job-badge.is-neutral { color: var(--text-strong); background: var(--surface-subtle); }
 .result-job-badge.is-fallback { color: #92400e; background: #fef3c7; }
 .result-prompt { min-height: 0; margin: 0; color: var(--text-strong); font-size: 14px; font-weight: 500; line-height: 20px; -webkit-line-clamp: 1; }

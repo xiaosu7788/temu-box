@@ -165,8 +165,9 @@ export interface ImageJob {
   updated_at: string
   started_at: string | null
   finished_at: string | null
-  outputs: Array<{ request_index: number; status: 'pending' | 'succeeded' | 'failed' | 'cancelled'; asset_id: string | null; error_message: string | null }>
+  outputs: Array<{ request_index: number; status: 'pending' | 'succeeded' | 'failed' | 'cancelled'; asset_id: string | null; error_message: string | null; prompt?: string }>
   assets: ImageJobAsset[]
+  batch_jobs?: ImageJob[]
   logical_model_id?: string | null
   owner_id?: number
   username?: string
@@ -347,6 +348,7 @@ export interface ImageBatch {
   status: 'active' | 'paused' | 'completed' | 'cancelled' | 'failed'
   prompts: string[]
   prompt_counts: number[]
+  params?: Record<string, unknown>
   next_index: number
   created_jobs: number
   completed_jobs: number
