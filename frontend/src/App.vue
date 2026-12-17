@@ -9,6 +9,8 @@ import {
   Box,
   Calendar,
   Clock,
+  Expand,
+  Fold,
   SetUp,
   Collection,
   DataAnalysis,
@@ -31,6 +33,7 @@ import FloatingTaskCenter from './components/FloatingTaskCenter.vue'
 import { selectedRegionCode } from './regionState'
 import { clearActiveCompany, homeCompanyName, setHomeCompany } from './companyState'
 import { applyStoreFeature, storeFeatureEnabled } from './storeState'
+import { sidebarCollapsed, toggleSidebarCollapsed } from './sidebarState'
 
 const route = useRoute()
 const router = useRouter()
@@ -124,6 +127,15 @@ function toggleGroup(path: string): void {
   expandedGroups.value = isGroupOpen(path)
     ? expandedGroups.value.filter((item) => item !== path)
     : [...expandedGroups.value, path]
+}
+
+function handleGroupClick(path: string): void {
+  if (sidebarCollapsed.value) {
+    sidebarCollapsed.value = false
+    if (!isGroupOpen(path)) expandedGroups.value = [...expandedGroups.value, path]
+    return
+  }
+  toggleGroup(path)
 }
 
 function isActive(item: NavItem): boolean {
@@ -237,35 +249,47 @@ onBeforeUnmount(() => {
   <AdminLayout v-else-if="user && isAdminRoute" :user="user" :online="online" @sign-out="signOut">
     <router-view />
   </AdminLayout>
-  <div v-else-if="user" class="app-shell">
-    <aside class="sidebar" :class="{ open: mobileMenu }">
+  <div v-else-if="user" class="app-shell" :class="{ 'is-sidebar-collapsed': sidebarCollapsed }">
+    <aside class="sidebar" :class="{ open: mobileMenu, 'is-collapsed': sidebarCollapsed }">
       <div class="brand">
         <div class="brand-mark"><el-icon><Collection /></el-icon></div>
-        <div>
+        <div class="brand-copy">
           <strong>Temu-Box</strong>
           <span>Operations Console</span>
         </div>
       </div>
+      <button
+        type="button"
+        class="sidebar-collapse-button"
+        :aria-label="sidebarCollapsed ? '展开左侧导航' : '收起左侧导航'"
+        :title="sidebarCollapsed ? '展开左侧导航' : '收起左侧导航'"
+        :aria-expanded="!sidebarCollapsed"
+        @click="toggleSidebarCollapsed"
+      >
+        <el-icon><Expand v-if="sidebarCollapsed" /><Fold v-else /></el-icon>
+      </button>
       <nav class="nav-list">
         <template v-for="item in menuItems" :key="item.path">
           <button
             v-if="!item.children"
             class="nav-item"
             :class="{ active: isActive(item) }"
+            :title="item.label"
             type="button"
             @click="navigate(item.path)"
           >
             <el-icon><component :is="item.icon" /></el-icon>
-            <span>{{ item.label }}</span>
+            <span class="nav-item__label">{{ item.label }}</span>
           </button>
 
           <template v-else>
             <button
               class="nav-item nav-item--group"
               :class="{ active: isActive(item) }"
+              :title="item.label"
               type="button"
               :aria-expanded="isGroupOpen(item.path)"
-              @click="toggleGroup(item.path)"
+              @click="handleGroupClick(item.path)"
             >
               <el-icon><component :is="item.icon" /></el-icon>
               <span class="nav-item__label">{{ item.label }}</span>
@@ -287,12 +311,12 @@ onBeforeUnmount(() => {
         </template>
       </nav>
       <div class="sidebar-footer">
-        <button v-if="hasAnyAdminAccess()" class="nav-item sidebar-admin" :class="{ active: route.path.startsWith('/admin') }" type="button" @click="navigate(firstAllowedAdminPath() || '/admin')">
-          <el-icon><Setting /></el-icon><span>后台管理</span>
+        <button v-if="hasAnyAdminAccess()" class="nav-item sidebar-admin" :class="{ active: route.path.startsWith('/admin') }" title="后台管理" type="button" @click="navigate(firstAllowedAdminPath() || '/admin')">
+          <el-icon><Setting /></el-icon><span class="nav-item__label">后台管理</span>
         </button>
         <div class="sidebar-status">
           <span class="status-dot" :class="{ online }" />
-          <span>{{ online ? 'API 正常' : 'API 离线' }}</span>
+          <span class="sidebar-status-text">{{ online ? 'API 正常' : 'API 离线' }}</span>
         </div>
       </div>
     </aside>

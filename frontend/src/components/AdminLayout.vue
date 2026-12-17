@@ -15,6 +15,8 @@ import {
   ArrowRight,
   Box,
   Clock,
+  Expand,
+  Fold,
   Location,
   Menu as MenuIcon,
   Monitor,
@@ -35,6 +37,7 @@ import CompanySwitcher from './CompanySwitcher.vue'
 import { getVersion } from '../api'
 import VersionDialog from './VersionDialog.vue'
 import CommandPalette, { type CommandItem } from './CommandPalette.vue'
+import { sidebarCollapsed, toggleSidebarCollapsed } from '../sidebarState'
 
 const props = defineProps<{ user: User; online?: boolean }>()
 const emit = defineEmits<{ 'sign-out': [] }>()
@@ -171,6 +174,15 @@ function toggleGroup(key: string) {
     : [...expandedGroups.value, key]
 }
 
+function handleNavGroupClick(key: string) {
+  if (sidebarCollapsed.value) {
+    sidebarCollapsed.value = false
+    if (!expandedGroups.value.includes(key)) expandedGroups.value = [...expandedGroups.value, key]
+    return
+  }
+  toggleGroup(key)
+}
+
 function navigate(path: string) {
   router.push(path)
   mobileMenu.value = false
@@ -209,27 +221,38 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="app-shell admin-shell">
-    <aside class="sidebar" :class="{ open: mobileMenu }">
+  <div class="app-shell admin-shell" :class="{ 'is-sidebar-collapsed': sidebarCollapsed }">
+    <aside class="sidebar" :class="{ open: mobileMenu, 'is-collapsed': sidebarCollapsed }">
       <div class="brand">
         <div class="brand-mark"><el-icon><Setting /></el-icon></div>
-        <div>
+        <div class="brand-copy">
           <strong>后台管理</strong>
           <span>Admin Console</span>
         </div>
       </div>
+      <button
+        type="button"
+        class="sidebar-collapse-button"
+        :aria-label="sidebarCollapsed ? '展开左侧导航' : '收起左侧导航'"
+        :title="sidebarCollapsed ? '展开左侧导航' : '收起左侧导航'"
+        :aria-expanded="!sidebarCollapsed"
+        @click="toggleSidebarCollapsed"
+      >
+        <el-icon><Expand v-if="sidebarCollapsed" /><Fold v-else /></el-icon>
+      </button>
 
       <nav class="nav-list admin-nav-list" aria-label="后台导航">
         <template v-for="group in visibleGroups" :key="group.key">
           <button
             class="nav-item nav-item--group"
             :class="{ active: currentGroup?.key === group.key }"
+            :title="group.label"
             type="button"
             :aria-expanded="expandedGroups.includes(group.key)"
-            @click="toggleGroup(group.key)"
+            @click="handleNavGroupClick(group.key)"
           >
             <el-icon><component :is="group.icon" /></el-icon>
-            <span>{{ group.label }}</span>
+            <span class="nav-item__label">{{ group.label }}</span>
             <el-icon class="nav-arrow" :class="{ open: expandedGroups.includes(group.key) }">
               <ArrowRight />
             </el-icon>
@@ -240,23 +263,24 @@ onBeforeUnmount(() => {
               :key="leaf.path"
               class="nav-child"
               :class="{ active: currentLeaf?.path === leaf.path }"
+              :title="leaf.label"
               type="button"
               @click="navigate(leaf.path)"
             >
               <el-icon><component :is="leaf.icon" /></el-icon>
-              <span>{{ leaf.label }}</span>
+              <span class="nav-item__label">{{ leaf.label }}</span>
             </button>
           </div>
         </template>
       </nav>
 
       <div class="sidebar-footer">
-        <button class="nav-item admin-back" type="button" @click="backToWorkspace">
-          <el-icon><ArrowLeft /></el-icon><span>返回工作台</span>
+        <button class="nav-item admin-back" type="button" title="返回工作台" @click="backToWorkspace">
+          <el-icon><ArrowLeft /></el-icon><span class="nav-item__label">返回工作台</span>
         </button>
         <div class="sidebar-status">
           <span class="status-dot" :class="{ online: props.online }" />
-          <span>{{ props.online ? 'API 正常' : 'API 离线' }}</span>
+          <span class="sidebar-status-text">{{ props.online ? 'API 正常' : 'API 离线' }}</span>
         </div>
       </div>
     </aside>

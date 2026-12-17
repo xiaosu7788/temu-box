@@ -46,6 +46,7 @@ export function errorMessage(error: unknown): string {
     if (error.code === 'ECONNABORTED' || error.code === 'ETIMEDOUT') return '请求超时，请检查服务器和数据库连接'
     const detail = error.response?.data?.detail
     if (typeof detail === 'string' && detail.trim()) return detail
+    if (detail && typeof detail === 'object' && !Array.isArray(detail) && typeof detail.message === 'string' && detail.message.trim()) return detail.message
     // FastAPI 的 422 校验错误是数组，挑出可读的 msg，避免提示变成 [object Object]
     if (Array.isArray(detail)) {
       const messages = detail
@@ -180,6 +181,15 @@ export async function getImageAvailability() {
   return data
 }
 
+export interface ImageStudioDefaults {
+  default_model_id: string
+  default_size: string
+  default_count: number
+  default_quality: string
+  default_output_format: string
+  default_negative_prompt: string
+}
+
 export interface ImageUsage {
   daily_used: number
   daily_limit: number
@@ -241,6 +251,30 @@ export async function getImageMaterials(sort: 'recent' | 'used' = 'recent') {
   return data
 }
 
+export interface ImageGalleryExportBundle {
+  manifest: import('./imageGalleryArchive').ImageGalleryManifest
+  files: Array<{ assetId: string; url: string; fileName: string }>
+  truncated: boolean
+  nextCursor?: { createdAt: string; id: string } | null
+}
+
+export async function getImageGalleryExport(params: { jobIds?: string[]; cursor?: { createdAt: string; id: string } | null }) {
+  const query = new URLSearchParams()
+  for (const id of params.jobIds || []) query.append('job_id', id)
+  if (params.cursor) {
+    query.set('cursor_created_at', params.cursor.createdAt)
+    query.set('cursor_id', params.cursor.id)
+  }
+  const path = `/image-gallery/export${query.size ? `?${query.toString()}` : ''}`
+  const { data } = await http.get<ImageGalleryExportBundle>(path)
+  return data
+}
+
+export async function importImageGallery(manifest: unknown, files: Array<{ file: string; uploadId: string }>) {
+  const { data } = await http.post<{ importedJobs: number; skippedJobs: number; importedAssets: number; favoriteWarning: string | null; cleanupWarning: string | null }>('/image-gallery/import', { manifest, files })
+  return data
+}
+
 export async function uploadImageMaterial(file: File) {
   const form = new FormData()
   form.append('file', file)
@@ -287,6 +321,10 @@ export async function uploadImageReference(file: File) {
   form.append('file', file)
   const { data } = await uploadHttp.post('/image-uploads', form)
   return data
+}
+
+export async function deleteImageUpload(id: string) {
+  await http.delete(`/image-uploads/${encodeURIComponent(id)}`)
 }
 
 export async function getImageJobs(params: { query?: string; status?: string; limit?: number; cursor?: string } = {}) {
@@ -340,8 +378,8 @@ export async function cancelImageJob(id: string) {
   return data.job
 }
 
-export async function retryImageJob(id: string) {
-  const { data } = await http.post<{ job: ImageJob }>(`/image-jobs/${encodeURIComponent(id)}/retry`)
+export async function retryImageJob(id: string, mode: 'all' | 'failed' = 'all') {
+  const { data } = await http.post<{ job: ImageJob }>(`/image-jobs/${encodeURIComponent(id)}/retry`, { mode })
   return data.job
 }
 
@@ -349,9 +387,24 @@ export async function deleteImageJob(id: string) {
   await http.delete(`/image-jobs/${encodeURIComponent(id)}`)
 }
 
+export async function bulkDeleteImageJobs(ids: string[]) {
+  const { data } = await http.post<{ deleted: number; failed: number; failures: Array<{ id: string; message: string }> }>('/image-jobs/bulk-delete', { ids })
+  return data
+}
+
 export async function getAdminImageSummary() {
   const { data } = await http.get('/admin/image/summary')
   return data as { total: number; counts: Record<string, number>; channels: ImageChannel[]; availability: Record<string, unknown> }
+}
+
+export async function getAdminImageBasicSettings() {
+  const { data } = await http.get<ImageStudioDefaults>('/admin/image/basic-settings')
+  return data
+}
+
+export async function updateAdminImageBasicSettings(payload: ImageStudioDefaults) {
+  const { data } = await http.put<ImageStudioDefaults>('/admin/image/basic-settings', payload)
+  return data
 }
 
 export interface ImagePointsOverview {

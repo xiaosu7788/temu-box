@@ -1,8 +1,13 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { Check, Close, Delete, Download, Picture, Refresh, Search, Setting, UploadFilled, VideoPlay } from '@element-plus/icons-vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { Check, Close, Delete, DocumentCopy, Download, Edit, EditPen, FolderAdd, MagicStick, Picture, Refresh, Search, Setting, Timer, UploadFilled, VideoPlay } from '@element-plus/icons-vue'
+import ImageGalleryDialog from '../components/ImageGalleryDialog.vue'
+import ImageLightbox from '../components/ImageLightbox.vue'
 import ImageMaskEditor from '../components/ImageMaskEditor.vue'
-import { cancelImageJob, controlImageBatch, createImageBatch, createImageJob, createImagePreset, deleteImageJob, deleteImageMaterials, deleteImagePreset, getImageAvailability, getImageBatch, getImageJob, getImageJobs, getImageMaterials, getImagePresets, getImageUsage, markImageMaterialsUsed, retryImageJob, saveImageAssetsAsMaterials, uploadImageMaterial, uploadImageReference } from '../api'
+import ImageQuickMenu from '../components/ImageQuickMenu.vue'
+import { createImageGalleryZip, downloadBlob } from '../imageGalleryArchive'
+import { DEFAULT_IMAGE_SIZES, imageSizeLabel } from '../imageStudioOptions'
+import { bulkDeleteImageJobs, cancelImageJob, controlImageBatch, createImageBatch, createImageJob, createImagePreset, deleteImageJob, deleteImageMaterials, deleteImagePreset, getImageAvailability, getImageBatch, getImageJob, getImageJobs, getImageMaterials, getImagePresets, getImageUsage, markImageMaterialsUsed, retryImageJob, saveImageAssetsAsMaterials, updateImagePreset, uploadImageMaterial, uploadImageReference } from '../api'
 import type { ImageBatch, ImageJob, ImageMaterial, ImagePreset, ImagePresetPayload, ImageUsage } from '../api'
 import { confirmAction, notifyError, notifySuccess } from '../feedback'
 
@@ -25,8 +30,12 @@ const batchMode = ref(false)
 const batchCounts = ref<number[]>([])
 const batch = ref<ImageBatch | null>(null)
 const batchControlPending = ref(false)
+const bulkRetrying = ref(false)
+const galleryDialogVisible = ref(false)
 const activeResult = ref<ImageJob | null>(null)
 const activeAssetIndex = ref(0)
+const previewJob = ref<ImageJob | null>(null)
+const previewAssetIndex = ref(0)
 const selectedJobIds = ref(new Set<string>())
 const selectionBox = ref<{ left: number; top: number; width: number; height: number } | null>(null)
 const presets = ref<ImagePreset[]>([])
@@ -34,6 +43,23 @@ const selectedPresetId = ref('')
 const presetDialogVisible = ref(false)
 const newPresetName = ref('')
 const presetLoading = ref(false)
+const presetEditorVisible = ref(false)
+const presetEditorId = ref('')
+const presetEditorSaving = ref(false)
+const presetEditor = reactive({
+  name: '',
+  prompt: '',
+  negative_prompt: '',
+  model: '',
+  size: '1:1',
+  quality: 'auto',
+  output_format: 'png',
+  count: 1,
+})
+const renameDialogVisible = ref(false)
+const renamePresetId = ref('')
+const renamePresetName = ref('')
+const renamePresetLoading = ref(false)
 const references = ref<Array<{ id: string; url: string; filename: string; mime: string }>>([])
 const mask = ref<{ id: string; url: string; filename: string; mime: string } | null>(null)
 const draggingReferenceId = ref<string | null>(null)
@@ -45,6 +71,9 @@ const maskFileInput = ref<HTMLInputElement | null>(null)
 const maskEditorVisible = ref(false)
 const maskSaving = ref(false)
 const importingReferenceIds = ref(new Set<string>())
+const savingMaterialAssetIds = ref(new Set<string>())
+const downloadingJobIds = ref(new Set<string>())
+const downloadingSelection = ref(false)
 const materialDialogVisible = ref(false)
 const materialLoading = ref(false)
 const materialUploading = ref(false)
@@ -61,12 +90,15 @@ const batchDraftStorageAvailable = ref(true)
 let selectionOrigin: { clientX: number; clientY: number; gridX: number; gridY: number; initial: Set<string>; pointerId: number } | null = null
 let selectionMoved = false
 let suppressCardClickUntil = 0
+let selectionPointer: { x: number; y: number } | null = null
+let selectionScrollFrame: number | null = null
 let timer: number | undefined
 let batchTimer: number | undefined
 let searchTimer: number | undefined
 const batchDraftKey = 'temu-box:image-studio:batch-draft'
 
 const configured = computed(() => availability.value?.configured === true)
+const usable = computed(() => configured.value && availability.value?.available !== false)
 const policy = computed(() => availability.value?.policy || { max_images_per_job: 4, reference_max_count: 8 })
 const selectedLogicalModel = computed(() => availability.value?.logical_models?.find((item: any) => item.id === model.value) || null)
 const selectedModelCapabilities = computed(() => selectedLogicalModel.value?.capabilities || {})
@@ -75,10 +107,22 @@ const studioModelOptions = computed(() => {
   if (logicalModels.length) return logicalModels.map((item: any) => ({ value: item.id, label: item.nickname && item.nickname !== item.id ? `${item.nickname} · ${item.id}` : item.id }))
   return (availability.value?.models || [availability.value?.model || '']).map((item: string) => ({ value: item, label: item || '未配置' }))
 })
-const studioSizes = computed(() => selectedModelCapabilities.value.sizes?.length ? selectedModelCapabilities.value.sizes : ['1:1', '3:2', '2:3', '16:9', '1024x1024'])
+const studioSizes = computed(() => selectedModelCapabilities.value.sizes?.length ? selectedModelCapabilities.value.sizes : DEFAULT_IMAGE_SIZES)
 const studioQualities = computed(() => selectedModelCapabilities.value.qualities?.length ? selectedModelCapabilities.value.qualities : ['auto', 'low', 'medium', 'high'])
 const studioFormats = computed(() => selectedModelCapabilities.value.output_formats?.length ? selectedModelCapabilities.value.output_formats : ['png', 'jpeg', 'webp'])
 const maxImagesPerJob = computed(() => Math.min(Number(policy.value.max_images_per_job || 4), Number(selectedModelCapabilities.value.max_images_per_job || 4)))
+const presetEditorModelOptions = computed(() => {
+  const options = [...studioModelOptions.value]
+  if (presetEditor.model && !options.some((item) => item.value === presetEditor.model)) {
+    options.push({ value: presetEditor.model, label: presetEditor.model })
+  }
+  return options
+})
+const presetEditorModel = computed(() => availability.value?.logical_models?.find((item: any) => item.id === presetEditor.model) || null)
+const presetEditorSizes = computed(() => presetEditorModel.value?.capabilities?.sizes?.length ? presetEditorModel.value.capabilities.sizes : DEFAULT_IMAGE_SIZES)
+const presetEditorQualities = computed(() => presetEditorModel.value?.capabilities?.qualities?.length ? presetEditorModel.value.capabilities.qualities : ['auto', 'low', 'medium', 'high'])
+const presetEditorFormats = computed(() => presetEditorModel.value?.capabilities?.output_formats?.length ? presetEditorModel.value.capabilities.output_formats : ['png', 'jpeg', 'webp'])
+const presetEditorMaxCount = computed(() => Math.min(Number(policy.value.max_images_per_job || 4), Number(presetEditorModel.value?.capabilities?.max_images_per_job || 4)))
 const canUseReferences = computed(() => selectedModelCapabilities.value.supports_reference_image !== false)
 const canUseMask = computed(() => selectedModelCapabilities.value.supports_mask !== false)
 const pointsRule = computed(() => availability.value?.points || { enabled: false, default_base_points: 0, quality_multipliers: {} })
@@ -97,11 +141,66 @@ const activeJobs = computed(() => jobs.value.filter((job) => ['queued', 'running
 const resultCount = computed(() => jobs.value.reduce((total, job) => total + job.assets.length, 0))
 const batchFinishedJobs = computed(() => batch.value?.completed_jobs || 0)
 const batchProgress = computed(() => batch.value?.prompts.length ? Math.round(batchFinishedJobs.value / batch.value.prompts.length * 100) : 0)
-const activeAsset = computed(() => activeResult.value?.assets[activeAssetIndex.value] || activeResult.value?.assets[0] || null)
+const activeResultSlots = computed(() => {
+  const job = activeResult.value
+  if (!job) return []
+  return Array.from({ length: job.requested_images }, (_item, index) => ({
+    index,
+    asset: job.assets.find((item) => item.sort_order === index) || null,
+    output: job.outputs.find((item) => item.request_index === index) || null,
+  }))
+})
+const activeResultSlot = computed(() => activeResultSlots.value.find((slot) => slot.index === activeAssetIndex.value) || activeResultSlots.value.find((slot) => slot.asset) || activeResultSlots.value[0] || null)
+const activeAsset = computed(() => activeResultSlot.value?.asset || null)
+const activeOutput = computed(() => activeResultSlot.value?.output || null)
+const activeResultPoints = computed(() => {
+  const job = activeResult.value
+  const snapshot = job?.params.points_snapshot
+  if (!snapshot || typeof snapshot !== 'object' || !('enabled' in snapshot) || !snapshot.enabled) return null
+  const pointSnapshot = snapshot as Record<string, unknown>
+  const reserved = Number(pointSnapshot.reserved || 0)
+  if ('charged' in pointSnapshot) return Number(pointSnapshot.charged || 0)
+  if (job.status === 'succeeded' && job.assets.length < job.requested_images) {
+    const basePoints = Number(pointSnapshot.base_points || 0)
+    const multiplier = Number(pointSnapshot.quality_multiplier || 100)
+    return Math.ceil(basePoints * multiplier * job.assets.length / 100)
+  }
+  return reserved
+})
+const activeResultPointsLabel = computed(() => {
+  if (activeResultPoints.value === null || !activeResult.value) return null
+  const snapshot = activeResult.value.params.points_snapshot as Record<string, unknown>
+  const reserved = Number(snapshot.reserved || 0)
+  return activeResultPoints.value === reserved
+    ? `${reserved} 分`
+    : `${activeResultPoints.value} 分（预扣 ${reserved}，已退 ${reserved - activeResultPoints.value}）`
+})
+const previewAssets = computed(() => [...(previewJob.value?.assets || [])].sort((left, right) => left.sort_order - right.sort_order))
+const previewAsset = computed(() => previewAssets.value[previewAssetIndex.value] || null)
+const materializedAssetIds = computed(() => new Set(materialItems.value.flatMap((item) => item.source_asset_id ? [item.source_asset_id] : [])))
+const materializingAssetIds = computed(() => new Set(savingMaterialAssetIds.value))
+const activeResultHasFailedOutputs = computed(() => Boolean(
+  activeResult.value?.status === 'succeeded'
+  && activeResult.value.outputs.some((output) => output.status === 'failed' || output.status === 'cancelled'),
+))
+const showActiveResultStatus = computed(() => Boolean(
+  activeResult.value && (activeResult.value.status !== 'succeeded' || activeResultHasFailedOutputs.value),
+))
+const activeAssetMaterialized = computed(() => Boolean(activeAsset.value && materializedAssetIds.value.has(activeAsset.value.id)))
+const activeAssetMaterializing = computed(() => Boolean(activeAsset.value && materializingAssetIds.value.has(activeAsset.value.id)))
+const activeJobMaterialized = computed(() => Boolean(
+  activeResult.value?.assets.length
+  && activeResult.value.assets.every((asset) => materializedAssetIds.value.has(asset.id)),
+))
+const activeJobMaterializing = computed(() => Boolean(
+  activeResult.value?.assets.some((asset) => materializingAssetIds.value.has(asset.id)),
+))
 const visiblePresets = computed(() => presets.value.filter((item) => !item.system))
 const selectedJobs = computed(() => jobs.value.filter((job) => selectedJobIds.value.has(job.id)))
 const activeJobCount = computed(() => activeJobs.value.length)
-const retryableSelectedCount = computed(() => selectedJobs.value.filter((job) => ['failed', 'cancelled', 'timed_out'].includes(job.status)).length)
+const retryableFailureCount = computed(() => jobs.value.filter((job) => ['failed', 'cancelled', 'timed_out'].includes(job.status) || job.status === 'succeeded' && job.outputs.some((output) => output.status === 'failed')).length)
+const retryableSelectedCount = computed(() => selectedJobs.value.filter((job) => ['failed', 'cancelled', 'timed_out'].includes(job.status) || job.status === 'succeeded' && job.outputs.some((output) => output.status === 'failed')).length)
+const pureFailedCount = computed(() => jobs.value.filter((job) => !job.assets.length && ['failed', 'timed_out', 'cancelled'].includes(job.status)).length)
 
 watch(batchPrompts, (prompts) => {
   batchCounts.value = prompts.map((_item, index) => batchCounts.value[index] || count.value)
@@ -133,7 +232,20 @@ watch([query, status], () => {
 async function loadAvailability() {
   try {
     availability.value = await getImageAvailability()
-    if (availability.value.configured && !model.value) model.value = availability.value.default_model_id || availability.value.model
+    if (!availability.value.configured) return
+    const defaults = availability.value.defaults || {}
+    const modelOptions = studioModelOptions.value.map((item: { value: string }) => item.value)
+    const preferredModel = String(defaults.default_model_id || availability.value.default_model_id || availability.value.model || '')
+    model.value = modelOptions.includes(preferredModel)
+      ? preferredModel
+      : modelOptions.includes(model.value)
+        ? model.value
+        : modelOptions[0] || preferredModel
+    size.value = studioSizes.value.includes(String(defaults.default_size)) ? String(defaults.default_size) : studioSizes.value[0] || '1:1'
+    quality.value = studioQualities.value.includes(String(defaults.default_quality)) ? String(defaults.default_quality) : studioQualities.value[0] || 'auto'
+    outputFormat.value = studioFormats.value.includes(String(defaults.default_output_format)) ? String(defaults.default_output_format) : studioFormats.value[0] || 'png'
+    count.value = Math.max(1, Math.min(Number(defaults.default_count || 1), maxImagesPerJob.value))
+    negativePrompt.value = String(defaults.default_negative_prompt || '')
   } catch (error) { notifyError(error) }
 }
 
@@ -374,6 +486,85 @@ async function savePreset() {
   } catch (error) { notifyError(error) } finally { presetLoading.value = false }
 }
 
+function normalizePresetEditorSelection() {
+  if (!presetEditorSizes.value.includes(presetEditor.size)) presetEditor.size = presetEditorSizes.value[0] || '1:1'
+  if (!presetEditorQualities.value.includes(presetEditor.quality)) presetEditor.quality = presetEditorQualities.value[0] || 'auto'
+  if (!presetEditorFormats.value.includes(presetEditor.output_format)) presetEditor.output_format = presetEditorFormats.value[0] || 'png'
+  presetEditor.count = Math.max(1, Math.min(Number(presetEditor.count || 1), presetEditorMaxCount.value))
+}
+
+function openPresetEditor(preset: ImagePreset) {
+  if (preset.system) return
+  presetEditorId.value = preset.id
+  Object.assign(presetEditor, {
+    name: preset.name,
+    prompt: preset.prompt,
+    negative_prompt: preset.negative_prompt,
+    model: preset.model,
+    size: preset.size,
+    quality: preset.quality,
+    output_format: preset.output_format,
+    count: preset.count,
+  })
+  normalizePresetEditorSelection()
+  presetEditorVisible.value = true
+}
+
+async function savePresetEditor() {
+  const name = presetEditor.name.trim()
+  const promptText = presetEditor.prompt.trim()
+  if (!name) return notifyError(new Error('请输入预设名称'))
+  if (!promptText) return notifyError(new Error('请输入预设提示词'))
+  if (!presetEditorId.value || presetEditorSaving.value) return
+  presetEditorSaving.value = true
+  try {
+    const saved = await updateImagePreset(presetEditorId.value, {
+      name,
+      prompt: promptText,
+      negative_prompt: presetEditor.negative_prompt,
+      model: presetEditor.model,
+      size: presetEditor.size,
+      quality: presetEditor.quality,
+      output_format: presetEditor.output_format,
+      count: presetEditor.count,
+    })
+    presets.value = presets.value.map((item) => item.id === saved.id ? saved : item)
+    presetEditorVisible.value = false
+    notifySuccess('生图预设已更新')
+  } catch (error) { notifyError(error) } finally { presetEditorSaving.value = false }
+}
+
+function openRenamePreset(preset: ImagePreset) {
+  if (preset.system) return
+  renamePresetId.value = preset.id
+  renamePresetName.value = preset.name
+  renameDialogVisible.value = true
+}
+
+async function savePresetRename() {
+  const preset = presets.value.find((item) => item.id === renamePresetId.value)
+  const name = renamePresetName.value.trim()
+  if (!preset || preset.system) return
+  if (!name) return notifyError(new Error('请输入新的预设名称'))
+  if (renamePresetLoading.value) return
+  renamePresetLoading.value = true
+  try {
+    const saved = await updateImagePreset(preset.id, {
+      name,
+      prompt: preset.prompt,
+      negative_prompt: preset.negative_prompt,
+      model: preset.model,
+      size: preset.size,
+      quality: preset.quality,
+      output_format: preset.output_format,
+      count: preset.count,
+    })
+    presets.value = presets.value.map((item) => item.id === saved.id ? saved : item)
+    renameDialogVisible.value = false
+    notifySuccess('预设已重命名')
+  } catch (error) { notifyError(error) } finally { renamePresetLoading.value = false }
+}
+
 function applyPreset(id: string) {
   const preset = presets.value.find((item) => item.id === id)
   if (!preset) return
@@ -445,7 +636,24 @@ function onJobCardClick(job: ImageJob, event: MouseEvent) {
 
 function showJobDetails(job: ImageJob, assetIndex = 0) {
   activeResult.value = job
-  activeAssetIndex.value = assetIndex
+  activeAssetIndex.value = job.assets.length && assetIndex === 0
+    ? Math.min(...job.assets.map((asset) => asset.sort_order))
+    : assetIndex
+}
+
+function openJobImage(job: ImageJob, asset: ImageJob['assets'][number] | null = job.assets[0]) {
+  previewJob.value = job
+  const sortedIndex = asset ? [...job.assets].sort((left, right) => left.sort_order - right.sort_order).findIndex((item) => item.id === asset.id) : 0
+  previewAssetIndex.value = Math.max(0, sortedIndex)
+}
+
+function movePreviewAsset(direction: -1 | 1) {
+  if (previewAssets.value.length < 2) return
+  previewAssetIndex.value = (previewAssetIndex.value + direction + previewAssets.value.length) % previewAssets.value.length
+}
+
+function downloadPreviewAsset() {
+  if (previewAsset.value) download(previewAsset.value)
 }
 
 function reuseActiveConfiguration() {
@@ -472,28 +680,75 @@ async function editActiveOutput() {
 
 async function saveAssetToMaterials(asset: ImageJob['assets'][number] | null = activeAsset.value) {
   if (!asset) return
+  if (savingMaterialAssetIds.value.has(asset.id)) return
+  savingMaterialAssetIds.value = new Set(savingMaterialAssetIds.value).add(asset.id)
   try {
     const result = await saveImageAssetsAsMaterials([asset.id])
     await loadMaterials()
     notifySuccess(result.saved ? '已保存到素材库' : '该图片已在素材库中')
-  } catch (error) { notifyError(error) }
+  } catch (error) { notifyError(error) } finally {
+    const pending = new Set(savingMaterialAssetIds.value)
+    pending.delete(asset.id)
+    savingMaterialAssetIds.value = pending
+  }
+}
+
+async function saveJobAssetsToMaterials(job: ImageJob) {
+  const assetIds = job.assets.map((asset) => asset.id)
+  if (!assetIds.length) return
+  if (assetIds.some((assetId) => savingMaterialAssetIds.value.has(assetId))) return
+  savingMaterialAssetIds.value = new Set([...savingMaterialAssetIds.value, ...assetIds])
+  try {
+    const result = await saveImageAssetsAsMaterials(assetIds)
+    await loadMaterials()
+    notifySuccess(`已将 ${result.saved} 张结果保存到素材库`)
+  } catch (error) { notifyError(error) } finally {
+    const pending = new Set(savingMaterialAssetIds.value)
+    assetIds.forEach((assetId) => pending.delete(assetId))
+    savingMaterialAssetIds.value = pending
+  }
+}
+
+async function copyActivePrompt() {
+  if (!activeResult.value) return
+  try {
+    await navigator.clipboard.writeText(activeResult.value.prompt)
+    notifySuccess('提示词已复制')
+  } catch {
+    notifyError(new Error('复制失败，请检查浏览器剪贴板权限'))
+  }
 }
 
 async function saveSelectedJobsToMaterials() {
   const assetIds = [...new Set(selectedJobs.value.flatMap((job) => job.assets.map((asset) => asset.id)))]
   if (!assetIds.length) return
+  if (assetIds.some((assetId) => savingMaterialAssetIds.value.has(assetId))) return
+  savingMaterialAssetIds.value = new Set([...savingMaterialAssetIds.value, ...assetIds])
   try {
     const result = await saveImageAssetsAsMaterials(assetIds)
     selectedJobIds.value = new Set()
     await loadMaterials()
     notifySuccess(`已将 ${result.saved} 张结果保存到素材库`)
-  } catch (error) { notifyError(error) }
+  } catch (error) { notifyError(error) } finally {
+    const pending = new Set(savingMaterialAssetIds.value)
+    assetIds.forEach((assetId) => pending.delete(assetId))
+    savingMaterialAssetIds.value = pending
+  }
+}
+
+function isJobMaterialized(job: ImageJob) {
+  return job.assets.length > 0 && job.assets.every((asset) => materializedAssetIds.value.has(asset.id))
+}
+
+function isJobMaterializing(job: ImageJob) {
+  return job.assets.some((asset) => materializingAssetIds.value.has(asset.id))
 }
 
 function beginResultSelection(event: PointerEvent) {
   if (event.pointerType === 'touch' || event.button !== 0 || !resultGrid.value) return
   const target = event.target instanceof Element ? event.target : null
-  if (!target || target.closest('button, a, input, textarea, select, .el-image')) return
+  const interactive = target?.closest('button, a, input, textarea, select, .el-image, .result-job-actions')
+  if (!target || (interactive && !interactive.classList.contains('result-image-open'))) return
   const bounds = resultGrid.value.getBoundingClientRect()
   selectionOrigin = {
     clientX: event.clientX,
@@ -504,21 +759,17 @@ function beginResultSelection(event: PointerEvent) {
     pointerId: event.pointerId,
   }
   selectionMoved = false
+  selectionPointer = null
   document.addEventListener('pointermove', moveResultSelection, true)
   document.addEventListener('pointerup', endResultSelection, true)
   document.addEventListener('pointercancel', cancelResultSelection, true)
 }
 
-function moveResultSelection(event: PointerEvent) {
-  if (!selectionOrigin || event.pointerId !== selectionOrigin.pointerId || !resultGrid.value) return
-  const deltaX = event.clientX - selectionOrigin.clientX
-  const deltaY = event.clientY - selectionOrigin.clientY
-  if (!selectionMoved && Math.hypot(deltaX, deltaY) < 6) return
-  selectionMoved = true
-  document.body.classList.add('image-studio-drag-selecting')
+function updateResultSelectionAt(clientX: number, clientY: number) {
+  if (!selectionOrigin || !resultGrid.value) return
   const bounds = resultGrid.value.getBoundingClientRect()
-  const currentX = event.clientX - bounds.left + resultGrid.value.scrollLeft
-  const currentY = event.clientY - bounds.top + resultGrid.value.scrollTop
+  const currentX = clientX - bounds.left + resultGrid.value.scrollLeft
+  const currentY = clientY - bounds.top + resultGrid.value.scrollTop
   const left = Math.min(selectionOrigin.gridX, currentX)
   const top = Math.min(selectionOrigin.gridY, currentY)
   const right = Math.max(selectionOrigin.gridX, currentX)
@@ -526,10 +777,10 @@ function moveResultSelection(event: PointerEvent) {
   selectionBox.value = { left, top, width: right - left, height: bottom - top }
 
   const viewportBox = {
-    left: Math.min(selectionOrigin.clientX, event.clientX),
-    top: Math.min(selectionOrigin.clientY, event.clientY),
-    right: Math.max(selectionOrigin.clientX, event.clientX),
-    bottom: Math.max(selectionOrigin.clientY, event.clientY),
+    left: Math.min(selectionOrigin.clientX, clientX),
+    top: Math.min(selectionOrigin.clientY, clientY),
+    right: Math.max(selectionOrigin.clientX, clientX),
+    bottom: Math.max(selectionOrigin.clientY, clientY),
   }
   const selected = new Set(selectionOrigin.initial)
   for (const card of resultGrid.value.querySelectorAll<HTMLElement>('[data-job-id]')) {
@@ -540,6 +791,51 @@ function moveResultSelection(event: PointerEvent) {
     }
   }
   selectedJobIds.value = selected
+}
+
+function selectionEdgeSpeed(clientY: number, gridBounds: DOMRect) {
+  const edge = 44
+  const maxSpeed = 18
+  if (clientY < gridBounds.top + edge) {
+    return -Math.min(maxSpeed, Math.ceil((gridBounds.top + edge - clientY) / edge * maxSpeed))
+  }
+  if (clientY > gridBounds.bottom - edge) {
+    return Math.min(maxSpeed, Math.ceil((clientY - gridBounds.bottom + edge) / edge * maxSpeed))
+  }
+  return 0
+}
+
+function startSelectionAutoScroll() {
+  if (selectionScrollFrame !== null) {
+    window.cancelAnimationFrame(selectionScrollFrame)
+    selectionScrollFrame = null
+  }
+  if (!selectionOrigin || !selectionPointer || !resultGrid.value) return
+  if (!selectionEdgeSpeed(selectionPointer.y, resultGrid.value.getBoundingClientRect())) return
+  const step = () => {
+    selectionScrollFrame = null
+    if (!selectionOrigin || !selectionPointer || !resultGrid.value) return
+    const speed = selectionEdgeSpeed(selectionPointer.y, resultGrid.value.getBoundingClientRect())
+    if (!speed) return
+    const previousScrollTop = resultGrid.value.scrollTop
+    resultGrid.value.scrollTop += speed
+    if (resultGrid.value.scrollTop === previousScrollTop) return
+    updateResultSelectionAt(selectionPointer.x, selectionPointer.y)
+    selectionScrollFrame = window.requestAnimationFrame(step)
+  }
+  selectionScrollFrame = window.requestAnimationFrame(step)
+}
+
+function moveResultSelection(event: PointerEvent) {
+  if (!selectionOrigin || event.pointerId !== selectionOrigin.pointerId || !resultGrid.value) return
+  const deltaX = event.clientX - selectionOrigin.clientX
+  const deltaY = event.clientY - selectionOrigin.clientY
+  if (!selectionMoved && Math.hypot(deltaX, deltaY) < 6) return
+  selectionMoved = true
+  document.body.classList.add('image-studio-drag-selecting')
+  selectionPointer = { x: event.clientX, y: event.clientY }
+  updateResultSelectionAt(event.clientX, event.clientY)
+  startSelectionAutoScroll()
   window.getSelection()?.removeAllRanges()
   event.preventDefault()
 }
@@ -549,6 +845,11 @@ function finishResultSelection() {
   if (selectionMoved) suppressCardClickUntil = Date.now() + 300
   selectionOrigin = null
   selectionMoved = false
+  selectionPointer = null
+  if (selectionScrollFrame !== null) {
+    window.cancelAnimationFrame(selectionScrollFrame)
+    selectionScrollFrame = null
+  }
   selectionBox.value = null
   document.body.classList.remove('image-studio-drag-selecting')
   document.removeEventListener('pointermove', moveResultSelection, true)
@@ -564,16 +865,67 @@ function cancelResultSelection(event: PointerEvent) {
   if (selectionOrigin?.pointerId === event.pointerId) finishResultSelection()
 }
 
+function onResultGridClick() {
+  if (Date.now() < suppressCardClickUntil) return
+  selectedJobIds.value = new Set()
+}
+
+function onResultImageClick(job: ImageJob, asset: ImageJob['assets'][number], event: MouseEvent) {
+  if (Date.now() < suppressCardClickUntil) {
+    event.preventDefault()
+    event.stopPropagation()
+    return
+  }
+  openJobImage(job, asset)
+}
+
 async function retrySelectedJobs() {
-  const retryable = selectedJobs.value.filter((job) => ['failed', 'cancelled', 'timed_out'].includes(job.status))
+  const retryable = selectedJobs.value.filter((job) => ['failed', 'cancelled', 'timed_out'].includes(job.status) || job.status === 'succeeded' && job.outputs.some((output) => output.status === 'failed'))
   if (!retryable.length) return
-  const results = await Promise.allSettled(retryable.map((job) => retryImageJob(job.id)))
+  const results = await Promise.allSettled(retryable.map((job) => retryImageJob(job.id, job.status === 'succeeded' ? 'failed' : 'all')))
   const created = results.flatMap((result) => result.status === 'fulfilled' ? [result.value] : [])
   jobs.value = [...created, ...jobs.value].filter((job, index, all) => all.findIndex((item) => item.id === job.id) === index)
   selectedJobIds.value = new Set()
   await loadUsage()
   if (created.length) notifySuccess(`已重新提交 ${created.length} 个任务`)
   if (created.length < retryable.length) notifyError(new Error(`${retryable.length - created.length} 个任务重试失败`))
+}
+
+async function retryAllFailedJobs() {
+  const targets = jobs.value.filter((job) => ['failed', 'cancelled', 'timed_out'].includes(job.status) || job.status === 'succeeded' && job.outputs.some((output) => output.status === 'failed'))
+  if (!targets.length || bulkRetrying.value) return
+  bulkRetrying.value = true
+  const created: ImageJob[] = []
+  let failures = 0
+  for (const job of targets) {
+    try {
+      created.push(await retryImageJob(job.id, job.status === 'succeeded' ? 'failed' : 'all'))
+    } catch {
+      failures += 1
+    }
+  }
+  jobs.value = [...created, ...jobs.value].filter((job, index, all) => all.findIndex((item) => item.id === job.id) === index)
+  await loadUsage()
+  bulkRetrying.value = false
+  if (failures) notifyError(new Error(`已提交 ${created.length} 个任务，${failures} 个提交失败`))
+  else notifySuccess(`已重新提交 ${created.length} 个失败任务`)
+}
+
+async function clearPureFailedJobs() {
+  const targets = jobs.value.filter((job) => !job.assets.length && ['failed', 'timed_out', 'cancelled'].includes(job.status))
+  if (!targets.length || !await confirmAction(`清除 ${targets.length} 个纯失败任务？`, '清除纯失败任务')) return
+  try {
+    const result = await bulkDeleteImageJobs(targets.map((job) => job.id))
+    const deletedIds = new Set(targets.map((job) => job.id).filter((id) => !result.failures.some((failure) => failure.id === id)))
+    jobs.value = jobs.value.filter((job) => !deletedIds.has(job.id))
+    totalJobs.value = Math.max(0, totalJobs.value - deletedIds.size)
+    selectedJobIds.value = new Set([...selectedJobIds.value].filter((id) => !deletedIds.has(id)))
+    await loadUsage()
+    if (result.failed) notifyError(new Error(`已清除 ${deletedIds.size} 个纯失败任务，${result.failed} 个未能删除`))
+    else notifySuccess(`已清除 ${deletedIds.size} 个纯失败任务`)
+  } catch (error) {
+    notifyError(error)
+  }
 }
 
 async function deleteSelectedJobs() {
@@ -589,18 +941,25 @@ async function deleteSelectedJobs() {
   if (deletedIds.size < selected.length) notifyError(new Error(`${selected.length - deletedIds.size} 个任务删除失败`))
 }
 
-function downloadSelectedJobs() {
+async function downloadSelectedJobs() {
   const assets = selectedJobs.value.flatMap((job) => job.assets)
-  if (!assets.length) return
-  for (const asset of assets) download(asset)
-  notifySuccess(`已开始下载 ${assets.length} 张图片`)
+  if (!assets.length || downloadingSelection.value) return
+  if (assets.length === 1) {
+    download(assets[0])
+    return
+  }
+  downloadingSelection.value = true
+  try {
+    await downloadAssetsAsZip(assets, `temu-images-selected-${new Date().toISOString().slice(0, 10)}.zip`)
+    notifySuccess(`已打包下载 ${assets.length} 张图片`)
+  } catch (error) { notifyError(error) } finally { downloadingSelection.value = false }
 }
 
 async function submit() {
   const prompts = batchMode.value ? batchPrompts.value : [prompt.value.trim()]
   if (!prompts.length || prompts.some((item) => !item)) return notifyError(new Error('请输入提示词'))
   if (prompts.length > 10) return notifyError(new Error('批量提示词最多 10 条'))
-  if (!configured.value) return notifyError(new Error('管理员尚未配置生图渠道'))
+  if (!usable.value) return notifyError(new Error(availability.value?.reason || '当前生图渠道暂不可用'))
   if (batchMode.value && batch.value && ['active', 'paused', 'failed'].includes(batch.value.status)) return notifyError(new Error('当前还有未完成的批次，请先恢复、取消或等待完成'))
   submitting.value = true
   try {
@@ -676,8 +1035,8 @@ async function cancel(job: ImageJob) {
   try { Object.assign(job, await cancelImageJob(job.id)); await loadUsage(); notifySuccess('已提交取消请求') } catch (error) { notifyError(error) }
 }
 
-async function retry(job: ImageJob) {
-  try { const next = await retryImageJob(job.id); jobs.value.unshift(next); await loadUsage(); notifySuccess('已重新提交') } catch (error) { notifyError(error) }
+async function retry(job: ImageJob, failedOnly = false) {
+  try { const next = await retryImageJob(job.id, failedOnly ? 'failed' : 'all'); jobs.value.unshift(next); await loadUsage(); notifySuccess(failedOnly ? '已提交失败图片补生成' : '已重新提交') } catch (error) { notifyError(error) }
 }
 
 async function remove(job: ImageJob) {
@@ -686,27 +1045,79 @@ async function remove(job: ImageJob) {
 }
 
 function download(asset: ImageJob['assets'][number]) {
-  const link = document.createElement('a'); link.href = asset.url; link.download = `temu-image-${asset.id}.${asset.mime.split('/')[1] || 'png'}`; link.click()
+  const link = document.createElement('a')
+  link.href = asset.url
+  link.download = `temu-image-${asset.id}.${asset.mime.split('/')[1] || 'png'}`
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+}
+
+function imageFileExtension(mime: string) {
+  return ({ 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp' } as Record<string, string>)[mime] || 'png'
+}
+
+async function downloadAssetsAsZip(assets: ImageJob['assets'][number][], archiveName: string) {
+  const files: Array<{ name: string; blob: Blob }> = []
+  for (let index = 0; index < assets.length; index += 1) {
+    const asset = assets[index]
+    const response = await fetch(asset.url, { credentials: 'same-origin', cache: 'no-store' })
+    if (!response.ok) throw new Error(`读取第 ${index + 1} 张图片失败（HTTP ${response.status}）`)
+    const blob = await response.blob()
+    if (!blob.size) throw new Error(`第 ${index + 1} 张图片内容为空`)
+    files.push({
+      name: `${String(index + 1).padStart(2, '0')}-${asset.id.slice(0, 8)}.${imageFileExtension(asset.mime)}`,
+      blob,
+    })
+  }
+  const archive = await createImageGalleryZip(files)
+  downloadBlob(archive, archiveName)
+}
+
+async function downloadJobAssets(job: ImageJob) {
+  if (!job.assets.length || downloadingJobIds.value.has(job.id)) return
+  if (job.assets.length === 1) {
+    download(job.assets[0])
+    return
+  }
+  downloadingJobIds.value = new Set(downloadingJobIds.value).add(job.id)
+  try {
+    const ordered = [...job.assets].sort((left, right) => left.sort_order - right.sort_order)
+    await downloadAssetsAsZip(ordered, `temu-images-${job.id.slice(0, 8)}.zip`)
+    notifySuccess(`已打包下载 ${ordered.length} 张图片`)
+  } catch (error) {
+    notifyError(error)
+  } finally {
+    const pending = new Set(downloadingJobIds.value)
+    pending.delete(job.id)
+    downloadingJobIds.value = pending
+  }
 }
 
 function durationLabel(job: ImageJob) {
   const start = new Date(job.started_at || job.created_at).getTime()
   const end = job.finished_at ? new Date(job.finished_at).getTime() : Date.now()
-  const seconds = Math.max(0, Math.floor((end - start) / 1000))
-  if (seconds < 60) return `${seconds} 秒`
+  const seconds = Math.max(0, Math.round((end - start) / 1000))
+  if (seconds < 60) return `${seconds}s`
   const minutes = Math.floor(seconds / 60)
   const remainder = seconds % 60
-  return remainder ? `${minutes} 分 ${remainder} 秒` : `${minutes} 分`
+  return `${minutes}m ${remainder}s`
 }
 
 function jobStatusLabel(job: ImageJob) {
-  if (job.status === 'succeeded' && job.outputs.some((output) => output.status === 'failed')) return '部分成功'
+  if (job.status === 'succeeded' && job.outputs.some((output) => output.status === 'failed' || output.status === 'cancelled')) return '部分成功'
   return ({ queued: '排队中', running: '生成中', succeeded: '已完成', failed: '失败', timed_out: '超时', needs_review: '待确认', cancelled: '已取消' } as Record<string, string>)[job.status] || job.status
 }
 
+function qualityLabel(quality: string) {
+  return ({ auto: '自动', low: '快速', medium: '标准', high: '高清' } as Record<string, string>)[quality] || quality
+}
+
+const sizeLabel = imageSizeLabel
+
 function jobStatusType(job: ImageJob): 'success' | 'warning' | 'danger' | 'info' {
   if (job.status === 'failed' || job.status === 'timed_out') return 'danger'
-  if (job.status === 'needs_review' || job.status === 'succeeded' && job.outputs.some((output) => output.status === 'failed')) return 'warning'
+  if (job.status === 'needs_review' || job.status === 'succeeded' && job.outputs.some((output) => output.status === 'failed' || output.status === 'cancelled')) return 'warning'
   if (job.status === 'queued' || job.status === 'running') return 'info'
   return 'success'
 }
@@ -722,6 +1133,7 @@ onMounted(async () => {
   await loadAvailability()
   await loadJobs()
   await loadPresets()
+  await loadMaterials()
   try {
     batch.value = await getImageBatch()
     if (batch.value) mergeBatchJobs(batch.value)
@@ -741,6 +1153,9 @@ onBeforeUnmount(() => {
   <div class="image-studio-page">
     <div v-if="!configured" class="image-studio-notice">
       <el-icon><Setting /></el-icon><span>管理员尚未配置生图源。你可以先熟悉工作台，配置完成后即可提交真实任务。</span>
+    </div>
+    <div v-else-if="!usable" class="image-studio-notice is-warning">
+      <el-icon><Setting /></el-icon><span>{{ availability?.reason || '生图渠道正在冷却，请稍后重试或联系管理员检查渠道。' }}</span>
     </div>
 
     <nav class="mobile-workspace-tabs" aria-label="生图工作区">
@@ -767,8 +1182,8 @@ onBeforeUnmount(() => {
               <el-image :src="reference.url" :alt="reference.filename" :preview-src-list="references.map((item) => item.url)" :initial-index="references.findIndex((item) => item.id === reference.id)" fit="cover" preview-teleported />
               <button type="button" :aria-label="`移除参考图 ${reference.filename}`" @click="references = references.filter((item) => item.id !== reference.id)"><el-icon><Close /></el-icon></button>
             </div>
-            <button v-if="references.length < (policy.reference_max_count || 8)" type="button" class="reference-add" aria-label="上传参考图" :disabled="!configured || !canUseReferences" @click="fileInput?.click()"><el-icon><UploadFilled /></el-icon></button>
-            <el-button v-if="references.length < (policy.reference_max_count || 8)" class="material-library-trigger" :icon="Picture" :disabled="!configured || !canUseReferences" @click="openMaterialLibrary">素材库</el-button>
+            <button v-if="references.length < (policy.reference_max_count || 8)" type="button" class="reference-add" aria-label="上传参考图" :disabled="!usable || !canUseReferences" @click="fileInput?.click()"><el-icon><UploadFilled /></el-icon></button>
+            <el-button v-if="references.length < (policy.reference_max_count || 8)" class="material-library-trigger" :icon="Picture" :disabled="!usable || !canUseReferences" @click="openMaterialLibrary">素材库</el-button>
           </div>
           <input ref="fileInput" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden @change="onFiles(($event.target as HTMLInputElement).files)" />
         </div>
@@ -776,7 +1191,7 @@ onBeforeUnmount(() => {
           <div class="studio-label-row"><label>提示词</label><span v-if="batchMode">用两个空行分隔批量提示词</span></div>
           <el-input v-model="prompt" type="textarea" :rows="5" resize="vertical" maxlength="8000" placeholder="描述主体、构图、光线、材质、风格和画面限制…" />
           <div class="prompt-tools">
-            <el-button size="small" :type="batchMode ? 'primary' : 'default'" plain :disabled="!configured" @click="batchMode = !batchMode">{{ batchMode ? '批量模式' : '批量提示词' }}</el-button>
+            <el-button size="small" :type="batchMode ? 'primary' : 'default'" plain :disabled="!usable" @click="batchMode = !batchMode">{{ batchMode ? '批量模式' : '批量提示词' }}</el-button>
             <el-button size="small" text :disabled="!prompt" @click="prompt = ''">清空提示词</el-button>
             <el-button size="small" :disabled="references.length === 0 || !canUseMask" @click="maskEditorVisible = true">{{ mask ? '编辑遮罩' : '绘制遮罩' }}</el-button>
             <el-button size="small" :disabled="references.length === 0 || !canUseMask" @click="maskFileInput?.click()">上传遮罩</el-button>
@@ -789,21 +1204,21 @@ onBeforeUnmount(() => {
         <div class="studio-block">
           <div class="studio-label-row"><label>生成设置</label><span>按当前渠道能力自动适配</span></div>
           <div class="studio-form-grid">
-            <label>模型<el-select v-model="model" :disabled="!configured"><el-option v-for="modelOption in studioModelOptions" :key="modelOption.value" :label="modelOption.label" :value="modelOption.value" /></el-select></label>
-            <label>画面比例<el-select v-model="size" :disabled="!configured"><el-option v-for="item in studioSizes" :key="item" :label="({ '1:1': '方形 1:1', '3:2': '横向 3:2', '2:3': '竖向 2:3', '16:9': '宽屏 16:9', '1024x1024': '自定义 1024 × 1024' } as Record<string, string>)[item] || item" :value="item" /></el-select></label>
-            <label>质量<el-select v-model="quality" :disabled="!configured"><el-option v-for="item in studioQualities" :key="item" :label="({ auto: '自动', low: '快速', medium: '标准', high: '高清' } as Record<string, string>)[item] || item" :value="item" /></el-select></label>
+            <label>模型<el-select v-model="model" :disabled="!usable"><el-option v-for="modelOption in studioModelOptions" :key="modelOption.value" :label="modelOption.label" :value="modelOption.value" /></el-select></label>
+            <label>画面比例<el-select v-model="size" :disabled="!usable"><el-option v-for="item in studioSizes" :key="item" :label="sizeLabel(item)" :value="item" /></el-select></label>
+            <label>质量<el-select v-model="quality" :disabled="!usable"><el-option v-for="item in studioQualities" :key="item" :label="qualityLabel(item)" :value="item" /></el-select></label>
           </div>
         </div>
         <div class="studio-block studio-submit-block">
           <div class="studio-output-settings">
-            <label>格式<el-select v-model="outputFormat" :disabled="!configured"><el-option v-for="item in studioFormats" :key="item" :label="item.toUpperCase()" :value="item" /></el-select></label>
-            <label v-if="!batchMode">单次数量<el-input-number v-model="count" :min="1" :max="maxImagesPerJob" :disabled="!configured" controls-position="right" /></label>
+            <label>格式<el-select v-model="outputFormat" :disabled="!usable"><el-option v-for="item in studioFormats" :key="item" :label="item.toUpperCase()" :value="item" /></el-select></label>
+            <label v-if="!batchMode">单次数量<el-input-number v-model="count" :min="1" :max="maxImagesPerJob" :disabled="!usable" controls-position="right" /></label>
           </div>
           <div v-if="batchMode" class="batch-count-list">
             <div class="batch-count-row batch-count-labels"><span>提示词 · 每条生成张数</span><span></span></div>
             <div v-for="(item, index) in batchPrompts" :key="index" class="batch-count-row">
               <span :title="item">{{ index + 1 }}. {{ item }}</span>
-              <el-input-number v-model="batchCounts[index]" :min="1" :max="maxImagesPerJob" :disabled="!configured" controls-position="right" />
+              <el-input-number v-model="batchCounts[index]" :min="1" :max="maxImagesPerJob" :disabled="!usable" controls-position="right" />
             </div>
           </div>
           <div v-if="batch" class="batch-inline-panel">
@@ -819,24 +1234,25 @@ onBeforeUnmount(() => {
             <p v-if="batch.last_error" class="batch-error">{{ batch.last_error }}</p>
           </div>
           <div v-if="pointsRule.enabled" class="image-point-summary"><span>预计扣除 {{ estimatedPoints }} 分</span><span>当前余额 {{ usage?.points_balance || 0 }} 分</span><strong v-if="insufficientPoints">积分不足，请联系管理员充值</strong></div>
-          <el-button class="studio-submit" type="primary" size="large" :loading="submitting" :disabled="!configured || insufficientPoints" :icon="VideoPlay" @click="submit">{{ batchMode ? `提交 ${batchPrompts.length || 0} 条提示词` : '开始生图' }}</el-button>
+          <el-button class="studio-submit" type="primary" size="large" :loading="submitting" :disabled="!usable || insufficientPoints" :icon="VideoPlay" @click="submit">{{ batchMode ? `提交 ${batchPrompts.length || 0} 条提示词` : '开始生图' }}</el-button>
           <div v-if="batchDraft && batchDraft.prompt !== prompt" class="batch-draft-restore"><span>{{ batchDraftStorageAvailable ? '发现未提交的批量草稿' : '暂存功能当前不可用' }}</span><el-button size="small" text type="primary" @click="applyBatchDraft">恢复草稿</el-button></div>
         </div>
       </aside>
 
       <section class="image-studio-results">
         <div class="results-toolbar">
-          <div><div class="studio-panel-title">生成结果</div><p>已加载 {{ jobs.length }} 个任务、{{ resultCount }} 张结果 · 运行中 {{ activeJobCount }}</p></div>
+          <div class="results-toolbar-heading"><div><div class="studio-panel-title">生成结果</div><p>已加载 {{ jobs.length }} 个任务、{{ resultCount }} 张结果 · 运行中 {{ activeJobCount }}</p></div><div class="results-toolbar-tools"><el-button v-if="retryableFailureCount" :icon="Refresh" :disabled="bulkRetrying" @click="retryAllFailedJobs">重试失败任务 {{ retryableFailureCount }}</el-button><el-button v-if="pureFailedCount" :icon="Delete" @click="clearPureFailedJobs">清除纯失败 {{ pureFailedCount }}</el-button><span class="results-toolbar-icon-group"><el-button :icon="Setting" aria-label="图库设置" title="图库设置" @click="galleryDialogVisible = true" /><el-button :icon="Refresh" :loading="loading" aria-label="刷新结果" title="刷新结果" @click="loadJobs" /></span></div></div>
           <div class="results-toolbar-actions">
             <el-input v-model="query" :prefix-icon="Search" clearable placeholder="搜索提示词、模型或任务 ID" @keyup.enter="loadJobs" />
             <el-select v-model="status" clearable placeholder="全部状态"><el-option label="排队中" value="queued" /><el-option label="生成中" value="running" /><el-option label="已完成" value="succeeded" /><el-option label="失败" value="failed" /><el-option label="超时" value="timed_out" /><el-option label="待确认" value="needs_review" /><el-option label="已取消" value="cancelled" /></el-select>
-            <el-button :icon="Refresh" :loading="loading" aria-label="刷新结果" title="刷新结果" @click="loadJobs" />
           </div>
         </div>
-        <div ref="resultGrid" v-loading="loading" class="result-grid" @pointerdown="beginResultSelection" @click.self="selectedJobIds = new Set()">
+        <div ref="resultGrid" v-loading="loading" class="result-grid" :class="{ 'has-selection': selectedJobIds.size }" @pointerdown="beginResultSelection" @click.self="onResultGridClick">
           <article v-for="job in jobs" :key="job.id" :data-job-id="job.id" class="result-job-card" :class="{ 'is-selected': selectedJobIds.has(job.id) }" @click="onJobCardClick(job, $event)">
             <div class="result-image-stage">
-              <img v-if="job.assets.length" class="result-image-preview" :src="job.assets[0].url" alt="生成结果" />
+              <button v-if="job.assets.length" type="button" class="result-image-open" aria-label="预览生成图片" @click.stop="onResultImageClick(job, job.assets[0], $event)">
+                <img class="result-image-preview" :src="job.assets[0].url" alt="生成结果" loading="lazy" draggable="false" data-image-quick-menu="true" :data-image-job-id="job.id" :data-image-asset-id="job.assets[0].id" :data-image-original-src="job.assets[0].url" :data-image-mime="job.assets[0].mime" :data-image-output-count="job.assets.length" @dragstart.prevent />
+              </button>
               <div v-else class="result-placeholder">
                 <el-icon v-if="['queued', 'running'].includes(job.status)" class="is-spinning"><Refresh /></el-icon>
                 <el-icon v-else><Picture /></el-icon>
@@ -846,19 +1262,29 @@ onBeforeUnmount(() => {
                 <el-progress v-if="['queued', 'running'].includes(job.status)" :percentage="job.progress || 8" :show-text="false" />
               </div>
               <div class="result-image-overlay">
-                <el-tag size="small" :type="jobStatusType(job)">{{ jobStatusLabel(job) }}</el-tag>
-                <span class="result-duration">{{ durationLabel(job) }}</span>
+                <el-tag v-if="job.status !== 'succeeded' || job.outputs.some((output) => output.status === 'failed' || output.status === 'cancelled')" size="small" :type="jobStatusType(job)">{{ jobStatusLabel(job) }}</el-tag>
+                <span class="result-duration"><el-icon><Timer /></el-icon>{{ durationLabel(job) }}</span>
               </div>
-              <span v-if="job.assets[0]" class="result-image-size">{{ String(job.params.size || '1:1') }}<template v-if="job.assets[0].width && job.assets[0].height"> · {{ job.assets[0].width }}×{{ job.assets[0].height }}</template></span>
-              <span v-if="job.assets.length > 1" class="result-image-count">{{ job.assets.length }} 张</span>
-              <span v-else-if="job.outputs.some((output) => output.status === 'failed' || output.status === 'cancelled')" class="result-image-count">成功 {{ job.assets.length }} · 未生成 {{ job.outputs.filter((output) => output.status === 'failed' || output.status === 'cancelled').length }}</span>
+              <span v-if="job.status === 'succeeded' && job.outputs.some((output) => output.status === 'failed' || output.status === 'cancelled')" class="result-image-count">成功 {{ job.assets.length }} · 失败 {{ job.outputs.filter((output) => output.status === 'failed' || output.status === 'cancelled').length }}</span>
+              <span v-else-if="job.assets.length > 1" class="result-image-count">{{ job.assets.length }} 张</span>
+              <span v-if="job.assets.length" class="result-image-hover"><el-icon><Picture /></el-icon>预览</span>
             </div>
             <div class="result-card-content">
               <p class="result-prompt" :title="job.prompt">{{ job.prompt }}</p>
-        <div class="result-job-meta"><span>{{ String(job.params.logical_model_name || job.params.model || job.model) }}<small v-if="job.params.fallback_used"> · 回退至 {{ String(job.params.actual_logical_model_name || job.model) }}</small></span><span>{{ String(job.params.size || '1:1') }} · {{ String(job.params.quality || 'auto') }}</span></div>
+              <div class="result-job-meta">
+                <span class="result-model-wrap">
+                  <small v-if="job.params.retryMode === 'failed'" class="result-job-badge">补生成</small>
+                  <small v-if="job.params.derivedFromId" class="result-job-badge is-neutral">编辑</small>
+                  <small v-if="job.params.fallback_used" class="result-job-badge is-fallback">回退</small>
+                  <span class="result-model-name">{{ String(job.params.logical_model_name || job.params.model || job.model) }}</span>
+                </span>
+                <span>{{ String(job.params.size || '1:1') }} · {{ qualityLabel(String(job.params.quality || 'auto')) }}</span>
+              </div>
               <div class="result-job-actions">
-                <el-button v-if="job.assets.length" link :icon="Download" aria-label="下载图片" title="下载图片" @click.stop="job.assets.forEach(download)" />
+                <el-button v-if="job.assets.length && !isJobMaterialized(job)" link :icon="FolderAdd" :loading="isJobMaterializing(job)" aria-label="全部加入素材库" title="全部加入素材库" @click.stop="saveJobAssetsToMaterials(job)" />
+                <el-button v-if="job.assets.length" link :icon="Download" :loading="downloadingJobIds.has(job.id)" :aria-label="job.assets.length > 1 ? '打包下载全部图片' : '下载图片'" :title="job.assets.length > 1 ? '打包下载全部图片' : '下载图片'" @click.stop="downloadJobAssets(job)" />
                 <el-button v-if="['queued', 'running'].includes(job.status)" link type="warning" :icon="Close" aria-label="取消任务" title="取消任务" @click.stop="cancel(job)" />
+                <el-button v-if="job.status === 'succeeded' && job.outputs.some((output) => output.status === 'failed')" link type="warning" :icon="Refresh" aria-label="补生成失败图片" :title="`补生成 ${job.outputs.filter((output) => output.status === 'failed').length} 张失败图片`" @click.stop="retry(job, true)" />
                 <el-button v-if="['failed', 'cancelled', 'timed_out'].includes(job.status)" link type="primary" :icon="Refresh" aria-label="重试任务" title="重试任务" @click.stop="retry(job)" />
                 <el-button link type="danger" :icon="Delete" aria-label="删除任务" title="删除任务" @click.stop="remove(job)" />
               </div>
@@ -869,20 +1295,20 @@ onBeforeUnmount(() => {
           <div v-if="nextCursor || loadingMore" ref="loadMoreSentinel" class="load-more-sentinel">
             {{ loadingMore ? '正在加载更多任务…' : '继续下滑加载历史任务' }}
           </div>
-          <div v-if="selectedJobIds.size" class="result-selection-toolbar" role="toolbar" aria-label="已选任务操作">
-            <span>已选择 {{ selectedJobIds.size }} 个任务</span>
-            <el-button text circle :icon="Close" aria-label="取消选择" title="取消选择" @click="selectedJobIds = new Set()" />
-            <el-button text circle :icon="Check" aria-label="全选当前" title="全选当前" @click="selectedJobIds = new Set(jobs.map((job) => job.id))" />
-            <el-button text circle :icon="Download" :disabled="!selectedJobs.some((job) => job.assets.length)" aria-label="下载选中" title="下载选中" @click="downloadSelectedJobs" />
-            <el-button text circle :icon="Picture" :disabled="!selectedJobs.some((job) => job.assets.length)" aria-label="保存到素材库" title="保存到素材库" @click="saveSelectedJobsToMaterials" />
-            <el-button v-if="retryableSelectedCount" text circle :icon="Refresh" aria-label="重试选中失败任务" title="重试选中失败任务" @click="retrySelectedJobs" />
-            <el-button text circle type="danger" :icon="Delete" aria-label="删除选中" title="删除选中" @click="deleteSelectedJobs" />
-          </div>
+        </div>
+        <div v-if="selectedJobIds.size" class="result-selection-toolbar" role="toolbar" aria-label="已选任务操作">
+          <span>已选择 {{ selectedJobIds.size }} 个任务</span>
+          <el-button text circle :icon="Close" aria-label="取消选择" title="取消选择" @click="selectedJobIds = new Set()" />
+          <el-button text circle :icon="Check" aria-label="全选当前" title="全选当前" @click="selectedJobIds = new Set(jobs.map((job) => job.id))" />
+          <el-button text circle :icon="Download" :loading="downloadingSelection" :disabled="!selectedJobs.some((job) => job.assets.length)" aria-label="打包下载选中" title="打包下载选中" @click="downloadSelectedJobs" />
+          <el-button text circle :icon="Picture" :disabled="!selectedJobs.some((job) => job.assets.length)" aria-label="保存到素材库" title="保存到素材库" @click="saveSelectedJobsToMaterials" />
+          <el-button v-if="retryableSelectedCount" text circle :icon="Refresh" aria-label="重试选中失败任务" title="重试选中失败任务" @click="retrySelectedJobs" />
+          <el-button text circle type="danger" :icon="Delete" aria-label="删除选中" title="删除选中" @click="deleteSelectedJobs" />
         </div>
       </section>
     </div>
 
-    <el-dialog v-model="presetDialogVisible" title="生图预设" width="min(840px, 94vw)" class="image-preset-dialog">
+    <el-dialog v-model="presetDialogVisible" title="生图预设" width="min(980px, 94vw)" class="image-preset-dialog">
       <div class="preset-dialog-body">
         <p class="preset-dialog-subtitle">保存提示词、模型和参数组合。参考图与遮罩不会写入预设。</p>
         <div class="preset-save-current">
@@ -893,15 +1319,17 @@ onBeforeUnmount(() => {
         <div v-loading="presetLoading" class="preset-card-grid">
           <article v-for="preset in visiblePresets" :key="preset.id" class="preset-card">
             <div class="preset-card-title">
-              <strong>{{ preset.name }}</strong>
-              <el-button v-if="!preset.system" link type="danger" :icon="Delete" aria-label="删除预设" @click="removePreset(preset.id)" />
+              <strong :title="preset.name">{{ preset.name }}</strong>
+              <el-button v-if="!preset.system" link type="danger" :icon="Delete" aria-label="删除预设" title="删除预设" @click="removePreset(preset.id)" />
             </div>
-            <p>{{ preset.prompt }}</p>
+            <p :title="preset.prompt">{{ preset.prompt }}</p>
             <div class="preset-card-params">
               <span>{{ preset.model || '默认模型' }}</span><span>{{ preset.size }}</span><span>{{ preset.quality }}</span><span>{{ preset.count }} 张</span><span>{{ preset.output_format.toUpperCase() }}</span>
             </div>
             <div class="preset-card-actions">
-              <el-button @click="applyPreset(preset.id); presetDialogVisible = false">套用预设</el-button>
+              <el-button class="preset-apply-button" type="primary" plain @click="applyPreset(preset.id); presetDialogVisible = false">套用预设</el-button>
+              <el-button v-if="!preset.system" :icon="EditPen" @click="openPresetEditor(preset)">编辑</el-button>
+              <el-button v-if="!preset.system" :icon="Edit" @click="openRenamePreset(preset)">重命名</el-button>
             </div>
           </article>
           <el-empty v-if="!visiblePresets.length" description="还没有生图预设" />
@@ -909,35 +1337,105 @@ onBeforeUnmount(() => {
       </div>
     </el-dialog>
 
-    <el-dialog :model-value="Boolean(activeResult)" title="" width="min(1120px, 94vw)" class="image-result-dialog" @update:model-value="(visible: boolean) => !visible && (activeResult = null)">
-      <div v-if="activeResult && activeAsset" class="result-details">
+    <el-dialog v-model="presetEditorVisible" title="编辑生图预设" width="min(680px, 94vw)" class="image-preset-edit-dialog" :close-on-click-modal="false">
+      <el-form label-position="top" class="preset-edit-form">
+        <el-form-item label="预设名称"><el-input v-model="presetEditor.name" maxlength="80" placeholder="请输入预设名称" /></el-form-item>
+        <el-form-item label="提示词"><el-input v-model="presetEditor.prompt" type="textarea" :rows="5" maxlength="8000" show-word-limit placeholder="请输入提示词" /></el-form-item>
+        <el-form-item label="反向提示词"><el-input v-model="presetEditor.negative_prompt" type="textarea" :rows="2" maxlength="4000" placeholder="可选，用于排除不希望出现的元素" /></el-form-item>
+        <div class="preset-edit-grid">
+          <el-form-item label="模型"><el-select v-model="presetEditor.model" style="width: 100%" @change="normalizePresetEditorSelection"><el-option v-for="item in presetEditorModelOptions" :key="item.value" :label="item.label" :value="item.value" /></el-select></el-form-item>
+          <el-form-item label="画面比例"><el-select v-model="presetEditor.size" style="width: 100%"><el-option v-for="item in presetEditorSizes" :key="item" :label="sizeLabel(item)" :value="item" /></el-select></el-form-item>
+          <el-form-item label="画质"><el-select v-model="presetEditor.quality" style="width: 100%"><el-option v-for="item in presetEditorQualities" :key="item" :label="qualityLabel(item)" :value="item" /></el-select></el-form-item>
+          <el-form-item label="格式"><el-select v-model="presetEditor.output_format" style="width: 100%"><el-option v-for="item in presetEditorFormats" :key="item" :label="item.toUpperCase()" :value="item" /></el-select></el-form-item>
+          <el-form-item label="单次数量"><el-input-number v-model="presetEditor.count" :min="1" :max="presetEditorMaxCount" controls-position="right" style="width: 100%" /></el-form-item>
+        </div>
+      </el-form>
+      <template #footer>
+        <el-button @click="presetEditorVisible = false">取消</el-button>
+        <el-button type="primary" :loading="presetEditorSaving" :disabled="!presetEditor.name.trim() || !presetEditor.prompt.trim()" @click="savePresetEditor">保存修改</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="renameDialogVisible" title="重命名预设" width="min(460px, 94vw)" class="image-preset-rename-dialog" :close-on-click-modal="false">
+      <el-input v-model="renamePresetName" maxlength="80" show-word-limit placeholder="请输入新的预设名称" @keyup.enter="savePresetRename" />
+      <template #footer>
+        <el-button @click="renameDialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="renamePresetLoading" :disabled="!renamePresetName.trim()" @click="savePresetRename">确认重命名</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog :model-value="Boolean(activeResult)" title="" width="min(900px, 94vw)" class="image-result-dialog" @update:model-value="(visible: boolean) => !visible && (activeResult = null)">
+      <div v-if="activeResult" class="result-details">
         <div class="result-detail-preview">
-          <div class="result-detail-image-tools">
+          <div v-if="activeAsset" class="result-detail-image-tools">
             <span>{{ String(activeResult.params.size || '1:1') }}</span>
-            <span>{{ activeAsset.width && activeAsset.height ? `${activeAsset.width}×${activeAsset.height}` : '尺寸信息不可用' }}</span>
-            <div><el-button text :icon="Picture" aria-label="保存到素材库" title="保存到素材库" @click="saveAssetToMaterials(activeAsset)" /><el-button text :icon="Download" aria-label="下载图片" title="下载图片" @click="download(activeAsset)" /></div>
+            <span>{{ activeAsset.width && activeAsset.height ? `${activeAsset.width}×${activeAsset.height}` : '生成图片' }}</span>
+            <div>
+              <el-button
+                text
+                :icon="activeAssetMaterialized ? Check : FolderAdd"
+                :loading="activeAssetMaterializing"
+                :disabled="activeAssetMaterialized || activeAssetMaterializing"
+                :class="{ 'is-materialized': activeAssetMaterialized }"
+                :aria-label="activeAssetMaterialized ? '当前图片已加入素材库' : '把当前图片加入素材库'"
+                :title="activeAssetMaterialized ? '当前图片已加入素材库' : '把当前图片加入素材库'"
+                @click="saveAssetToMaterials(activeAsset)"
+              />
+              <el-button
+                v-if="activeResult.assets.length > 1 && !activeJobMaterialized"
+                text
+                :icon="FolderAdd"
+                :loading="activeJobMaterializing"
+                :disabled="activeJobMaterializing"
+                aria-label="全部加入素材库"
+                title="全部加入素材库"
+                @click="saveJobAssetsToMaterials(activeResult)"
+              />
+              <el-button text :icon="Download" aria-label="下载当前图片" title="下载当前图片" @click="download(activeAsset)" />
+            </div>
           </div>
-          <img :src="activeAsset.url" alt="生成结果" />
-          <div v-if="activeResult.assets.length > 1" class="result-detail-thumbnails">
-            <button v-for="(asset, index) in activeResult.assets" :key="asset.id" type="button" :class="{ active: activeAssetIndex === index }" @click="activeAssetIndex = index"><img :src="asset.url" :alt="`结果 ${index + 1}`" /></button>
+          <button v-if="activeAsset" type="button" class="result-detail-image-open" aria-label="打开图片大图" @click="openJobImage(activeResult, activeAsset)">
+            <img class="result-detail-output-image" :src="activeAsset.url" alt="生成结果" data-image-quick-menu="true" :data-image-job-id="activeResult.id" :data-image-asset-id="activeAsset.id" :data-image-original-src="activeAsset.url" :data-image-mime="activeAsset.mime" :data-image-output-count="activeResult.assets.length" />
+          </button>
+          <div v-else class="result-detail-empty" :class="{ 'is-error': activeOutput?.status === 'failed' || activeOutput?.status === 'cancelled' || ['failed', 'timed_out', 'cancelled'].includes(activeResult.status) }">
+            <el-icon><Close /></el-icon>
+            <strong>{{ activeOutput?.status === 'failed' || activeOutput?.status === 'cancelled' ? `第 ${activeAssetIndex + 1} 张生成失败` : jobStatusLabel(activeResult) }}</strong>
+            <span>{{ activeOutput?.error_message || activeResult.error_message || '这个任务暂时没有可查看的图片。' }}</span>
+          </div>
+          <div v-if="activeResultSlots.length > 1" class="result-detail-thumbnails">
+            <button v-for="slot in activeResultSlots" :key="`${activeResult.id}-${slot.index}`" type="button" :class="{ active: activeAssetIndex === slot.index }" :aria-label="slot.asset ? `查看第 ${slot.index + 1} 张图片` : `查看第 ${slot.index + 1} 张任务状态`" @click="activeAssetIndex = slot.index">
+              <img v-if="slot.asset" :src="slot.asset.url" :alt="`结果 ${slot.index + 1}`" data-image-quick-menu="true" :data-image-job-id="activeResult.id" :data-image-asset-id="slot.asset.id" :data-image-original-src="slot.asset.url" :data-image-mime="slot.asset.mime" :data-image-output-count="activeResult.assets.length" />
+              <el-icon v-else><Refresh v-if="['queued', 'running'].includes(activeResult.status) && slot.output?.status === 'pending'" /><Close v-else /></el-icon>
+            </button>
           </div>
         </div>
         <div class="result-detail-info">
-          <h3>输入内容</h3><p class="result-detail-prompt">{{ activeResult.prompt }}</p>
-          <h4>参数配置</h4>
-          <div class="result-detail-source"><span>来源</span><strong>{{ activeResult.provider }}<template v-if="activeResult.model"> · {{ activeResult.model }}</template></strong></div>
-          <dl class="result-detail-meta">
-            <div><dt>尺寸</dt><dd>{{ String(activeResult.params.size || '1:1') }}</dd></div>
-            <div><dt>质量</dt><dd>{{ String(activeResult.params.quality || '自动') }}</dd></div>
-            <div><dt>格式</dt><dd>{{ String(activeResult.params.output_format || activeAsset.mime.replace('image/', '').toUpperCase()) }}</dd></div>
-            <div><dt>数量</dt><dd>{{ activeResult.requested_images }} 张</dd></div>
-            <div><dt>状态</dt><dd>{{ jobStatusLabel(activeResult) }}</dd></div>
-            <div><dt>耗时</dt><dd>{{ durationLabel(activeResult) }}</dd></div>
-          </dl>
-          <p class="result-detail-created">创建于 {{ new Date(activeResult.created_at).toLocaleString() }}</p>
+          <div class="result-detail-info-content">
+            <div v-if="showActiveResultStatus" class="result-detail-status">
+              <el-tag size="small" :type="jobStatusType(activeResult)">{{ jobStatusLabel(activeResult) }}</el-tag>
+              <span v-if="activeResult.params.retryMode === 'failed'" class="result-detail-retry-badge">补生成失败图片</span>
+            </div>
+            <h3>输入内容<el-button text :icon="DocumentCopy" aria-label="复制提示词" title="复制提示词" @click="copyActivePrompt" /></h3>
+            <p class="result-detail-prompt">{{ activeResult.prompt }}</p>
+            <h4>参数配置</h4>
+            <div class="result-detail-source"><span>来源</span><strong>{{ activeResult.provider === 'fake' ? '本地演示' : 'OpenAI 兼容' }}<template v-if="activeResult.model"> · {{ activeResult.model }}</template></strong></div>
+            <dl class="result-detail-meta">
+              <div><dt>尺寸</dt><dd>{{ String(activeResult.params.size || '1:1') }}<template v-if="activeAsset?.width && activeAsset?.height"> · {{ activeAsset.width }}×{{ activeAsset.height }}</template></dd></div>
+              <div><dt>质量</dt><dd>{{ qualityLabel(String(activeResult.params.quality || 'auto')) }}</dd></div>
+              <div><dt>格式</dt><dd>{{ String(activeResult.params.output_format || activeAsset?.mime.replace('image/', '').toUpperCase() || 'PNG').toUpperCase() }}</dd></div>
+              <div><dt>数量</dt><dd>{{ activeResult.requested_images }} 张</dd></div>
+              <div v-if="activeResultPointsLabel"><dt>积分</dt><dd>{{ activeResultPointsLabel }}</dd></div>
+              <div><dt>耗时</dt><dd>{{ durationLabel(activeResult) }}</dd></div>
+            </dl>
+            <p v-if="activeResult.negative_prompt" class="result-detail-negative"><span>反向提示词</span>{{ activeResult.negative_prompt }}</p>
+            <p class="result-detail-created">创建于 {{ new Date(activeResult.created_at).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) }} · 耗时 {{ durationLabel(activeResult) }}</p>
+          </div>
           <div class="result-detail-actions">
             <el-button type="primary" plain :icon="Refresh" @click="reuseActiveConfiguration">复用配置</el-button>
-            <el-button type="success" plain :icon="Picture" @click="editActiveOutput">编辑输出</el-button>
+            <el-button v-if="activeAsset" type="success" plain :icon="MagicStick" @click="editActiveOutput">编辑输出</el-button>
+            <el-button v-if="['queued', 'running'].includes(activeResult.status)" type="warning" plain :icon="Close" @click="cancel(activeResult)">取消</el-button>
+            <el-button v-if="activeResult.status === 'succeeded' && activeResult.outputs.some((output) => output.status === 'failed')" type="warning" plain :icon="Refresh" @click="retry(activeResult, true)">补生成失败图片</el-button>
+            <el-button v-else-if="['failed', 'cancelled', 'timed_out'].includes(activeResult.status)" type="warning" plain :icon="Refresh" @click="retry(activeResult)">重试</el-button>
             <el-button type="danger" plain :icon="Delete" @click="remove(activeResult)">删除任务</el-button>
           </div>
         </div>
@@ -967,6 +1465,47 @@ onBeforeUnmount(() => {
         <div class="material-dialog-footer"><span>已选择 <strong>{{ selectedMaterialIds.size }}</strong> 张 / 最多 8 张 · 已占用 {{ (materialTotalBytes / (1024 * 1024)).toFixed(1) }} MB</span><div><el-button :icon="Refresh" text @click="loadMaterials">刷新</el-button><el-button @click="materialDialogVisible = false">取消</el-button><el-button type="primary" :icon="Download" :disabled="!selectedMaterialIds.size" @click="useSelectedMaterials">确认选择</el-button></div></div>
       </template>
     </el-dialog>
+    <ImageGalleryDialog
+      v-model="galleryDialogVisible"
+      :selected-job-ids="[...selectedJobIds]"
+      :has-active-jobs="activeJobs.length > 0"
+      @imported="loadJobs"
+    />
+    <ImageLightbox
+      v-if="previewJob && previewAsset"
+      :src="previewAsset.url"
+      :alt="`${previewJob.prompt}（第 ${previewAssetIndex + 1} 张）`"
+      :current="previewAssetIndex + 1"
+      :total="previewAssets.length"
+      :job-id="previewJob.id"
+      :asset-id="previewAsset.id"
+      :mime="previewAsset.mime"
+      :output-count="previewAssets.length"
+      :on-previous="previewAssets.length > 1 ? () => movePreviewAsset(-1) : undefined"
+      :on-next="previewAssets.length > 1 ? () => movePreviewAsset(1) : undefined"
+      :on-download="downloadPreviewAsset"
+      @close="previewJob = null"
+    />
+    <ImageQuickMenu
+      :materialized-asset-ids="materializedAssetIds"
+      :materializing-asset-ids="materializingAssetIds"
+      :on-download="(jobId: string, assetId: string) => {
+        const asset = jobs.find((job) => job.id === jobId)?.assets.find((item) => item.id === assetId)
+        if (asset) download(asset)
+      }"
+      :on-download-all="(jobId: string) => {
+        const job = jobs.find((item) => item.id === jobId)
+        if (job) void downloadJobAssets(job)
+      }"
+      :on-add-reference="(jobId: string, assetId: string) => {
+        const asset = jobs.find((job) => job.id === jobId)?.assets.find((item) => item.id === assetId)
+        if (asset) void addAssetAsReference(asset)
+      }"
+      :on-save-material="(jobId: string, assetId: string) => {
+        const asset = jobs.find((job) => job.id === jobId)?.assets.find((item) => item.id === assetId)
+        if (asset) void saveAssetToMaterials(asset)
+      }"
+    />
   </div>
 </template>
 
@@ -983,10 +1522,11 @@ onBeforeUnmount(() => {
 .image-studio-header-actions, .results-filters, .result-job-actions, .studio-switch-row, .studio-count-row, .studio-label-row { display: flex; align-items: center; gap: 10px; }
 .image-studio-header-actions { flex-wrap: wrap; justify-content: flex-end; }
 .image-studio-notice { display: flex; align-items: center; gap: 8px; padding: 12px 16px; color: #8a4b00; background: #fff8eb; border: 1px solid #f5c77e; border-radius: 8px; font-size: 13px; }
+.image-studio-notice.is-warning { color: #92400e; background: #fff4e5; border-color: #f0b56a; }
 .image-studio-workspace { min-height: calc(100vh - 190px); display: grid; grid-template-columns: minmax(340px, 42%) minmax(0, 58%); gap: 16px; }
 .image-studio-creator, .image-studio-results { min-height: 0; background: #fff; border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 1px 3px rgba(16,24,40,.04); }
 .image-studio-creator { padding: 20px; overflow: auto; }
-.image-studio-results { display: flex; flex-direction: column; overflow: hidden; }
+.image-studio-results { position: relative; display: flex; flex-direction: column; overflow: hidden; }
 .studio-panel-title { color: var(--text-strong); font-size: 16px; font-weight: 700; }
 .studio-counter, .studio-label-row span, .results-toolbar p { color: var(--text-muted); font-size: 12px; }
 .studio-label-row { justify-content: space-between; margin-bottom: 8px; }
@@ -1014,15 +1554,22 @@ onBeforeUnmount(() => {
 .preset-dialog-subtitle { margin: -8px 0 2px; color: var(--text-muted); font-size: 13px; }
 .preset-save-current { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; padding: 14px 0 18px; border-bottom: 1px solid var(--border); }
 .preset-save-current p { grid-column: 1 / -1; margin: 0; color: var(--text-muted); font-size: 11px; }
-.preset-card-grid { display: grid; grid-template-columns: 1fr; gap: 10px; max-height: 52vh; overflow: auto; padding: 2px; }
-.preset-card { display: grid; gap: 10px; padding: 14px; border: 1px solid var(--border); border-radius: 10px; }
-.preset-card-title, .preset-card-title > div, .preset-card-actions, .preset-card-params { display: flex; align-items: center; gap: 8px; }
-.preset-card-title { justify-content: space-between; }
-.preset-card-title strong { color: var(--text-strong); font-size: 13px; }
-.preset-card p { display: -webkit-box; min-height: 40px; margin: 0; overflow: hidden; color: var(--text-regular); font-size: 12px; line-height: 1.6; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.preset-card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); align-content: start; gap: 12px; max-height: 56vh; overflow: auto; padding: 4px; }
+.preset-card-grid :deep(.el-empty) { grid-column: 1 / -1; }
+.preset-card { display: flex; min-width: 0; min-height: 190px; flex-direction: column; gap: 12px; padding: 16px; background: #fff; border: 1px solid var(--border); border-radius: 16px; box-shadow: 0 2px 8px rgba(16, 24, 40, .05); transition: border-color .18s ease, box-shadow .18s ease, transform .18s ease; }
+.preset-card:hover { border-color: color-mix(in srgb, var(--primary) 28%, var(--border)); box-shadow: 0 10px 24px rgba(16, 24, 40, .09); transform: translateY(-1px); }
+.preset-card-title, .preset-card-actions, .preset-card-params { display: flex; align-items: center; gap: 8px; }
+.preset-card-title { align-items: flex-start; justify-content: space-between; gap: 6px; }
+.preset-card-title strong { min-width: 0; overflow: hidden; color: var(--text-strong); font-size: 14px; font-weight: 600; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; }
+.preset-card p { display: -webkit-box; min-height: 57px; margin: 0; overflow: hidden; color: var(--text-regular); font-size: 12px; line-height: 1.6; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
 .preset-card-params { flex-wrap: wrap; color: var(--text-muted); font-size: 10px; }
-.preset-card-params span { padding: 3px 6px; background: var(--surface-subtle); border-radius: 4px; }
-.preset-card-actions { justify-content: flex-end; }
+.preset-card-params span { padding: 3px 7px; background: var(--surface-subtle); border-radius: 999px; white-space: nowrap; }
+.preset-card-actions { justify-content: flex-start; gap: 6px; margin-top: auto; }
+.preset-card-actions .el-button { margin: 0; padding-inline: 9px; border-radius: 9px; font-size: 12px; }
+.preset-card-actions .preset-apply-button { min-width: 0; flex: 1; }
+.preset-edit-form { display: grid; gap: 2px; }
+.preset-edit-form :deep(.el-form-item) { margin-bottom: 16px; }
+.preset-edit-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 14px; }
 .studio-switch-row, .studio-count-row { justify-content: space-between; color: var(--text-regular); font-size: 13px; }
 .batch-count-list { display: grid; gap: 8px; max-height: 220px; overflow: auto; }
 .batch-count-row { display: grid; grid-template-columns: minmax(0, 1fr) 110px; align-items: center; gap: 10px; }
@@ -1030,7 +1577,12 @@ onBeforeUnmount(() => {
 .batch-count-labels span { color: var(--text-muted); font-size: 11px; }
 .batch-count-row :deep(.el-input-number) { width: 110px; }
 .studio-submit { width: 100%; }
-.results-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 18px 20px; border-bottom: 1px solid var(--border); }
+.results-toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px 16px; padding: 18px 20px; border-bottom: 1px solid var(--border); }
+.results-toolbar-heading { display: flex; min-width: 0; flex: 1 0 100%; align-items: center; justify-content: space-between; gap: 10px; }
+.results-toolbar-heading > div { min-width: 0; }
+.results-toolbar-tools, .results-toolbar-icon-group { display: flex; align-items: center; gap: 8px; }
+.results-toolbar-icon-group { gap: 2px; padding: 2px; border: 1px solid var(--border); border-radius: 8px; }
+.results-toolbar-icon-group .el-button + .el-button { margin-left: 0; }
 .results-toolbar p { margin: 4px 0 0; }
 .batch-progress-panel { display: grid; gap: 10px; padding: 14px 20px; border-bottom: 1px solid var(--border); }
 .batch-progress-heading, .batch-progress-actions { display: flex; align-items: center; gap: 10px; }
@@ -1079,51 +1631,83 @@ onBeforeUnmount(() => {
 .reference-add:disabled { opacity: .5; cursor: not-allowed; }
 .material-library-trigger { min-height: 44px; border-style: dashed; font-weight: 500; }
 .results-toolbar { padding: 14px 16px; }
-.results-toolbar-actions { display: flex; min-width: 0; align-items: center; gap: 8px; }
+.results-toolbar-actions { display: flex; width: 100%; min-width: 0; align-items: center; gap: 8px; }
 .results-toolbar-actions .el-input { width: min(250px, 24vw); }
 .results-toolbar-actions .el-select { width: 126px; }
 .result-grid { position: relative; grid-template-columns: repeat(auto-fill, minmax(min(100%, 200px), 1fr)); gap: 10px; padding: 12px; }
+.result-grid.has-selection { padding-bottom: 70px; }
 .results-empty-canvas { grid-column: 1 / -1; display: grid; min-height: 360px; height: 100%; place-content: center; justify-items: center; gap: 14px; padding: 32px; color: var(--text-muted); border: 1px dashed var(--border); border-radius: 16px; text-align: center; }
 .results-empty-canvas .el-icon { font-size: 36px; }
 .results-empty-canvas strong { color: var(--text-strong); font-size: 16px; font-weight: 500; }
 .results-empty-canvas span { font-size: 12px; }
-.result-job-card { position: relative; min-width: 0; overflow: hidden; background: #fff; border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 1px 2px rgba(16,24,40,.04); cursor: pointer; transition: border-color .18s, box-shadow .18s, transform .18s; }
+.result-job-card { position: relative; min-width: 0; overflow: hidden; background: #fff; border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 1px 2px rgba(16,24,40,.04); cursor: pointer; user-select: none; transition: border-color .18s, box-shadow .18s, transform .18s; }
 .result-job-card:hover { border-color: color-mix(in srgb, var(--primary) 40%, var(--border)); box-shadow: 0 8px 22px rgba(16,24,40,.10); transform: translateY(-1px); }
 .result-job-card.is-selected { border-color: var(--primary); box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 22%, transparent), 0 10px 24px rgba(16,24,40,.10); }
 .result-image-stage { position: relative; overflow: hidden; aspect-ratio: 4 / 3; background: var(--surface-subtle); }
-.result-image-preview { display: block; width: 100%; height: 100%; object-fit: cover; transition: transform .25s; }
+.result-image-open { display: block; width: 100%; height: 100%; overflow: hidden; padding: 0; background: transparent; border: 0; cursor: zoom-in; }
+.result-image-preview { display: block; width: 100%; height: 100%; object-fit: cover; transition: transform .5s; }
 .result-job-card:hover .result-image-preview { transform: scale(1.035); }
 .result-image-overlay { position: absolute; inset: 8px 8px auto; display: flex; align-items: center; justify-content: space-between; gap: 8px; pointer-events: none; }
-.result-duration { padding: 2px 7px; color: #fff; background: rgba(0,0,0,.62); border-radius: 999px; font-size: 10px; }
-.result-image-size { position: absolute; right: 8px; bottom: 8px; padding: 3px 7px; color: #fff; background: rgba(0,0,0,.68); border-radius: 999px; font-size: 10px; }
+.result-duration { display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; color: #fff; background: rgba(0,0,0,.62); border-radius: 999px; font-size: 10px; }
 .result-image-count { position: absolute; right: 8px; bottom: 8px; padding: 3px 7px; color: #fff; background: rgba(0,0,0,.68); border-radius: 999px; font-size: 10px; }
-.result-card-content { display: grid; min-height: 106px; gap: 6px; padding: 10px; }
+.result-image-hover { position: absolute; bottom: 8px; left: 8px; display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; color: #fff; background: rgba(0,0,0,.62); border-radius: 999px; font-size: 10px; opacity: 0; transition: opacity .18s; backdrop-filter: blur(8px); }
+.result-job-card:hover .result-image-hover { opacity: 1; }
+.result-card-content { display: grid; min-height: 98px; gap: 6px; padding: 10px; }
 .result-job-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--text-muted); font-size: 10px; }
 .result-job-meta span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.result-prompt { min-height: 38px; margin: 0; }
+.result-model-wrap { display: flex; min-width: 0; align-items: center; gap: 4px; }
+.result-model-name { min-width: 0; overflow: hidden; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; text-overflow: ellipsis; white-space: nowrap; }
+.result-job-badge { flex: 0 0 auto; padding: 1px 4px; color: #1d4ed8; background: #dbeafe; border-radius: 4px; font-size: 9px; font-weight: 600; line-height: 1.35; }
+.result-job-badge.is-neutral { color: var(--text-strong); background: var(--surface-subtle); }
+.result-job-badge.is-fallback { color: #92400e; background: #fef3c7; }
+.result-prompt { min-height: 0; margin: 0; color: var(--text-strong); font-size: 14px; font-weight: 500; line-height: 20px; -webkit-line-clamp: 1; }
 .result-job-actions { justify-content: flex-end; margin-top: auto; padding-top: 6px; border-top: 1px solid var(--border); }
-.result-details { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(320px, .85fr); min-height: min(580px, 70vh); margin: -18px -20px; }
-.result-detail-preview { display: flex; min-width: 0; flex-direction: column; padding: 20px; background: #fafafa; border-right: 1px solid var(--border); }
-.result-detail-image-tools { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
-.result-detail-image-tools > span { padding: 4px 8px; color: #fff; background: #92939a; border-radius: 999px; font-size: 11px; }
+.result-details { display: grid; height: min(470px, 82dvh); min-height: 0; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); margin: 0; overflow: hidden; }
+.result-detail-preview { display: flex; min-width: 0; flex-direction: column; padding: 16px; background: color-mix(in srgb, var(--surface-subtle) 55%, #fff); border-right: 1px solid var(--border); }
+.result-detail-image-tools { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.result-detail-image-tools > span { padding: 2px 8px; color: #fff; background: rgb(113 113 122 / 80%); border-radius: 6px; font-size: 11px; font-weight: 500; }
 .result-detail-image-tools > div { display: flex; gap: 4px; margin-left: auto; }
-.result-detail-preview > img { width: 100%; min-height: 0; flex: 1; object-fit: contain; background: #fff; border-radius: 8px; }
+.result-detail-image-tools :deep(.el-button.is-materialized) { color: #047857; }
+.result-detail-image-open { display: flex; width: 100%; min-height: 0; flex: 1; align-items: center; justify-content: center; overflow: hidden; padding: 0; background: #fff; border: 0; border-radius: 8px; cursor: zoom-in; }
+.result-detail-output-image { max-width: 100%; max-height: 100%; border-radius: 6px; object-fit: contain; transition: transform .3s ease-out; }
+.result-detail-image-open:hover .result-detail-output-image { transform: scale(1.008); }
+.result-detail-empty { display: grid; min-height: 0; flex: 1; place-content: center; justify-items: center; gap: 10px; padding: 24px; color: var(--text-muted); background: #fff; border: 1px dashed var(--border); border-radius: 8px; text-align: center; }
+.result-detail-empty.is-error { color: #b91c1c; background: rgb(239 68 68 / 5%); border-color: rgb(239 68 68 / 30%); }
+.result-detail-empty .el-icon { font-size: 32px; }
+.result-detail-empty strong { color: var(--text-strong); font-size: 14px; font-weight: 500; }
+.result-detail-empty.is-error strong, .result-detail-empty.is-error span { color: inherit; }
+.result-detail-empty span { max-width: 420px; color: var(--text-muted); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
 .result-detail-thumbnails { display: flex; gap: 8px; margin-top: 10px; overflow-x: auto; }
-.result-detail-thumbnails button { width: 58px; height: 58px; flex: 0 0 auto; overflow: hidden; padding: 0; background: #fff; border: 1px solid var(--border); border-radius: 6px; cursor: pointer; }
+.result-detail-thumbnails button { display: grid; width: 58px; height: 58px; flex: 0 0 auto; place-items: center; overflow: hidden; padding: 0; color: var(--text-muted); background: #fff; border: 1px solid var(--border); border-radius: 6px; cursor: pointer; }
 .result-detail-thumbnails button.active { border-color: var(--primary); box-shadow: 0 0 0 1px var(--primary); }
 .result-detail-thumbnails img { width: 100%; height: 100%; object-fit: cover; }
-.result-detail-info { display: flex; min-width: 0; flex-direction: column; padding: 24px; }
-.result-detail-info h3 { margin: 0; color: var(--text-strong); font-size: 18px; }
-.result-detail-prompt { min-height: 56px; margin: 14px 0 22px; color: var(--text-regular); font-size: 14px; line-height: 1.65; overflow-wrap: anywhere; }
-.result-detail-info h4 { margin: 0 0 14px; color: var(--text-muted); font-size: 12px; font-weight: 500; }
+.result-detail-info { display: flex; min-width: 0; min-height: 0; flex-direction: column; overflow: hidden; padding: 24px 24px 20px; }
+.result-detail-info-content { min-height: 0; flex: 1; overflow-y: auto; padding-right: 4px; }
+.result-detail-status { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 8px; padding-right: 36px; }
+.result-detail-retry-badge { padding: 2px 8px; color: #1d4ed8; background: rgb(59 130 246 / 10%); border: 1px solid rgb(59 130 246 / 30%); border-radius: 999px; font-size: 11px; font-weight: 500; }
+.result-detail-info h3 { display: flex; align-items: center; gap: 6px; margin: 0; color: var(--text-strong); font-size: 16px; font-weight: 600; }
+.result-detail-prompt { margin: 12px 0 24px; color: var(--text-regular); font-size: 14px; line-height: 24px; overflow-wrap: anywhere; white-space: pre-wrap; }
+.result-detail-negative { display: grid; gap: 5px; margin: 16px 0 0; color: var(--text-regular); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.result-detail-negative span { color: var(--text-muted); }
+.result-detail-info h4 { margin: 0 0 12px; color: var(--text-muted); font-size: 12px; font-weight: 500; letter-spacing: .05em; }
 .result-detail-source { display: grid; gap: 4px; margin-bottom: 18px; }
 .result-detail-source span, .result-detail-meta dt { color: var(--text-muted); font-size: 11px; }
 .result-detail-source strong { color: var(--text-strong); font-size: 13px; font-weight: 500; }
-.result-detail-meta { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 0; }
+.result-detail-meta { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 24px; row-gap: 20px; margin: 0; }
 .result-detail-meta div { display: grid; gap: 4px; }
 .result-detail-meta dd { margin: 0; color: var(--text-strong); font-size: 13px; }
-.result-detail-created { margin: auto 0 12px; padding-top: 16px; color: var(--text-muted); border-top: 1px solid var(--border); font-size: 11px; }
-.result-detail-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.result-detail-created { margin: 24px 0 0; color: var(--text-muted); font-size: 12px; }
+.result-detail-actions { display: flex; flex: 0 0 auto; gap: 8px; margin-top: 0; padding-top: 16px; border-top: 1px solid var(--border); }
+.result-detail-actions .el-button { min-width: 0; max-width: 120px; height: 44px; flex: 1 1 0; margin: 0; border-radius: 12px; }
+.result-detail-actions :deep(.el-button.is-plain) { border-color: transparent; }
+.result-detail-actions :deep(.el-button--primary.is-plain) { color: #2563eb; background: rgb(59 130 246 / 10%); }
+.result-detail-actions :deep(.el-button--primary.is-plain:hover) { color: #1d4ed8; background: rgb(59 130 246 / 15%); }
+.result-detail-actions :deep(.el-button--success.is-plain) { color: #047857; background: rgb(16 185 129 / 10%); }
+.result-detail-actions :deep(.el-button--success.is-plain:hover) { color: #065f46; background: rgb(16 185 129 / 15%); }
+.result-detail-actions :deep(.el-button--warning.is-plain) { color: #b45309; background: rgb(245 158 11 / 10%); }
+.result-detail-actions :deep(.el-button--warning.is-plain:hover) { color: #92400e; background: rgb(245 158 11 / 15%); }
+.result-detail-actions :deep(.el-button--danger.is-plain) { color: #dc2626; background: rgb(239 68 68 / 10%); }
+.result-detail-actions :deep(.el-button--danger.is-plain:hover) { color: #b91c1c; background: rgb(239 68 68 / 15%); }
 .material-dialog-subtitle { margin: -8px 0 16px; color: var(--text-muted); font-size: 13px; }
 .material-dialog-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
 .material-sort, .material-toolbar-actions, .material-dialog-footer, .material-dialog-footer > div { display: flex; align-items: center; gap: 10px; }
@@ -1139,16 +1723,17 @@ onBeforeUnmount(() => {
 .material-library-grid :deep(.el-empty) { grid-column: 1 / -1; justify-self: center; }
 .material-dialog-footer { justify-content: space-between; color: var(--text-regular); font-size: 13px; }
 .material-dialog-footer strong { color: var(--primary); }
+:global(.el-dialog.image-result-dialog) { overflow: hidden; padding: 0; border-radius: 24px; }
 :global(.image-result-dialog .el-dialog__header) { position: absolute; top: 0; right: 0; z-index: 3; margin: 0; padding: 12px; }
-:global(.image-result-dialog .el-dialog__body) { padding: 18px 20px; }
+:global(.image-result-dialog .el-dialog__body) { padding: 0; }
 :global(.image-material-dialog .el-dialog__body) { padding-top: 14px; }
 .result-placeholder { height: 100%; min-height: 0; }
 .result-placeholder strong { color: var(--text-strong); font-size: 13px; }
-.result-placeholder > span { max-width: 90%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.result-placeholder > span { display: -webkit-box; max-width: 100%; overflow: hidden; line-height: 1.5; text-overflow: ellipsis; white-space: normal; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
 .result-placeholder .is-spinning { animation: image-studio-spin 1.2s linear infinite; }
 @keyframes image-studio-spin { to { transform: rotate(360deg); } }
 .result-selection-box { position: absolute; z-index: 3; pointer-events: none; background: color-mix(in srgb, var(--primary) 14%, transparent); border: 1px solid color-mix(in srgb, var(--primary) 60%, transparent); }
-.result-selection-toolbar { position: sticky; bottom: 12px; z-index: 5; grid-column: 1 / -1; display: flex; align-items: center; gap: 4px; width: max-content; max-width: calc(100% - 24px); margin: -2px auto 0; padding: 4px 8px; color: var(--text-strong); background: rgba(255,255,255,.92); border: 1px solid var(--border); border-radius: 999px; box-shadow: 0 12px 32px rgba(16,24,40,.16); backdrop-filter: blur(12px); font-size: 11px; }
+.result-selection-toolbar { position: absolute; bottom: 14px; left: 50%; z-index: 6; display: flex; align-items: center; gap: 4px; width: max-content; max-width: calc(100% - 24px); margin: 0; padding: 4px 8px; color: var(--text-strong); background: rgba(255,255,255,.94); border: 1px solid var(--border); border-radius: 999px; box-shadow: 0 12px 32px rgba(16,24,40,.16); backdrop-filter: blur(12px); font-size: 11px; transform: translateX(-50%); }
 :global(body.image-studio-drag-selecting), :global(body.image-studio-drag-selecting *) { user-select: none !important; }
 :global(body.image-studio-drag-selecting) .result-grid { cursor: crosshair; }
 .batch-inline-panel { display: grid; gap: 8px; padding: 10px; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 8px; }
@@ -1177,11 +1762,12 @@ onBeforeUnmount(() => {
   .result-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 170px), 1fr)); gap: 8px; padding: 9px; }
   .result-card-content { min-height: 98px; padding: 8px; }
   .result-job-actions .el-button { padding-inline: 5px; }
-  .result-selection-toolbar { position: sticky; bottom: 8px; }
-  .result-details { grid-template-columns: 1fr; min-height: 0; margin: -18px -12px; }
-  .result-detail-preview { min-height: 52vh; border-right: 0; border-bottom: 1px solid var(--border); }
-  .result-detail-preview > img { max-height: 52vh; flex: 0 1 auto; }
-  .result-detail-info { padding: 18px; }
+  .result-selection-toolbar { bottom: 8px; }
+  .preset-edit-grid { grid-template-columns: 1fr; }
+  .result-details { height: 82dvh; grid-template-columns: 1fr; grid-template-rows: minmax(220px, 38dvh) minmax(0, 1fr); overflow: hidden; }
+  .result-detail-preview { min-height: 0; padding: 12px; border-right: 0; border-bottom: 1px solid var(--border); }
+  .result-detail-image-open { max-height: 52vh; min-height: 35vh; flex: 0 1 auto; }
+  .result-detail-info { min-height: 0; overflow: hidden; padding: 20px 20px 16px; }
   .material-dialog-toolbar, .material-dialog-footer { align-items: stretch; flex-direction: column; }
   .material-toolbar-actions { justify-content: flex-start; }
   .material-library-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }

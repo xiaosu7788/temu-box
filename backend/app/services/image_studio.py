@@ -33,7 +33,7 @@ from openpyxl import load_workbook  # noqa: F401  # 保持后端依赖按现有�
 from sqlalchemy import and_, func, or_, select
 
 from app.config import IMAGE_RESULTS_DIR, IMAGE_UPLOADS_DIR, IMAGE_WORKER_ENABLED, IMAGE_STORAGE_MODE, REDIS_URL
-from app.database import ImageAsset, ImageBillingEntry, ImageChannel, ImageJob, ImageJobAttempt, ImageJobBatch, ImageJobOutput, ImageLogicalModel, ImageMaterial, ImagePointAccount, ImagePointTransaction, ImagePointsRule, ImagePreset, ImageUpload, SessionLocal, User
+from app.database import AppSetting, ImageAsset, ImageBillingEntry, ImageChannel, ImageJob, ImageJobAttempt, ImageJobBatch, ImageJobOutput, ImageLogicalModel, ImageMaterial, ImagePointAccount, ImagePointTransaction, ImagePointsRule, ImagePreset, ImageUpload, SYSTEM_COMPANY_ID, SessionLocal, User
 from app.services import credential_cipher, image_queue, image_storage
 
 logger = logging.getLogger("temubox.image_studio")
@@ -55,7 +55,22 @@ IMAGE_POLL_DELAY_SECONDS = 5
 IMAGE_PRESET_NAME_MAX = 80
 IMAGE_MATERIAL_MAX_ITEMS = 500
 IMAGE_MATERIAL_BATCH_MAX = 100
+IMAGE_GALLERY_FORMAT = "xsu-cloud/image-gallery/v1"
+IMAGE_GALLERY_MAX_JOBS = 50
+IMAGE_GALLERY_MAX_ASSETS = 200
+IMAGE_GALLERY_MAX_MANIFEST_BYTES = 2 * 1024 * 1024
+IMAGE_GALLERY_MAX_IMAGE_BYTES = 20 * 1024 * 1024
+IMAGE_JOB_BULK_DELETE_MAX = 100
 DEFAULT_IMAGE_POINT_MULTIPLIERS = {"auto": 100, "low": 50, "medium": 100, "high": 200}
+IMAGE_STUDIO_SETTINGS_KEY = "image_studio_defaults"
+DEFAULT_IMAGE_STUDIO_SETTINGS = {
+    "default_model_id": "",
+    "default_size": "1:1",
+    "default_count": 1,
+    "default_quality": "auto",
+    "default_output_format": "png",
+    "default_negative_prompt": "",
+}
 IMAGE_ALLOWED_MIME = {"image/png", "image/jpeg", "image/webp"}
 IMAGE_FORMAT_MIME = {"png": "image/png", "jpeg": "image/jpeg", "webp": "image/webp"}
 IMAGE_MIME_SUFFIX = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}
@@ -187,7 +202,7 @@ def _normalize_size(value: object) -> str:
         left, right = raw.split("x", 1)
         if left.isdigit() and right.isdigit() and 256 <= int(left) <= 4096 and 256 <= int(right) <= 4096:
             return f"{int(left)}x{int(right)}"
-    raise ImageStudioError("图片尺寸格式无效，请使用 1:1、16:9 或 1024x1024。", "IMAGE_SIZE_INVALID")
+    raise ImageStudioError("图片尺寸格式无效，请使用 1:1、4:3、3:4、16:9 或 1024x1024。", "IMAGE_SIZE_INVALID")
 
 
 def normalize_request(payload: dict, policy: Optional[dict] = None) -> dict:
@@ -766,27 +781,151 @@ def list_channels() -> list[dict]:
         return [_channel_dict(row) for row in rows]
 
 
+def _read_image_studio_settings(session) -> dict:
+    row = session.get(AppSetting, (SYSTEM_COMPANY_ID, IMAGE_STUDIO_SETTINGS_KEY))
+    stored = _json(row.value, {}) if row else {}
+    if not isinstance(stored, dict):
+        stored = {}
+    result = dict(DEFAULT_IMAGE_STUDIO_SETTINGS)
+    result["default_model_id"] = _safe_text(stored.get("default_model_id"), 200)
+    try:
+        result["default_size"] = _normalize_size(stored.get("default_size"))
+    except ImageStudioError:
+        pass
+    try:
+        stored_count = int(stored.get("default_count", 1))
+        if 1 <= stored_count <= IMAGE_COUNT_MAX:
+            result["default_count"] = stored_count
+    except (TypeError, ValueError):
+        pass
+    quality = _safe_text(stored.get("default_quality"), 16)
+    if quality in {"auto", "low", "medium", "high"}:
+        result["default_quality"] = quality
+    output_format = _safe_text(stored.get("default_output_format"), 8).lower()
+    if output_format in IMAGE_FORMAT_MIME:
+        result["default_output_format"] = output_format
+    result["default_negative_prompt"] = _safe_text(stored.get("default_negative_prompt"), 4000)
+    return result
+
+
+def image_studio_settings() -> dict:
+    with SessionLocal() as session:
+        return _read_image_studio_settings(session)
+
+
+def save_image_studio_settings(payload: dict) -> dict:
+    if not isinstance(payload, dict):
+        raise ImageStudioError("生图基础配置格式无效。", "IMAGE_SETTINGS_INVALID")
+    default_model_id = _safe_text(payload.get("default_model_id"), 200)
+    try:
+        default_size = _normalize_size(payload.get("default_size"))
+    except ImageStudioError as exc:
+        raise ImageStudioError("默认画面比例格式无效。", "IMAGE_SETTINGS_SIZE_INVALID") from exc
+    raw_count = payload.get("default_count", 1)
+    if isinstance(raw_count, bool):
+        raise ImageStudioError("默认生成张数必须是整数。", "IMAGE_SETTINGS_COUNT_INVALID")
+    try:
+        default_count = int(raw_count)
+    except (TypeError, ValueError) as exc:
+        raise ImageStudioError("默认生成张数必须是整数。", "IMAGE_SETTINGS_COUNT_INVALID") from exc
+    if not 1 <= default_count <= IMAGE_COUNT_MAX:
+        raise ImageStudioError(f"默认生成张数必须在 1–{IMAGE_COUNT_MAX} 张之间。", "IMAGE_SETTINGS_COUNT_INVALID")
+    default_quality = _safe_text(payload.get("default_quality"), 16) or "auto"
+    if default_quality not in {"auto", "low", "medium", "high"}:
+        raise ImageStudioError("默认画质参数无效。", "IMAGE_SETTINGS_QUALITY_INVALID")
+    default_output_format = (_safe_text(payload.get("default_output_format"), 8) or "png").lower()
+    if default_output_format not in IMAGE_FORMAT_MIME:
+        raise ImageStudioError("默认输出格式仅支持 png、jpeg、webp。", "IMAGE_SETTINGS_FORMAT_INVALID")
+    default_negative_prompt = _safe_text(payload.get("default_negative_prompt"), 4000)
+
+    with SessionLocal.begin() as session:
+        if default_model_id:
+            logical_model = session.get(ImageLogicalModel, default_model_id)
+            if not logical_model or not logical_model.enabled:
+                raise ImageStudioError("默认模型必须是当前已启用的逻辑模型。", "IMAGE_SETTINGS_MODEL_INVALID")
+            capabilities = _json(logical_model.capabilities_json, {})
+            allowed_sizes = capabilities.get("sizes") if isinstance(capabilities.get("sizes"), list) else []
+            if allowed_sizes and default_size not in allowed_sizes:
+                raise ImageStudioError("默认画面比例不在该模型支持的能力范围内。", "IMAGE_SETTINGS_SIZE_INVALID")
+            allowed_qualities = capabilities.get("qualities") if isinstance(capabilities.get("qualities"), list) else []
+            if allowed_qualities and default_quality not in allowed_qualities:
+                raise ImageStudioError("默认画质不在该模型支持的能力范围内。", "IMAGE_SETTINGS_QUALITY_INVALID")
+            allowed_formats = capabilities.get("output_formats") if isinstance(capabilities.get("output_formats"), list) else []
+            if allowed_formats and default_output_format not in allowed_formats:
+                raise ImageStudioError("默认输出格式不在该模型支持的能力范围内。", "IMAGE_SETTINGS_FORMAT_INVALID")
+            try:
+                max_count = min(IMAGE_COUNT_MAX, int(capabilities.get("max_images_per_job") or IMAGE_COUNT_MAX))
+            except (TypeError, ValueError):
+                max_count = IMAGE_COUNT_MAX
+            if default_count > max_count:
+                raise ImageStudioError(f"该模型单次最多支持 {max_count} 张图片。", "IMAGE_SETTINGS_COUNT_INVALID")
+
+        settings = {
+            "default_model_id": default_model_id,
+            "default_size": default_size,
+            "default_count": default_count,
+            "default_quality": default_quality,
+            "default_output_format": default_output_format,
+            "default_negative_prompt": default_negative_prompt,
+        }
+        encoded = json.dumps(settings, ensure_ascii=False)
+        row = session.get(AppSetting, (SYSTEM_COMPANY_ID, IMAGE_STUDIO_SETTINGS_KEY))
+        if row is None:
+            session.add(AppSetting(company_id=SYSTEM_COMPANY_ID, key=IMAGE_STUDIO_SETTINGS_KEY, value=encoded))
+        else:
+            row.value = encoded
+            row.updated_at = now()
+        return settings
+
+
 def availability() -> dict:
     channels = list_channels()
     with SessionLocal() as session:
         points_rule = _image_points_rule(session)
-    enabled = [row for row in channels if row["enabled"] and row["health_status"] == "healthy"]
-    if not enabled:
-        return {"configured": False, "reason": "管理员尚未配置生图渠道。", "channels": channels, "logical_models": [], "points": points_rule}
-    primary = enabled[0]
-    models = list(dict.fromkeys(model for channel in enabled for model in channel["models"]))
-    logical_models = [item for item in list_logical_models() if item["enabled"] and any(
-        binding["enabled"] and binding["channel_enabled"] and binding["health_status"] == "healthy"
+        settings = _read_image_studio_settings(session)
+    configured_channels = [row for row in channels if row["enabled"] and row["models"]]
+    if not configured_channels:
+        return {
+            "configured": False,
+            "available": False,
+            "reason": "管理员尚未配置生图渠道。",
+            "channels": channels,
+            "logical_models": [],
+            "points": points_rule,
+            "defaults": settings,
+        }
+
+    active_channels = [row for row in configured_channels if row["health_status"] in {"healthy", "degraded"}]
+    primary = (active_channels or configured_channels)[0]
+    usable_logical_models = [item for item in list_logical_models() if item["enabled"] and any(
+        binding["enabled"] and binding["channel_enabled"] and binding["health_status"] in {"healthy", "degraded"}
         for binding in item["bindings"]
     )]
-    default_model = next((item for item in logical_models if item["is_default"]), None)
+    all_logical_models = [item for item in list_logical_models() if item["enabled"] and any(
+        binding["enabled"] and binding["channel_enabled"]
+        for binding in item["bindings"]
+    )]
+    logical_models = usable_logical_models if active_channels else all_logical_models
+    models = list(dict.fromkeys(
+        model
+        for channel in (active_channels or configured_channels)
+        for model in channel["models"]
+    ))
+    configured_default = next((item for item in logical_models if item["id"] == settings["default_model_id"]), None)
+    default_model = configured_default or next((item for item in logical_models if item["is_default"]), None)
+    default_model_id = default_model["id"] if default_model else settings["default_model_id"] or primary["model"]
+    defaults = {**settings, "default_model_id": default_model_id}
+    available = bool(active_channels)
     return {
         "configured": True,
+        "available": available,
+        "reason": "" if available else "生图渠道已配置，但当前全部渠道正在冷却，请稍后重试或检查渠道配置。",
         "provider": primary["provider"],
         "model": primary["model"],
         "models": models,
         "logical_models": logical_models,
-        "default_model_id": default_model["id"] if default_model else primary["model"],
+        "default_model_id": default_model_id,
+        "defaults": defaults,
         "points": points_rule,
         "channels": channels,
         "policy": {
@@ -1315,6 +1454,8 @@ def probe_channel_models(channel_id: str, sync_models: bool = False) -> dict:
             raise ImageStudioError("生图渠道不存在。", "IMAGE_CHANNEL_NOT_FOUND")
         base_url = row.base_url or ""
         protocol = row.protocol or "openai"
+        provider = row.provider
+        current_models = _channel_models(row)
         auth_mode = row.auth_mode or "bearer"
         auth_header = row.auth_header or ""
         auth_prefix = row.auth_prefix or ""
@@ -1323,16 +1464,19 @@ def probe_channel_models(channel_id: str, sync_models: bool = False) -> dict:
         except credential_cipher.CredentialError as exc:
             raise ImageStudioError("渠道密钥无法解密，请重新保存密钥。", "IMAGE_CHANNEL_KEY_INVALID") from exc
 
-    try:
-        result = discover_channel_models(base_url, api_key, protocol, auth_mode, auth_header, auth_prefix)
-        message = f"模型目录连接正常，发现 {result['count']} 个模型。"
-        error_message = None
+    if provider == "fake":
+        result = {"models": current_models, "count": len(current_models), "endpoint": "local"}
+        message = f"本地模拟渠道可用，当前配置 {len(current_models)} 个模型。"
         probe_ok = True
-    except ImageStudioError as exc:
-        result = {"models": [], "count": 0, "endpoint": ""}
-        message = str(exc)
-        error_message = message[:500]
-        probe_ok = False
+    else:
+        try:
+            result = discover_channel_models(base_url, api_key, protocol, auth_mode, auth_header, auth_prefix)
+            message = f"模型目录连接正常，发现 {result['count']} 个模型。"
+            probe_ok = True
+        except ImageStudioError as exc:
+            result = {"models": [], "count": 0, "endpoint": ""}
+            message = f"模型目录探测失败：{exc} 已配置的模型仍可用于生图。"
+            probe_ok = False
 
     with SessionLocal.begin() as session:
         row = session.get(ImageChannel, channel_id)
@@ -1341,23 +1485,11 @@ def probe_channel_models(channel_id: str, sync_models: bool = False) -> dict:
         row.last_probe_at = now()
         row.last_probe_ok = probe_ok
         row.last_probe_message = message[:500]
-        row.last_error = error_message
-        if probe_ok:
-            row.consecutive_failures = 0
-            row.health_status = "healthy"
-            row.cooldown_until = None
-            if sync_models and result["models"]:
-                default_model = row.model if row.model in result["models"] else result["models"][0]
-                row.model = default_model
-                ordered_models = [default_model, *(model for model in result["models"] if model != default_model)]
-                row.models_json = json.dumps(ordered_models, ensure_ascii=False)
-        else:
-            row.consecutive_failures = int(row.consecutive_failures or 0) + 1
-            if row.consecutive_failures >= 3:
-                row.health_status = "cooling"
-                row.cooldown_until = now() + timedelta(minutes=5)
-            else:
-                row.health_status = "degraded"
+        if probe_ok and sync_models and provider != "fake" and result["models"]:
+            default_model = row.model if row.model in result["models"] else result["models"][0]
+            row.model = default_model
+            ordered_models = [default_model, *(model for model in result["models"] if model != default_model)]
+            row.models_json = json.dumps(ordered_models, ensure_ascii=False)
         row.updated_at = now()
         _sync_logical_models(session)
         channel = _channel_dict(row)
@@ -2166,8 +2298,16 @@ def list_attempts(query: str = "", status: str = "", limit: int = 100, offset: i
         }
 
 
-def create_job(owner_id: int, payload: dict, request_key: str = "", retry_of_id: Optional[str] = None) -> dict:
+def create_job(
+    owner_id: int,
+    payload: dict,
+    request_key: str = "",
+    retry_of_id: Optional[str] = None,
+    retry_mode: Optional[str] = None,
+) -> dict:
     normalized = normalize_request(payload)
+    if retry_mode == "failed":
+        normalized["retryMode"] = "failed"
     with SessionLocal.begin() as session:
         _lock_owner(session, owner_id)
         if request_key:
@@ -3421,19 +3561,32 @@ def cancel_job(job_id: str, owner_id: Optional[int] = None) -> dict:
     return result
 
 
-def retry_job(job_id: str, owner_id: Optional[int] = None) -> dict:
+def retry_job(job_id: str, owner_id: Optional[int] = None, mode: str = "all") -> dict:
+    if not isinstance(mode, str) or mode not in {"all", "failed"}:
+        raise ImageStudioError("重试模式无效。", "IMAGE_RETRY_MODE_INVALID")
     with SessionLocal() as session:
         row = session.get(ImageJob, job_id)
         if not row or row.deleted_at or owner_id is not None and row.owner_id != int(owner_id):
             raise ImageStudioError("生图任务不存在。", "IMAGE_JOB_NOT_FOUND")
-        if row.status not in {"failed", "cancelled", "timed_out"}:
+        if mode == "failed":
+            if row.status != "succeeded":
+                raise ImageStudioError("只有部分成功的任务可以补生成失败图片。", "IMAGE_RETRY_INVALID")
+            failed_count = int(session.scalar(select(func.count()).select_from(ImageJobOutput).where(
+                ImageJobOutput.job_id == row.id,
+                ImageJobOutput.status == "failed",
+            )) or 0)
+            if failed_count == 0:
+                raise ImageStudioError("这个任务没有失败的图片需要补生成。", "IMAGE_RETRY_INVALID")
+        elif row.status not in {"failed", "cancelled", "timed_out"}:
             raise ImageStudioError("当前任务状态不能重试。", "IMAGE_RETRY_INVALID")
         payload = _json(row.params_json, {})
         payload["model"] = payload.get("requested_logical_model_id") or payload.get("model") or row.model
+        if mode == "failed":
+            payload["count"] = failed_count
     payload.pop("batch_id", None)
     payload.pop("batch_index", None)
     payload.pop("batch_size", None)
-    return create_job(int(row.owner_id), payload, retry_of_id=row.id)
+    return create_job(int(row.owner_id), payload, retry_of_id=row.id, retry_mode=mode if mode == "failed" else None)
 
 
 def delete_job(job_id: str, owner_id: Optional[int] = None) -> bool:
@@ -3470,6 +3623,25 @@ def delete_job(job_id: str, owner_id: Optional[int] = None) -> bool:
     return True
 
 
+def bulk_delete_jobs(job_ids: list[str], owner_id: int) -> dict:
+    if not isinstance(job_ids, list):
+        raise ImageStudioError("批量删除任务列表无效。", "IMAGE_JOB_BULK_DELETE_INVALID")
+    ids = list(dict.fromkeys(item.strip() for item in job_ids if isinstance(item, str) and item.strip()))
+    if not ids or len(ids) > IMAGE_JOB_BULK_DELETE_MAX:
+        raise ImageStudioError(f"批量删除任务数量必须为 1–{IMAGE_JOB_BULK_DELETE_MAX}。", "IMAGE_JOB_BULK_DELETE_INVALID")
+    deleted = 0
+    failures = []
+    for job_id in ids:
+        try:
+            if delete_job(job_id, owner_id):
+                deleted += 1
+            else:
+                failures.append({"id": job_id, "message": "任务不存在或无权删除。"})
+        except ImageStudioError as exc:
+            failures.append({"id": job_id, "message": str(exc)})
+    return {"deleted": deleted, "failed": len(failures), "failures": failures}
+
+
 def upload_reference(owner_id: int, content: bytes, filename: str, mime: str) -> dict:
     if mime not in IMAGE_ALLOWED_MIME or len(content) > IMAGE_UPLOAD_MAX_BYTES or _sniff_image_mime(content) != mime:
         raise ImageStudioError("参考图格式或大小不受支持。", "IMAGE_UPLOAD_INVALID")
@@ -3486,7 +3658,347 @@ def get_upload(upload_id: str, owner_id: Optional[int] = None) -> Optional[dict]
         row = session.get(ImageUpload, upload_id)
         if not row or owner_id is not None and row.owner_id != int(owner_id):
             return None
-        return {"path": row.storage_key, "url": image_storage.url(row.storage_key, row.mime), "mime": row.mime, "filename": row.filename}
+        return {"path": row.storage_key, "url": image_storage.url(row.storage_key, row.mime), "mime": row.mime, "bytes": row.bytes, "filename": row.filename}
+
+
+def delete_upload(upload_id: str, owner_id: int) -> bool:
+    with SessionLocal.begin() as session:
+        row = session.scalar(select(ImageUpload).where(
+            ImageUpload.id == upload_id,
+            ImageUpload.owner_id == int(owner_id),
+        ).with_for_update())
+        if row is None:
+            return False
+        storage_key = row.storage_key
+        session.delete(row)
+    try:
+        image_storage.delete(storage_key)
+    except Exception as exc:
+        logger.warning("清理生图临时上传失败 upload_id=%s error=%s", upload_id, type(exc).__name__)
+    return True
+
+
+def export_image_gallery(owner_id: int, job_ids: Optional[list[str]] = None, cursor: Optional[dict] = None) -> dict:
+    selected_ids = list(dict.fromkeys(item.strip() for item in job_ids or [] if isinstance(item, str) and item.strip()))
+    if selected_ids and (len(selected_ids) > IMAGE_GALLERY_MAX_JOBS or any(len(item) > 120 for item in selected_ids)):
+        raise ImageStudioError(f"单次最多导出 {IMAGE_GALLERY_MAX_JOBS} 个任务。", "IMAGE_GALLERY_SELECTION_INVALID")
+    if selected_ids and cursor:
+        raise ImageStudioError("按任务导出时不能同时使用分卷游标。", "IMAGE_GALLERY_CURSOR_INVALID")
+
+    with SessionLocal() as session:
+        statement = select(ImageJob).where(ImageJob.owner_id == int(owner_id), ImageJob.deleted_at.is_(None))
+        if selected_ids:
+            statement = statement.where(ImageJob.id.in_(selected_ids))
+        else:
+            if cursor:
+                try:
+                    created_at = datetime.fromisoformat(str(cursor.get("createdAt", "")).replace("Z", "+00:00"))
+                    cursor_id = str(cursor.get("id", "")).strip()
+                    if created_at.tzinfo is None:
+                        created_at = created_at.replace(tzinfo=timezone.utc)
+                    if not cursor_id or len(cursor_id) > 120:
+                        raise ValueError
+                except (TypeError, ValueError) as exc:
+                    raise ImageStudioError("图库分卷游标无效，请重新开始导出。", "IMAGE_GALLERY_CURSOR_INVALID") from exc
+                statement = statement.where(or_(ImageJob.created_at < created_at, and_(ImageJob.created_at == created_at, ImageJob.id < cursor_id)))
+            statement = statement.order_by(ImageJob.created_at.desc(), ImageJob.id.desc()).limit(IMAGE_GALLERY_MAX_JOBS + 1)
+        jobs = list(session.scalars(statement).all())
+        if selected_ids and len(jobs) != len(selected_ids):
+            raise ImageStudioError("部分所选任务已删除或不可访问，请刷新后重试。", "IMAGE_GALLERY_SELECTION_UNAVAILABLE")
+
+        candidates = jobs if selected_ids else jobs[:IMAGE_GALLERY_MAX_JOBS]
+        candidate_ids = [job.id for job in candidates]
+        assets = session.scalars(select(ImageAsset).where(
+            ImageAsset.owner_id == int(owner_id),
+            ImageAsset.job_id.in_(candidate_ids) if candidate_ids else ImageAsset.job_id == "",
+            ImageAsset.deleted_at.is_(None),
+        ).order_by(ImageAsset.job_id, ImageAsset.sort_order, ImageAsset.id)).all()
+        assets_by_job: dict[str, list[ImageAsset]] = {}
+        for asset in assets:
+            assets_by_job.setdefault(asset.job_id, []).append(asset)
+
+        chosen_jobs: list[ImageJob] = []
+        file_rows: list[dict] = []
+        asset_count = 0
+        last_scanned: Optional[ImageJob] = None
+        truncated = not selected_ids and len(jobs) > IMAGE_GALLERY_MAX_JOBS
+        for job in candidates:
+            job_assets = assets_by_job.get(job.id, [])
+            if asset_count + len(job_assets) > IMAGE_GALLERY_MAX_ASSETS:
+                if selected_ids:
+                    raise ImageStudioError(f"所选任务超过 {IMAGE_GALLERY_MAX_ASSETS} 张图片，请减少选择后重试。", "IMAGE_GALLERY_SELECTION_TOO_LARGE")
+                truncated = True
+                break
+            last_scanned = job
+            if not job_assets:
+                continue
+            asset_count += len(job_assets)
+            chosen_jobs.append(job)
+            for asset in job_assets:
+                extension = IMAGE_MIME_SUFFIX.get(asset.mime, "png")
+                file_rows.append({
+                    "assetId": asset.id,
+                    "url": f"/api/images/{asset.id}",
+                    "fileName": f"images/{job.id}/{asset.sort_order}-{asset.id}.{extension}",
+                })
+
+        next_cursor = None
+        if not selected_ids and truncated and last_scanned:
+            next_cursor = {"createdAt": last_scanned.created_at.isoformat(), "id": last_scanned.id}
+        if not chosen_jobs and next_cursor is None:
+            raise ImageStudioError("当前没有可导出的图片。", "IMAGE_GALLERY_EMPTY")
+
+        file_by_asset = {item["assetId"]: item["fileName"] for item in file_rows}
+        manifest = {
+            "format": IMAGE_GALLERY_FORMAT,
+            "archiveId": uuid.uuid4().hex,
+            "exportedAt": now().isoformat(),
+            "jobs": [],
+        }
+        for job in chosen_jobs:
+            params = _json(job.params_json, {})
+            manifest["jobs"].append({
+                "sourceJobId": job.id,
+                "prompt": job.prompt,
+                "negativePrompt": job.negative_prompt or None,
+                "model": job.model,
+                "size": params.get("size", "1:1"),
+                "quality": params.get("quality", "auto"),
+                "outputFormat": params.get("output_format", "png"),
+                "count": job.requested_images,
+                "createdAt": job.created_at.isoformat(),
+                "favoriteCollectionNames": [],
+                "assets": [
+                    {
+                        "sourceAssetId": asset.id,
+                        "file": file_by_asset[asset.id],
+                        "mime": asset.mime,
+                        "width": asset.width,
+                        "height": asset.height,
+                        "revisedPrompt": asset.revised_prompt,
+                        "sortOrder": asset.sort_order,
+                    }
+                    for asset in assets_by_job[job.id]
+                ],
+            })
+        return {"manifest": manifest, "files": file_rows, "truncated": truncated, "nextCursor": next_cursor}
+
+
+def _validate_image_gallery_manifest(value: object) -> dict:
+    def invalid(message: str):
+        raise ImageStudioError(message, "IMAGE_GALLERY_MANIFEST_INVALID")
+
+    if not isinstance(value, dict) or value.get("format") != IMAGE_GALLERY_FORMAT:
+        invalid("不是受支持的图库备份格式。")
+    archive_id = str(value.get("archiveId", "")).strip()
+    try:
+        exported_at = datetime.fromisoformat(str(value.get("exportedAt", "")).replace("Z", "+00:00"))
+    except ValueError:
+        invalid("备份导出时间无效。")
+    jobs = value.get("jobs")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{8,120}", archive_id) or not isinstance(jobs, list) or not jobs or len(jobs) > IMAGE_GALLERY_MAX_JOBS:
+        invalid("备份标识或任务数量无效。")
+    normalized_jobs = []
+    source_ids: set[str] = set()
+    file_names: set[str] = set()
+    total_assets = 0
+    for item in jobs:
+        if not isinstance(item, dict):
+            invalid("任务记录格式无效。")
+        source_id = str(item.get("sourceJobId", "")).strip()
+        prompt = _safe_text(item.get("prompt"), IMAGE_PROMPT_MAX)
+        model = _safe_text(item.get("model"), 200)
+        if not source_id or len(source_id) > 120 or source_id in source_ids or not prompt or not model:
+            invalid("任务标识、提示词或模型无效。")
+        source_ids.add(source_id)
+        size = _normalize_size(item.get("size"))
+        quality = item.get("quality")
+        output_format = item.get("outputFormat")
+        count = item.get("count")
+        if quality not in {"auto", "low", "medium", "high"} or output_format not in IMAGE_FORMAT_MIME or not isinstance(count, int) or isinstance(count, bool) or not 1 <= count <= IMAGE_COUNT_MAX:
+            invalid("任务参数无效。")
+        try:
+            created_at = datetime.fromisoformat(str(item.get("createdAt", "")).replace("Z", "+00:00"))
+        except ValueError:
+            invalid("任务创建时间无效。")
+        raw_assets = item.get("assets")
+        if not isinstance(raw_assets, list) or not raw_assets:
+            invalid("备份任务没有图片记录。")
+        normalized_assets = []
+        sort_orders: set[int] = set()
+        for raw_asset in raw_assets:
+            if not isinstance(raw_asset, dict):
+                invalid("图片记录格式无效。")
+            file_name = raw_asset.get("file")
+            asset_id = str(raw_asset.get("sourceAssetId", "")).strip()
+            mime = raw_asset.get("mime")
+            sort_order = raw_asset.get("sortOrder")
+            if not isinstance(file_name, str) or not file_name.startswith("images/") or ".." in file_name or "\\" in file_name or len(file_name) > 300 or file_name in file_names:
+                invalid("备份图片路径无效。")
+            if not asset_id or len(asset_id) > 120 or mime not in IMAGE_ALLOWED_MIME or not isinstance(sort_order, int) or isinstance(sort_order, bool) or not 0 <= sort_order < count or sort_order in sort_orders:
+                invalid("备份图片类型或顺序无效。")
+            file_names.add(file_name)
+            sort_orders.add(sort_order)
+            total_assets += 1
+            if total_assets > IMAGE_GALLERY_MAX_ASSETS:
+                invalid(f"单个备份最多包含 {IMAGE_GALLERY_MAX_ASSETS} 张图片。")
+            width, height = raw_asset.get("width"), raw_asset.get("height")
+            if any(dimension is not None and (not isinstance(dimension, int) or isinstance(dimension, bool) or not 1 <= dimension <= 20000) for dimension in (width, height)):
+                invalid("图片尺寸无效。")
+            normalized_assets.append({
+                "sourceAssetId": asset_id,
+                "file": file_name,
+                "mime": mime,
+                "width": width,
+                "height": height,
+                "revisedPrompt": _safe_text(raw_asset.get("revisedPrompt"), 4000) or None,
+                "sortOrder": sort_order,
+            })
+        normalized_assets.sort(key=lambda asset: asset["sortOrder"])
+        normalized_jobs.append({
+            "sourceJobId": source_id,
+            "prompt": prompt,
+            "negativePrompt": _safe_text(item.get("negativePrompt"), 8000),
+            "model": model,
+            "size": size,
+            "quality": quality,
+            "outputFormat": output_format,
+            "count": count,
+            "createdAt": created_at,
+            "assets": normalized_assets,
+        })
+    if not archive_id or not exported_at:
+        invalid("备份导出信息无效。")
+    return {"archiveId": archive_id, "jobs": normalized_jobs, "files": file_names}
+
+
+def import_image_gallery(owner_id: int, manifest_value: object, files: object) -> dict:
+    manifest = _validate_image_gallery_manifest(manifest_value)
+    if not isinstance(files, list):
+        raise ImageStudioError("备份图片与清单不一致。", "IMAGE_GALLERY_FILES_INCOMPLETE")
+    upload_map: dict[str, str] = {}
+    for item in files:
+        if not isinstance(item, dict) or not isinstance(item.get("file"), str) or not isinstance(item.get("uploadId"), str):
+            continue
+        if item["file"] in upload_map:
+            raise ImageStudioError("备份图片文件重复。", "IMAGE_GALLERY_FILES_INCOMPLETE")
+        upload_map[item["file"]] = item["uploadId"]
+    if set(upload_map) != manifest["files"]:
+        raise ImageStudioError("备份图片与清单不一致，请重新选择完整 ZIP。", "IMAGE_GALLERY_FILES_INCOMPLETE")
+
+    uploads = {}
+    for file_name, upload_id in upload_map.items():
+        upload = get_upload(upload_id, owner_id)
+        if not upload or upload["bytes"] <= 0 or upload["bytes"] > IMAGE_GALLERY_MAX_IMAGE_BYTES:
+            raise ImageStudioError(f"图片 {file_name} 的上传记录无效。", "IMAGE_GALLERY_UPLOAD_INVALID")
+        uploads[file_name] = (upload_id, upload)
+
+    created_keys: list[str] = []
+    upload_ids = [upload_id for upload_id, _upload in uploads.values()]
+    imported_jobs = skipped_jobs = imported_assets = 0
+    try:
+        with SessionLocal.begin() as session:
+            _lock_owner(session, owner_id)
+            used_bytes = int(session.scalar(select(func.coalesce(func.sum(ImageAsset.bytes), 0)).where(
+                ImageAsset.owner_id == int(owner_id), ImageAsset.deleted_at.is_(None),
+            )) or 0)
+            for job_data in manifest["jobs"]:
+                request_key = f"gallery-import:{job_data['sourceJobId']}"[:160]
+                existing = session.scalar(select(ImageJob.id).where(
+                    ImageJob.owner_id == int(owner_id), ImageJob.request_key == request_key, ImageJob.deleted_at.is_(None),
+                ))
+                if existing:
+                    skipped_jobs += 1
+                    continue
+                params = {
+                    "prompt": job_data["prompt"],
+                    "negative_prompt": job_data["negativePrompt"],
+                    "model": job_data["model"],
+                    "size": job_data["size"],
+                    "quality": job_data["quality"],
+                    "output_format": job_data["outputFormat"],
+                    "count": job_data["count"],
+                    "references": [],
+                    "mask_upload_id": None,
+                }
+                job_id = uuid.uuid4().hex
+                staged_assets = []
+                for asset_data in job_data["assets"]:
+                    _upload_id, upload = uploads[asset_data["file"]]
+                    if upload["mime"] != asset_data["mime"]:
+                        raise ImageStudioError(f"图片 {asset_data['file']} 的类型与清单不一致。", "IMAGE_GALLERY_MIME_MISMATCH")
+                    content = image_storage.read_bytes(upload["path"])
+                    if not content or len(content) > IMAGE_GALLERY_MAX_IMAGE_BYTES or _sniff_image_mime(content) != asset_data["mime"]:
+                        raise ImageStudioError(f"图片 {asset_data['file']} 内容无效。", "IMAGE_GALLERY_IMAGE_INVALID")
+                    if used_bytes + len(content) > IMAGE_MAX_STORAGE_BYTES_PER_USER:
+                        raise ImageStudioError("导入后会超过生图结果存储空间上限，请先清理空间。", "IMAGE_STORAGE_QUOTA")
+                    asset_id = uuid.uuid4().hex
+                    suffix = IMAGE_MIME_SUFFIX[asset_data["mime"]]
+                    key = image_storage.object_key("results", suffix)
+                    stored_key = image_storage.put_bytes(key, content, asset_data["mime"])
+                    created_keys.append(stored_key)
+                    used_bytes += len(content)
+                    staged_assets.append((asset_data, asset_id, stored_key, len(content)))
+
+                created_at = job_data["createdAt"]
+                if created_at.tzinfo is None:
+                    created_at = created_at.replace(tzinfo=timezone.utc)
+                session.add(ImageJob(
+                    id=job_id,
+                    owner_id=int(owner_id),
+                    request_key=request_key,
+                    status="succeeded",
+                    prompt=job_data["prompt"],
+                    negative_prompt=job_data["negativePrompt"] or "",
+                    params_json=json.dumps(params, ensure_ascii=False),
+                    provider="gallery-import",
+                    model=job_data["model"],
+                    requested_images=job_data["count"],
+                    progress=100,
+                    started_at=created_at,
+                    finished_at=created_at,
+                    created_at=created_at,
+                    updated_at=created_at,
+                ))
+                session.flush()
+                assets_by_order = {asset_data["sortOrder"]: (asset_data, asset_id, key, size) for asset_data, asset_id, key, size in staged_assets}
+                for index in range(job_data["count"]):
+                    output_data = assets_by_order.get(index)
+                    output = ImageJobOutput(
+                        id=uuid.uuid4().hex,
+                        job_id=job_id,
+                        request_index=index,
+                        status="succeeded" if output_data else "failed",
+                        asset_id=output_data[1] if output_data else None,
+                        error_message=None if output_data else "备份中缺少这张图片。",
+                    )
+                    session.add(output)
+                for asset_data, asset_id, key, size in staged_assets:
+                    session.add(ImageAsset(
+                        id=asset_id,
+                        owner_id=int(owner_id),
+                        job_id=job_id,
+                        storage_key=key,
+                        mime=asset_data["mime"],
+                        bytes=size,
+                        width=asset_data["width"],
+                        height=asset_data["height"],
+                        actual_params_json=json.dumps(params, ensure_ascii=False),
+                        revised_prompt=asset_data["revisedPrompt"],
+                        sort_order=asset_data["sortOrder"],
+                    ))
+                    imported_assets += 1
+                imported_jobs += 1
+    except Exception:
+        for key in created_keys:
+            try:
+                image_storage.delete(key)
+            except Exception:
+                logger.warning("无法清理未登记的图库导入对象。")
+        raise
+    for upload_id in upload_ids:
+        delete_upload(upload_id, owner_id)
+    return {"importedJobs": imported_jobs, "skippedJobs": skipped_jobs, "importedAssets": imported_assets, "favoriteWarning": None, "cleanupWarning": None}
 
 
 def _material_dict(row: ImageMaterial) -> dict:

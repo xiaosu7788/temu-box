@@ -6,7 +6,9 @@
   text-rendering: optimizeLegibility;
 
   /* 布局 */
-  --sidebar-width: 236px;
+  --sidebar-width: 208px;
+  --sidebar-collapsed-width: 64px;
+  --topbar-height: 56px;
 
   /* 语义色 */
   --primary: #2563eb;
@@ -38,7 +40,11 @@
 }
 
 * { box-sizing: border-box; }
-html { scrollbar-gutter: stable; }
+/* 统一隐藏滚动条，保留滚轮、触摸和拖拽滚动能力。 */
+* { scrollbar-width: none; -ms-overflow-style: none; }
+*::-webkit-scrollbar { display: none; width: 0; height: 0; }
+html { scrollbar-gutter: auto; }
+.el-scrollbar__bar { display: none !important; }
 body { margin: 0; min-width: 320px; background: var(--surface-page); }
 button, input, textarea { font: inherit; }
 
@@ -70,44 +76,69 @@ a:focus-visible {
 .app-shell { min-height: 100vh; }
 .sidebar {
   position: fixed; inset: 0 auto 0 0; z-index: 30;
-  width: var(--sidebar-width); padding: 18px 14px;
+  width: var(--sidebar-width); padding: 16px 10px;
   display: flex; flex-direction: column;
   color: #eef2f7; background: var(--surface-sidebar); border-right: 1px solid #2a3442;
 }
-.brand { display: flex; align-items: center; gap: 11px; min-height: 54px; padding: 0 8px 16px; border-bottom: 1px solid #303a48; }
-.brand-mark { width: 36px; height: 36px; display: grid; place-items: center; flex: 0 0 36px; color: white; background: #2563eb; border-radius: 7px; }
-.brand strong { display: block; font-size: 15px; letter-spacing: 0; }
-.brand span { display: block; margin-top: 3px; color: var(--text-placeholder); font-size: 12px; letter-spacing: 0; }
-.nav-list { display: grid; gap: 5px; margin-top: 18px; }
-.nav-item { height: 42px; padding: 0 12px; display: flex; align-items: center; gap: 11px; color: #b9c1ce; background: transparent; border: 0; border-radius: 6px; cursor: pointer; text-align: left; }
+.brand { display: flex; align-items: center; gap: 9px; min-height: 46px; padding: 0 6px 14px; border-bottom: 1px solid #303a48; }
+.brand-mark { width: 34px; height: 34px; display: grid; place-items: center; flex: 0 0 34px; color: white; background: #2563eb; border-radius: 7px; }
+.brand-copy { min-width: 0; }
+.brand strong { display: block; font-size: 14px; letter-spacing: 0; }
+.brand span { display: block; margin-top: 2px; color: var(--text-placeholder); font-size: 11px; letter-spacing: 0; }
+.nav-list { display: grid; gap: 4px; margin-top: 14px; }
+.nav-item { height: 38px; padding: 0 10px; display: flex; align-items: center; gap: 9px; color: #b9c1ce; background: transparent; border: 0; border-radius: 6px; cursor: pointer; font-size: 13px; text-align: left; }
 .nav-item:hover { color: white; background: #252f3d; }
 .nav-item.active { color: white; background: #2d5ebd; }
-.nav-item .el-icon { font-size: 18px; }
+.nav-item .el-icon { font-size: 16px; }
 /* 二级菜单（后台「店铺管理」这种可展开分组） */
 .nav-item--group { justify-content: flex-start; }
-.nav-arrow { margin-left: auto; font-size: 13px !important; transition: transform .18s ease; }
+.nav-arrow { margin-left: auto; font-size: 12px !important; transition: transform .18s ease; }
 .nav-arrow.open { transform: rotate(90deg); }
-.nav-children { display: flex; flex-direction: column; gap: 2px; margin: 2px 0 6px 16px; padding-left: 10px; border-left: 1px solid #303a48; }
-.nav-child { display: flex; align-items: center; gap: 9px; width: 100%; height: 34px; padding: 0 10px; color: #b9c1ce; font-size: 13px; text-align: left; background: transparent; border: 0; border-radius: 6px; cursor: pointer; transition: color .15s ease, background .15s ease; }
+.nav-children { display: flex; flex-direction: column; gap: 2px; margin: 1px 0 5px 16px; padding-left: 8px; border-left: 1px solid #303a48; }
+.nav-child { display: flex; align-items: center; gap: 8px; width: 100%; height: 32px; padding: 0 8px; color: #b9c1ce; font-size: 12px; text-align: left; background: transparent; border: 0; border-radius: 6px; cursor: pointer; transition: color .15s ease, background .15s ease; }
 .nav-child:hover { color: #fff; background: #252f3d; }
 .nav-child.active { color: #fff; background: #2d5ebd; font-weight: 600; }
-.nav-child .el-icon { font-size: 15px; }
-.sidebar-footer { margin-top: auto; padding-top: 10px; border-top: 1px solid #303a48; }
-.sidebar-admin { width: 100%; margin-bottom: 8px; }
-.sidebar-status { padding: 12px; display: flex; align-items: center; gap: 8px; color: #aeb7c4; font-size: 12px; border-top: 1px solid #303a48; }
+.nav-child .el-icon { font-size: 14px; }
+.sidebar-footer { margin-top: auto; padding-top: 8px; border-top: 1px solid #303a48; }
+.sidebar-admin { width: 100%; margin-bottom: 6px; }
+.sidebar-status { padding: 10px; display: flex; align-items: center; gap: 7px; color: #aeb7c4; font-size: 11px; border-top: 1px solid #303a48; }
 .status-dot { width: 8px; height: 8px; border-radius: 50%; background: #e5484d; }
 .status-dot.online { background: #30a46c; }
+.sidebar-collapse-button { display: none; }
+
+@media (min-width: 721px) {
+  .app-shell.is-sidebar-collapsed { --sidebar-width: var(--sidebar-collapsed-width); }
+  .sidebar.is-collapsed { padding: 16px 8px; }
+  .sidebar.is-collapsed .brand { justify-content: center; padding: 0 0 14px; }
+  .sidebar.is-collapsed .brand-copy,
+  .sidebar.is-collapsed .nav-item__label,
+  .sidebar.is-collapsed .nav-arrow,
+  .sidebar.is-collapsed .nav-caret,
+  .sidebar.is-collapsed .sidebar-status-text { display: none; }
+  .sidebar.is-collapsed .nav-list { justify-items: stretch; }
+  .sidebar.is-collapsed .nav-item { justify-content: center; padding: 0; }
+  .sidebar.is-collapsed .nav-children { display: none !important; }
+  .sidebar.is-collapsed .sidebar-status { justify-content: center; padding: 10px 0; }
+  .sidebar-collapse-button {
+    position: absolute; top: 17px; right: -13px; z-index: 2;
+    width: 26px; height: 26px; padding: 0; display: grid; place-items: center;
+    color: #cbd5e1; background: #263244; border: 1px solid #3a4658; border-radius: 50%;
+    box-shadow: 0 2px 8px rgba(15, 23, 42, .22); cursor: pointer;
+  }
+  .sidebar-collapse-button:hover { color: #fff; background: #2d5ebd; border-color: #4a74c8; }
+  .sidebar-collapse-button .el-icon { font-size: 13px; }
+}
 
 /* 后台管理独立布局（AdminLayout） */
-.admin-nav-list { overflow-y: auto; scrollbar-width: thin; }
-.admin-nav-list .nav-item { height: 40px; }
+.admin-nav-list { overflow-y: auto; }
+.admin-nav-list .nav-item { height: 38px; }
 .admin-back { width: 100%; margin-bottom: 8px; border-top: 1px solid #303a48; border-radius: 0; }
 
 /* 后台统一信息架构：面包屑 / 全局搜索 / 账号菜单 */
-.admin-breadcrumb { min-width: 0; display: flex; align-items: center; gap: 8px; color: var(--text-muted); font-size: 13px; }
+.admin-breadcrumb { min-width: 0; display: flex; align-items: center; gap: 6px; color: var(--text-muted); font-size: 12px; }
 .breadcrumb-root { flex: 0 0 auto; }
-.breadcrumb-sep { flex: 0 0 auto; color: var(--text-placeholder); font-size: 11px !important; }
-.breadcrumb-group { flex: 0 0 auto; padding: 0; color: var(--text-muted); background: none; border: 0; cursor: pointer; font-size: 13px; }
+.breadcrumb-sep { flex: 0 0 auto; color: var(--text-placeholder); font-size: 10px !important; }
+.breadcrumb-group { flex: 0 0 auto; padding: 0; color: var(--text-muted); background: none; border: 0; cursor: pointer; font-size: 12px; }
 .breadcrumb-group:hover { color: var(--primary); }
 .breadcrumb-current { min-width: 0; overflow: hidden; color: var(--text-strong); font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 /* 面包屑里的公司名：展示信息，弱化处理，不与业务控件抢位置 */
@@ -117,24 +148,24 @@ a:focus-visible {
 .settings-load-error p { margin: 0 0 18px; color: var(--text-muted); font-size: 14px; line-height: 1.7; }
 .settings-load-error__actions { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; }
 
-.admin-topbar-actions { flex: 0 0 auto; margin-left: auto; display: flex; align-items: center; gap: 10px; }
+.admin-topbar-actions { flex: 0 0 auto; margin-left: auto; display: flex; align-items: center; gap: 8px; }
 .admin-search-trigger {
-  height: 34px; padding: 0 10px; display: flex; align-items: center; gap: 8px;
+  height: 30px; padding: 0 8px; display: flex; align-items: center; gap: 6px;
   color: var(--text-muted); background: var(--surface-subtle); border: 1px solid var(--border);
-  border-radius: 7px; cursor: pointer; font-size: 12px;
+  border-radius: 7px; cursor: pointer; font-size: 11px;
 }
 .admin-search-trigger:hover { color: var(--primary); border-color: #c7d7f5; }
-.admin-search-trigger kbd { padding: 1px 5px; color: var(--text-placeholder); background: #fff; border: 1px solid var(--border); border-radius: 4px; font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-.admin-version-chip { padding: 3px 9px; color: var(--text-muted); background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 999px; cursor: pointer; font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.admin-search-trigger kbd { padding: 1px 4px; color: var(--text-placeholder); background: #fff; border: 1px solid var(--border); border-radius: 4px; font: 10px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.admin-version-chip { padding: 2px 8px; color: var(--text-muted); background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 999px; cursor: pointer; font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .admin-version-chip:hover { color: var(--primary); border-color: #c7d7f5; }
 /* 桌面端顶栏版本胶囊已提供入口，账号菜单里的「版本与更新」只在移动端（胶囊被隐藏）出现 */
 .admin-version-item { display: none; }
 
-.admin-user-button { height: 34px; padding: 0 8px 0 4px; display: flex; align-items: center; gap: 8px; color: var(--text-regular); background: transparent; border: 0; border-radius: 7px; cursor: pointer; }
+.admin-user-button { height: 30px; padding: 0 6px 0 3px; display: flex; align-items: center; gap: 6px; color: var(--text-regular); background: transparent; border: 0; border-radius: 7px; cursor: pointer; }
 .admin-user-button:hover { background: var(--surface-subtle); }
-.admin-avatar { width: 26px; height: 26px; display: grid; place-items: center; flex: 0 0 26px; color: #fff; background: var(--primary); border-radius: 50%; font-size: 12px; font-weight: 600; }
-.admin-user-name { max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
-.admin-user-caret { color: var(--text-placeholder); font-size: 11px !important; }
+.admin-avatar { width: 24px; height: 24px; display: grid; place-items: center; flex: 0 0 24px; color: #fff; background: var(--primary); border-radius: 50%; font-size: 11px; font-weight: 600; }
+.admin-user-name { max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.admin-user-caret { color: var(--text-placeholder); font-size: 10px !important; }
 
 /* 宽屏上给内容一个可读上限，避免表格/表单被无限拉宽 */
 .admin-page-content { max-width: 1520px; margin-inline: auto; }
@@ -189,14 +220,14 @@ a:focus-visible {
 .admin-row-actions .el-button + .el-button { margin-left: 0; }
 
 .workspace { min-height: 100vh; margin-left: var(--sidebar-width); }
-.topbar { position: sticky; top: 0; z-index: 20; height: 70px; padding: 0 34px; display: flex; align-items: center; gap: 14px; background: white; border-bottom: 1px solid var(--border); box-shadow: 0 1px 2px rgba(16, 24, 40, .03); }
+.topbar { position: sticky; top: 0; z-index: 20; height: var(--topbar-height); padding: 0 24px; display: flex; align-items: center; gap: 10px; background: white; border-bottom: 1px solid var(--border); box-shadow: 0 1px 2px rgba(16, 24, 40, .03); }
 .topbar h1 { margin: 0; font-size: 19px; line-height: 1.25; letter-spacing: 0; }
 .topbar p { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
 .menu-button { display: none; }
 .version-chip { padding: 3px 10px; border: 1px solid var(--border); border-radius: 999px; color: var(--text-muted); background: var(--surface-subtle); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
-.topbar .region-picker--compact { width: auto; min-height: 40px; margin: 0; padding: 0; justify-content: flex-start; background: transparent; border: 0; border-radius: 0; box-shadow: none; }
-.topbar .region-picker--compact > span { font-size: 12px; }
-.topbar .region-picker--compact .el-select { width: 170px; }
+.topbar .region-picker--compact { width: auto; min-height: 32px; margin: 0; padding: 0; justify-content: flex-start; background: transparent; border: 0; border-radius: 0; box-shadow: none; }
+.topbar .region-picker--compact > span { font-size: 11px; }
+.topbar .region-picker--compact .el-select { width: 156px; }
 /* 库存页标题行：现在是内容区第一行（不再占用全局顶栏） */
 .inventory-topbar { position: relative; width: 100%; min-width: 0; flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .inventory-topbar-copy { min-width: 0; flex: 1 1 auto; display: flex; align-items: center; gap: 14px; }
@@ -210,11 +241,11 @@ a:focus-visible {
 .inventory-topbar-actions .el-upload { display: inline-flex; }
 /* 库存类目下拉 */
 .inventory-topbar-actions .inventory-category-select { width: 150px; flex: 0 0 150px; }
-.page-content--inventory { height: calc(100vh - 70px); padding-top: 20px; padding-bottom: 24px; }
-.page-content--admin-inventory { height: calc(100vh - 70px); padding-top: 20px; padding-bottom: 24px; }
-.page-content { width: 100%; max-width: none; padding: 24px 34px 48px; }
-.page-content--fixed { height: calc(100vh - 70px); overflow: hidden; }
-.page-content--image { height: calc(100vh - 70px); padding: 12px 24px 14px; overflow: hidden; }
+.page-content--inventory { height: calc(100vh - var(--topbar-height)); padding-top: 18px; padding-bottom: 20px; }
+.page-content--admin-inventory { height: calc(100vh - var(--topbar-height)); padding-top: 18px; padding-bottom: 20px; }
+.page-content { width: 100%; max-width: none; padding: 20px 24px 44px; }
+.page-content--fixed { height: calc(100vh - var(--topbar-height)); overflow: hidden; }
+.page-content--image { height: calc(100vh - var(--topbar-height)); padding: 8px 12px 10px; overflow: hidden; }
 
 .section-band { width: 100%; margin-bottom: 20px; padding: 24px; overflow-x: auto; background: white; border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 1px 3px rgba(16, 24, 40, .04), 0 1px 2px rgba(16, 24, 40, .02); transition: box-shadow .2s ease; }
 .section-band:hover { box-shadow: 0 3px 8px rgba(16, 24, 40, .06); }
@@ -380,7 +411,7 @@ a:focus-visible {
 .inventory-tabs--fixed .inventory-data-panel { min-height: 0; flex: 1 1 auto; display: flex; flex-direction: column; overflow: hidden; margin-bottom: 0; }
 .inventory-tabs--fixed .inventory-data-panel .section-heading { flex: 0 0 auto; }
 .inventory-tabs--fixed .inventory-search-row { flex: 0 0 auto; }
-.inventory-table-scroll { min-height: 0; flex: 1 1 auto; overflow: auto; scrollbar-gutter: stable; }
+.inventory-table-scroll { min-height: 0; flex: 1 1 auto; overflow: auto; }
 .inventory-pagination { flex: 0 0 auto; margin-bottom: 0; padding-top: 4px; background: white; }
 .inventory-tabs--fixed > .el-tabs__header { flex: 0 0 auto; }
 .admin-inventory-page--fixed { height: 100%; min-height: 0; display: flex; flex-direction: column; gap: 16px; overflow: hidden; }
@@ -388,7 +419,7 @@ a:focus-visible {
 .admin-inventory-page--fixed .admin-inventory-data-panel { min-height: 0; flex: 1 1 auto; display: flex; flex-direction: column; overflow: hidden; }
 .admin-inventory-page--fixed .admin-inventory-data-panel .section-heading { flex: 0 0 auto; }
 .admin-inventory-page--fixed .admin-inventory-data-panel .inventory-search-row { flex: 0 0 auto; }
-.admin-inventory-page--fixed .admin-inventory-data-panel .inventory-table-scroll { min-height: 0; flex: 1 1 auto; overflow: auto; scrollbar-gutter: stable; }
+.admin-inventory-page--fixed .admin-inventory-data-panel .inventory-table-scroll { min-height: 0; flex: 1 1 auto; overflow: auto; }
 /* 后台库存管理复用标签结构：标签栏固定、内容区自适应，两个标签各自撑满可用高度 */
 .admin-inventory-tabs { flex: 1 1 auto; }
 .admin-inventory-tabs > .el-tabs__header { flex: 0 0 auto; }
@@ -642,7 +673,7 @@ a:focus-visible {
 }
 @media (max-width: 1280px) and (min-width: 721px) {
   .inventory-topbar-actions { gap: 8px; }
-  .page-content--inventory, .page-content--admin-inventory { height: calc(100vh - 70px); }
+  .page-content--inventory, .page-content--admin-inventory { height: calc(100vh - var(--topbar-height)); }
 }
 
 @media (max-width: 980px) {
@@ -655,25 +686,26 @@ a:focus-visible {
 }
 
 @media (max-width: 720px) {
+  :root { --topbar-height: 52px; }
   .sidebar { transform: translateX(-100%); transition: transform .2s ease; }
   .sidebar.open { transform: translateX(0); }
   .sidebar-backdrop { position: fixed; inset: 0; z-index: 20; display: block; width: 100%; border: 0; background: rgba(15, 23, 42, .45); }
   .workspace { margin-left: 0; }
-  .topbar { height: 64px; padding: 0 16px; }
+  .topbar { height: var(--topbar-height); padding: 0 12px; }
   .inventory-topbar { align-items: center; flex-wrap: wrap; gap: 8px; }
   .inventory-title-line h1 { font-size: 16px; }
   .inventory-topbar-actions { justify-content: flex-end; gap: 6px; }
   .inventory-topbar-actions .el-button { padding-inline: 10px; }
   /* 胶囊隐藏了，账号菜单里要能进版本说明 */
   .admin-version-item { display: flex; }
-  .page-content--inventory, .page-content--admin-inventory { height: calc(100vh - 64px); padding-top: 14px; padding-bottom: 14px; }
+  .page-content--inventory, .page-content--admin-inventory { height: calc(100vh - var(--topbar-height)); padding-top: 14px; padding-bottom: 14px; }
   .topbar .region-picker--compact > span { display: none; }
   .topbar .region-picker--compact .el-select { width: min(150px, 36vw); }
   .menu-button { display: inline-flex; }
   .page-content { padding: 18px 14px 36px; }
-  .page-content--fixed { height: calc(100vh - 64px); padding-bottom: 18px; }
-  .page-content--image { height: calc(100vh - 64px); padding: 10px 14px 12px; }
-  .page-content--fixed.page-content--inventory, .page-content--fixed.page-content--admin-inventory { height: calc(100vh - 64px); }
+  .page-content--fixed { height: calc(100vh - var(--topbar-height)); padding-bottom: 18px; }
+  .page-content--image { height: calc(100vh - var(--topbar-height)); padding: 8px 10px; }
+  .page-content--fixed.page-content--inventory, .page-content--fixed.page-content--admin-inventory { height: calc(100vh - var(--topbar-height)); }
   .section-band { padding: 18px 14px; }
   .admin-breadcrumb { gap: 5px; font-size: 12px; }
   .breadcrumb-root, .breadcrumb-root + .breadcrumb-sep { display: none; }

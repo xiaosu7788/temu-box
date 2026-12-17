@@ -24,6 +24,8 @@ def test_image_request_validation():
     )
     assert payload["count"] == 2
     assert payload["size"] == "1:1"
+    assert image_studio.normalize_request({"prompt": "横向图片", "size": "4:3"})["size"] == "4:3"
+    assert image_studio.normalize_request({"prompt": "竖向图片", "size": "3:4"})["size"] == "3:4"
 
 
 def test_image_channels_keep_model_catalog_and_route_selected_model(monkeypatch):
@@ -246,7 +248,9 @@ def test_model_level_route_rejects_unsupported_reference_images():
 def test_image_channel_probe_persists_status_and_syncs_model_catalog(monkeypatch):
     channel = image_studio.save_channel({
         "name": "探测状态渠道",
-        "provider": "fake",
+        "provider": "openai-compatible",
+        "base_url": "https://images.example.test/v1",
+        "auth_mode": "none",
         "model": "old-model",
         "models": ["old-model"],
     })
@@ -268,10 +272,90 @@ def test_image_channel_probe_persists_status_and_syncs_model_catalog(monkeypatch
         monkeypatch.setattr(image_studio, "discover_channel_models", fail_probe)
         failed = image_studio.probe_channel_models(channel["id"])
         assert failed["ok"] is False
-        assert failed["channel"]["health_status"] == "degraded"
-        assert failed["channel"]["consecutive_failures"] == 1
+        assert "仍可用于生图" in failed["message"]
+        assert failed["channel"]["health_status"] == "healthy"
+        assert failed["channel"]["consecutive_failures"] == 0
+        assert failed["channel"]["last_probe_ok"] is False
         assert failed["channel"]["models"] == ["new-model", "second-model"]
     finally:
+        image_studio.delete_channel(channel["id"])
+
+
+def test_fake_channel_probe_is_local_and_does_not_call_model_directory(monkeypatch):
+    channel = image_studio.save_channel({
+        "name": "本地模拟探测渠道",
+        "provider": "fake",
+        "model": "fake-probe-model",
+        "models": ["fake-probe-model", "fake-probe-model-2"],
+    })
+    try:
+        monkeypatch.setattr(
+            image_studio,
+            "discover_channel_models",
+            lambda *_args: pytest.fail("本地模拟渠道不应探测远端模型目录"),
+        )
+        result = image_studio.probe_channel_models(channel["id"], sync_models=True)
+        assert result["ok"] is True
+        assert result["channel"]["health_status"] == "healthy"
+        assert result["channel"]["last_probe_ok"] is True
+        assert result["channel"]["models"] == ["fake-probe-model", "fake-probe-model-2"]
+    finally:
+        image_studio.delete_channel(channel["id"])
+
+
+def test_degraded_channel_remains_configured_and_available():
+    channel = image_studio.save_channel({
+        "name": "降级但仍可用渠道",
+        "provider": "fake",
+        "model": "degraded-model",
+        "models": ["degraded-model"],
+    })
+    try:
+        with SessionLocal.begin() as session:
+            row = session.get(ImageChannel, channel["id"])
+            row.health_status = "degraded"
+            row.consecutive_failures = 1
+        state = image_studio.availability()
+        assert state["configured"] is True
+        assert state["available"] is True
+        assert "degraded-model" in state["models"]
+        assert any(item["id"] == "degraded-model" for item in state["logical_models"])
+    finally:
+        image_studio.delete_channel(channel["id"])
+
+
+def test_image_basic_settings_round_trip_and_validation():
+    channel = image_studio.save_channel({
+        "name": "基础配置测试渠道",
+        "provider": "fake",
+        "model": "settings-model",
+        "models": ["settings-model"],
+    })
+    try:
+        saved = image_studio.save_image_studio_settings({
+            "default_model_id": "settings-model",
+            "default_size": "16:9",
+            "default_count": 3,
+            "default_quality": "high",
+            "default_output_format": "webp",
+            "default_negative_prompt": "模糊，畸变",
+        })
+        assert saved["default_model_id"] == "settings-model"
+        assert saved["default_size"] == "16:9"
+        assert saved["default_count"] == 3
+        assert image_studio.image_studio_settings() == saved
+        state = image_studio.availability()
+        assert state["default_model_id"] == "settings-model"
+        assert state["defaults"] == saved
+
+        with pytest.raises(image_studio.ImageStudioError) as count_error:
+            image_studio.save_image_studio_settings({**saved, "default_count": 5})
+        assert count_error.value.code == "IMAGE_SETTINGS_COUNT_INVALID"
+        with pytest.raises(image_studio.ImageStudioError) as model_error:
+            image_studio.save_image_studio_settings({**saved, "default_model_id": "missing-model"})
+        assert model_error.value.code == "IMAGE_SETTINGS_MODEL_INVALID"
+    finally:
+        image_studio.save_image_studio_settings(dict(image_studio.DEFAULT_IMAGE_STUDIO_SETTINGS))
         image_studio.delete_channel(channel["id"])
 
 
@@ -467,6 +551,141 @@ def test_image_job_keeps_partial_output_slots_aligned(monkeypatch):
             with SessionLocal.begin() as session:
                 session.query(ImageJobOutput).filter(ImageJobOutput.job_id == job_id).delete(synchronize_session=False)
                 session.query(ImageJobAttempt).filter(ImageJobAttempt.job_id == job_id).delete(synchronize_session=False)
+        image_studio.delete_channel(channel["id"])
+
+
+def test_partial_image_job_retries_only_failed_outputs(monkeypatch):
+    user = create_user("image_partial_retry_user", hash_password("ImagePartialRetry12345"), status="approved")
+    channel = image_studio.save_channel({
+        "name": "部分失败重试测试渠道",
+        "provider": "openai-compatible",
+        "base_url": "https://image-provider.invalid/v1",
+        "model": "partial-retry-model",
+        "priority": 1,
+    })
+    image_bytes = image_studio._fake_png(4, 4, "部分重试结果", 1)
+    calls = 0
+
+    def provider_request(_channel, _params, _references=None, _mask=None):
+        nonlocal calls
+        calls += 1
+        return [None, ("image/png", image_bytes)] if calls == 1 else [("image/png", image_bytes)]
+
+    monkeypatch.setattr(image_studio, "_openai_outputs", provider_request)
+    monkeypatch.setattr(image_studio, "_spawn", lambda _job_id: None)
+    source_id = None
+    retry_id = None
+    try:
+        source = image_studio.create_job(user["id"], {"prompt": "两张图中有一张失败", "model": "partial-retry-model", "count": 2})
+        source_id = source["id"]
+        image_studio._run_job(source_id)
+        partial = image_studio.get_job(source_id, user["id"])
+        assert partial["status"] == "succeeded"
+        assert [output["status"] for output in partial["outputs"]] == ["failed", "succeeded"]
+
+        retry = image_studio.retry_job(source_id, user["id"], mode="failed")
+        retry_id = retry["id"]
+        assert retry["retry_of_id"] == source_id
+        assert retry["requested_images"] == 1
+        assert retry["params"]["retryMode"] == "failed"
+
+        image_studio._run_job(retry_id)
+        completed = image_studio.get_job(retry_id, user["id"])
+        assert completed["status"] == "succeeded"
+        assert [output["status"] for output in completed["outputs"]] == ["succeeded"]
+        assert len(completed["assets"]) == 1
+    finally:
+        job_ids = [job_id for job_id in (source_id, retry_id) if job_id]
+        for job_id in job_ids:
+            image_studio.delete_job(job_id, user["id"])
+        if job_ids:
+            with SessionLocal.begin() as session:
+                session.query(ImageJobOutput).filter(ImageJobOutput.job_id.in_(job_ids)).delete(synchronize_session=False)
+                session.query(ImageJobAttempt).filter(ImageJobAttempt.job_id.in_(job_ids)).delete(synchronize_session=False)
+        image_studio.delete_channel(channel["id"])
+
+
+def test_image_gallery_export_import_round_trip_and_duplicate_skip(monkeypatch):
+    user = create_user("image_gallery_owner", hash_password("ImageGalleryOwner12345"), status="approved")
+    other_user = create_user("image_gallery_other", hash_password("ImageGalleryOther12345"), status="approved")
+    channel = image_studio.save_channel({
+        "name": "图库闭环测试渠道",
+        "provider": "fake",
+        "model": "gallery-model",
+        "priority": 1,
+    })
+    monkeypatch.setattr(image_studio, "_spawn", lambda _job_id: None)
+    job_ids = []
+    upload_ids = []
+    try:
+        job = image_studio.create_job(user["id"], {"prompt": "图库备份测试", "model": "gallery-model", "count": 1})
+        job_ids.append(job["id"])
+        image_studio._run_job(job["id"])
+
+        exported = image_studio.export_image_gallery(user["id"], job_ids=[job["id"]])
+        assert exported["manifest"]["format"] == image_studio.IMAGE_GALLERY_FORMAT
+        assert len(exported["files"]) == 1
+
+        file_row = exported["files"][0]
+        asset = image_studio.get_asset(file_row["assetId"], user["id"])
+        assert asset
+        with open(asset["path"], "rb") as source:
+            content = source.read()
+        upload = image_studio.upload_reference(user["id"], content, "gallery.png", "image/png")
+        upload_ids.append(upload["id"])
+
+        imported = image_studio.import_image_gallery(user["id"], exported["manifest"], [{"file": file_row["fileName"], "uploadId": upload["id"]}])
+        assert imported["importedJobs"] == 1
+        assert imported["importedAssets"] == 1
+        assert image_studio.get_upload(upload["id"], user["id"]) is None
+
+        upload_again = image_studio.upload_reference(user["id"], content, "gallery-again.png", "image/png")
+        upload_ids.append(upload_again["id"])
+        imported_again = image_studio.import_image_gallery(user["id"], exported["manifest"], [{"file": file_row["fileName"], "uploadId": upload_again["id"]}])
+        assert imported_again["skippedJobs"] == 1
+        assert imported_again["importedJobs"] == 0
+        assert image_studio.export_image_gallery(user["id"])["manifest"]["jobs"]
+
+        with pytest.raises(image_studio.ImageStudioError) as owner_error:
+            image_studio.export_image_gallery(other_user["id"], job_ids=[job["id"]])
+        assert owner_error.value.code == "IMAGE_GALLERY_SELECTION_UNAVAILABLE"
+    finally:
+        for upload_id in upload_ids:
+            image_studio.delete_upload(upload_id, user["id"])
+        gallery_jobs = []
+        with SessionLocal() as session:
+            gallery_jobs = [row.id for row in session.query(ImageJob).filter(
+                ImageJob.owner_id == user["id"],
+                ImageJob.provider == "gallery-import",
+            ).all()]
+        for job_id in [*job_ids, *gallery_jobs]:
+            image_studio.delete_job(job_id, user["id"])
+        all_job_ids = [*job_ids, *gallery_jobs]
+        if all_job_ids:
+            with SessionLocal.begin() as session:
+                session.query(ImageJobOutput).filter(ImageJobOutput.job_id.in_(all_job_ids)).delete(synchronize_session=False)
+                session.query(ImageJobAttempt).filter(ImageJobAttempt.job_id.in_(all_job_ids)).delete(synchronize_session=False)
+        image_studio.delete_channel(channel["id"])
+
+
+def test_bulk_delete_image_jobs_reports_missing_and_owner_mismatch():
+    user = create_user("image_bulk_delete_owner", hash_password("ImageBulkDeleteOwner12345"), status="approved")
+    other_user = create_user("image_bulk_delete_other", hash_password("ImageBulkDeleteOther12345"), status="approved")
+    channel = image_studio.save_channel({"name": "批量删除测试", "provider": "fake", "model": "bulk-model", "priority": 1})
+    job_ids = []
+    try:
+        job = image_studio.create_job(user["id"], {"prompt": "待删除任务", "model": "bulk-model"})
+        job_ids.append(job["id"])
+        result = image_studio.bulk_delete_jobs([job["id"], "missing", job["id"]], other_user["id"])
+        assert result["deleted"] == 0
+        assert result["failed"] == 2
+        owner_result = image_studio.bulk_delete_jobs([job["id"]], user["id"])
+        assert owner_result == {"deleted": 1, "failed": 0, "failures": []}
+    finally:
+        if job_ids:
+            with SessionLocal.begin() as session:
+                session.query(ImageJobOutput).filter(ImageJobOutput.job_id.in_(job_ids)).delete(synchronize_session=False)
+                session.query(ImageJobAttempt).filter(ImageJobAttempt.job_id.in_(job_ids)).delete(synchronize_session=False)
         image_studio.delete_channel(channel["id"])
 
 

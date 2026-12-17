@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
@@ -160,7 +160,7 @@ def _module_rule(path: str, method: str) -> Optional[tuple[str, Optional[str]]]:
                 return ("store", "create")
             return ("store", "goods")
         return ("store", None)
-    if path.startswith(("/api/image/", "/api/image-jobs", "/api/image-batches", "/api/image-presets", "/api/image-uploads", "/api/image-materials", "/api/images/")):
+    if path.startswith(("/api/image/", "/api/image-jobs", "/api/image-batches", "/api/image-presets", "/api/image-uploads", "/api/image-materials", "/api/image-gallery", "/api/images/")):
         return ("image", None)
     if path.startswith("/api/inventory"):
         return ("inventory", None)
@@ -2964,6 +2964,12 @@ def image_upload_file(upload_id: str, user: dict = Depends(current_user)):
     return FileResponse(item["path"], media_type=item["mime"], filename=item["filename"])
 
 
+@app.delete("/api/image-uploads/{upload_id}")
+def delete_image_upload(upload_id: str, user: dict = Depends(current_user)):
+    deleted = image_studio.delete_upload(upload_id, user["id"])
+    return {"deleted": deleted}
+
+
 @app.get("/api/image-materials")
 def image_materials(sort: str = Query("recent", pattern="^(recent|used)$"), user: dict = Depends(current_user)):
     return image_studio.list_materials(user["id"], sort)
@@ -3087,9 +3093,10 @@ def cancel_image_job(job_id: str, user: dict = Depends(current_user)):
 
 
 @app.post("/api/image-jobs/{job_id}/retry", status_code=202)
-def retry_image_job(job_id: str, user: dict = Depends(current_user)):
+def retry_image_job(job_id: str, payload: Optional[dict] = Body(default=None), user: dict = Depends(current_user)):
     try:
-        return {"job": image_studio.retry_job(job_id, user["id"])}
+        mode = (payload or {}).get("mode", "all")
+        return {"job": image_studio.retry_job(job_id, user["id"], mode=mode)}
     except image_studio.ImageStudioError as exc:
         raise _image_error(exc) from exc
 
@@ -3099,6 +3106,14 @@ def delete_image_job(job_id: str, user: dict = Depends(current_user)):
     if not image_studio.delete_job(job_id, user["id"]):
         raise HTTPException(status_code=404, detail="生图任务不存在")
     return {"message": "生图任务已删除", "id": job_id}
+
+
+@app.post("/api/image-jobs/bulk-delete")
+def bulk_delete_image_jobs(payload: Optional[dict] = Body(default=None), user: dict = Depends(current_user)):
+    try:
+        return image_studio.bulk_delete_jobs((payload or {}).get("ids", []), user["id"])
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
 
 
 @app.get("/api/images/{asset_id}")
@@ -3111,10 +3126,68 @@ def image_asset_file(asset_id: str, user: dict = Depends(current_user)):
     return FileResponse(item["path"], media_type=item["mime"], filename=item["filename"])
 
 
+@app.get("/api/image-gallery/export")
+def export_image_gallery(
+    job_id: list[str] = Query(default=[]),
+    cursor_created_at: Optional[str] = Query(default=None),
+    cursor_id: Optional[str] = Query(default=None),
+    user: dict = Depends(current_user),
+):
+    if (cursor_created_at is None) != (cursor_id is None):
+        raise _image_error(image_studio.ImageStudioError("图库分卷游标不完整，请重新开始导出。", "IMAGE_GALLERY_CURSOR_INVALID"))
+    cursor = {"createdAt": cursor_created_at, "id": cursor_id} if cursor_created_at and cursor_id else None
+    try:
+        return image_studio.export_image_gallery(user["id"], job_ids=job_id or None, cursor=cursor)
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+
+
+@app.post("/api/image-gallery/import")
+async def import_image_gallery(request: Request, user: dict = Depends(current_user)):
+    raw_body = await request.body()
+    if len(raw_body) > 4 * 1024 * 1024:
+        raise _image_error(image_studio.ImageStudioError("图库导入清单请求过大。", "IMAGE_GALLERY_MANIFEST_TOO_LARGE"))
+    try:
+        body = json.loads(raw_body or b"{}")
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise _image_error(image_studio.ImageStudioError("图库导入请求不是有效 JSON。", "IMAGE_GALLERY_MANIFEST_INVALID")) from exc
+    if not isinstance(body, dict):
+        raise _image_error(image_studio.ImageStudioError("图库导入请求格式无效。", "IMAGE_GALLERY_MANIFEST_INVALID"))
+    manifest = body.get("manifest")
+    if len(json.dumps(manifest, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > 2 * 1024 * 1024:
+        raise _image_error(image_studio.ImageStudioError("备份清单过大。", "IMAGE_GALLERY_MANIFEST_TOO_LARGE"))
+    try:
+        return image_studio.import_image_gallery(user["id"], manifest, body.get("files"))
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+
+
 @app.get("/api/admin/image/summary")
 def admin_image_summary(_admin: dict = Depends(admin_access)):
     jobs = image_studio.list_admin_jobs(page=1, page_size=1)
     return {"total": jobs["total"], "counts": jobs["counts"], "channels": image_studio.list_channels(), "availability": image_studio.availability()}
+
+
+@app.get("/api/admin/image/basic-settings")
+def admin_image_basic_settings(_admin: dict = Depends(admin_access)):
+    return image_studio.image_studio_settings()
+
+
+@app.put("/api/admin/image/basic-settings")
+def admin_update_image_basic_settings(payload: dict, request: Request, admin: dict = Depends(admin_access)):
+    try:
+        result = image_studio.save_image_studio_settings(payload)
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    audit.record(
+        admin,
+        "image.settings.update",
+        "image_settings",
+        "defaults",
+        f"更新生图基础配置：模型 {result['default_model_id'] or '自动'}，比例 {result['default_size']}，{result['default_count']} 张",
+        request,
+    )
+    return result
 
 
 @app.get("/api/admin/image/points")

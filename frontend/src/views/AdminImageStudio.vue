@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { Check, Delete, Download, Picture, Plus, Refresh, Search, Setting, VideoPlay } from '@element-plus/icons-vue'
-import { addAdminImageBillingEntry, backupAdminImageAsset, cancelAdminImageJob, confirmAdminImageJobFailed, createAdminImageChannel, deleteAdminImageAssets, deleteAdminImageBillingEntry, deleteAdminImageChannel, discoverAdminImageModels, getAdminImageAssets, getAdminImageAttempts, getAdminImageBilling, getAdminImageJob, getAdminImageJobs, getAdminImageLogicalModels, getAdminImagePoints, getAdminImageStorageConfiguration, getAdminImageSummary, grantAdminImagePoints, probeAdminImageChannel, provideAdminImageJobResults, restoreAdminImageAsset, resumeAdminImageJobQuery, retryAdminImageJob, runAdminImageRestoreDrill, saveAdminImageLogicalModel, scanAdminImageBackup, syncAdminImageLogicalModels, toggleAdminImageChannel, updateAdminImageChannel, updateAdminImagePointsRule, updateAdminImageStorageLifecycle, updateAdminImageStorageVersioning } from '../api'
-import type { ImageBackupScan, ImageBillingSummary, ImageChannel, ImageJob, ImageJobAttempt, ImageLogicalModel, ImagePointsOverview, ImageStorageConfiguration } from '../api'
+import { DEFAULT_IMAGE_SIZES, imageSizeLabel } from '../imageStudioOptions'
+import { addAdminImageBillingEntry, backupAdminImageAsset, cancelAdminImageJob, confirmAdminImageJobFailed, createAdminImageChannel, deleteAdminImageAssets, deleteAdminImageBillingEntry, deleteAdminImageChannel, discoverAdminImageModels, getAdminImageAssets, getAdminImageAttempts, getAdminImageBasicSettings, getAdminImageBilling, getAdminImageJob, getAdminImageJobs, getAdminImageLogicalModels, getAdminImagePoints, getAdminImageStorageConfiguration, getAdminImageSummary, grantAdminImagePoints, probeAdminImageChannel, provideAdminImageJobResults, restoreAdminImageAsset, resumeAdminImageJobQuery, retryAdminImageJob, runAdminImageRestoreDrill, saveAdminImageLogicalModel, scanAdminImageBackup, syncAdminImageLogicalModels, toggleAdminImageChannel, updateAdminImageBasicSettings, updateAdminImageChannel, updateAdminImagePointsRule, updateAdminImageStorageLifecycle, updateAdminImageStorageVersioning } from '../api'
+import type { ImageBackupScan, ImageBillingSummary, ImageChannel, ImageJob, ImageJobAttempt, ImageLogicalModel, ImagePointsOverview, ImageStorageConfiguration, ImageStudioDefaults } from '../api'
 import { confirmAction, notifyError, notifySuccess, notifyWarning } from '../feedback'
 
-type AdminTab = 'overview' | 'jobs' | 'attempts' | 'channels' | 'storage' | 'points'
+type AdminTab = 'overview' | 'basic' | 'jobs' | 'attempts' | 'channels' | 'storage' | 'points'
 const activeTab = ref<AdminTab>('overview')
 const storageWorkspace = ref<'external' | 'backup' | 'billing'>('external')
 const backupView = ref<'scan' | 'media'>('scan')
@@ -50,6 +51,16 @@ const imagePointsSaving = ref(false)
 const imagePointsGranting = ref(false)
 const imagePointsRule = reactive({ enabled: false, default_base_points: 0, quality_multipliers: { auto: 100, low: 50, medium: 100, high: 200 } })
 const pointGrant = reactive({ owner_id: 0, amount: 0, note: '' })
+const imageBasicLoading = ref(false)
+const imageBasicSaving = ref(false)
+const imageBasicSettings = reactive<ImageStudioDefaults>({
+  default_model_id: '',
+  default_size: '1:1',
+  default_count: 1,
+  default_quality: 'auto',
+  default_output_format: 'png',
+  default_negative_prompt: '',
+})
 const storageConfiguration = ref<ImageStorageConfiguration | null>(null)
 const storageLifecycleDays = reactive({ primary: 30, backup: 30 })
 const storageGovernanceAction = ref('')
@@ -98,6 +109,57 @@ const filteredChannels = computed(() => (summary.value?.channels || []).filter((
   return [channel.name, channel.base_url, channel.provider, channel.model, ...channel.models]
     .some((value) => value.toLocaleLowerCase().includes(term))
 }))
+const basicModelOptions = computed(() => logicalModels.value.filter((model) => model.enabled))
+const selectedBasicModel = computed(() => logicalModels.value.find((model) => model.id === imageBasicSettings.default_model_id))
+const basicSizeOptions = computed(() => selectedBasicModel.value?.capabilities.sizes?.length
+  ? selectedBasicModel.value.capabilities.sizes
+  : DEFAULT_IMAGE_SIZES)
+const basicQualityOptions = computed(() => selectedBasicModel.value?.capabilities.qualities?.length
+  ? selectedBasicModel.value.capabilities.qualities
+  : ['auto', 'low', 'medium', 'high'])
+const basicFormatOptions = computed(() => selectedBasicModel.value?.capabilities.output_formats?.length
+  ? selectedBasicModel.value.capabilities.output_formats
+  : ['png', 'jpeg', 'webp'])
+const basicMaxCount = computed(() => Math.min(4, Number(selectedBasicModel.value?.capabilities.max_images_per_job || 4)))
+
+const sizeLabel = imageSizeLabel
+
+function normalizeBasicSettingsSelection() {
+  if (!imageBasicSettings.default_model_id || !basicModelOptions.value.some((model) => model.id === imageBasicSettings.default_model_id)) {
+    imageBasicSettings.default_model_id = ''
+  }
+  if (!basicSizeOptions.value.includes(imageBasicSettings.default_size)) imageBasicSettings.default_size = basicSizeOptions.value[0] || '1:1'
+  if (!basicQualityOptions.value.includes(imageBasicSettings.default_quality)) imageBasicSettings.default_quality = basicQualityOptions.value[0] || 'auto'
+  if (!basicFormatOptions.value.includes(imageBasicSettings.default_output_format)) imageBasicSettings.default_output_format = basicFormatOptions.value[0] || 'png'
+  imageBasicSettings.default_count = Math.max(1, Math.min(Number(imageBasicSettings.default_count || 1), basicMaxCount.value))
+}
+
+async function loadImageBasicSettings() {
+  imageBasicLoading.value = true
+  try {
+    const [settings] = await Promise.all([
+      getAdminImageBasicSettings(),
+      loadLogicalModels(),
+    ])
+    Object.assign(imageBasicSettings, settings)
+    normalizeBasicSettingsSelection()
+  } catch (error) { notifyError(error) } finally { imageBasicLoading.value = false }
+}
+
+async function saveImageBasicSettings() {
+  if (imageBasicSaving.value) return
+  imageBasicSaving.value = true
+  try {
+    const saved = await updateAdminImageBasicSettings({ ...imageBasicSettings })
+    Object.assign(imageBasicSettings, saved)
+    await loadSummary()
+    notifySuccess('生图基础配置已保存，新打开工作台将使用这些默认值')
+  } catch (error) { notifyError(error) } finally { imageBasicSaving.value = false }
+}
+
+watch(() => imageBasicSettings.default_model_id, () => {
+  normalizeBasicSettingsSelection()
+})
 
 async function loadSummary() {
   loading.value = true
@@ -599,7 +661,7 @@ async function probe(channel: ImageChannel, syncModels = false) {
   try {
     const result = await probeAdminImageChannel(channel.id, syncModels)
     if (result.ok) notifySuccess(result.message)
-    else notifyError(new Error(result.message))
+    else notifyWarning(result.message)
     if (editing.value?.id === channel.id) {
       editing.value = result.channel
       form.models_text = result.channel.models.join('\n')
@@ -684,6 +746,7 @@ function previewJobAsset(asset: ImageJob['assets'][number], job: ImageJob) {
   }
 }
 function refreshActiveTab() {
+  if (activeTab.value === 'basic') return loadImageBasicSettings()
   if (activeTab.value === 'jobs') return loadJobs()
   if (activeTab.value === 'attempts') return loadAttempts()
   if (activeTab.value === 'points') return loadImagePoints()
@@ -701,8 +764,9 @@ onMounted(() => { void loadSummary() })
 <template>
   <div class="admin-image-page">
     <div class="admin-image-head"><div><div class="admin-image-eyebrow"><el-icon><Setting /></el-icon> 资源与集成</div><h1>生图运维</h1><p>统一管理生图任务、渠道配置、模型健康和结果链路。</p></div><div class="admin-image-head-actions"><el-button :icon="Refresh" :loading="loading" @click="refreshActiveTab">刷新</el-button></div></div>
-    <el-tabs v-model="activeTab" class="admin-image-tabs" @tab-change="(tab: string) => tab === 'jobs' ? loadJobs() : tab === 'attempts' ? loadAttempts() : tab === 'storage' ? refreshActiveTab() : tab === 'points' ? loadImagePoints() : undefined">
+    <el-tabs v-model="activeTab" class="admin-image-tabs" @tab-change="(tab: string) => tab === 'basic' ? loadImageBasicSettings() : tab === 'jobs' ? loadJobs() : tab === 'attempts' ? loadAttempts() : tab === 'storage' ? refreshActiveTab() : tab === 'points' ? loadImagePoints() : undefined">
       <el-tab-pane name="overview" label="运行概览" />
+      <el-tab-pane name="basic" label="基础配置" />
       <el-tab-pane name="jobs" label="任务记录" />
       <el-tab-pane name="attempts" label="调用记录" />
       <el-tab-pane name="channels" label="模型渠道" />
@@ -712,7 +776,74 @@ onMounted(() => { void loadSummary() })
 
     <template v-if="activeTab === 'overview'">
       <div class="image-stat-grid"><div class="image-stat-card"><span>任务总数</span><strong>{{ summary?.total || 0 }}</strong></div><div class="image-stat-card is-blue"><span>排队 / 运行</span><strong>{{ (summary?.counts.queued || 0) + (summary?.counts.running || 0) }}</strong></div><div class="image-stat-card is-green"><span>成功</span><strong>{{ summary?.counts.succeeded || 0 }}</strong></div><div class="image-stat-card is-red"><span>失败 / 超时</span><strong>{{ (summary?.counts.failed || 0) + (summary?.counts.timed_out || 0) }}</strong></div><div class="image-stat-card is-amber"><span>待人工确认</span><strong>{{ summary?.counts.needs_review || 0 }}</strong></div></div>
-      <div class="admin-image-overview-grid"><section class="admin-image-card"><div class="admin-image-card-head"><div><h2>渠道健康</h2><p>当前可用的生图渠道与优先级。</p></div><el-button link type="primary" @click="channelWorkspace = 'management'; activeTab = 'channels'">管理渠道</el-button></div><div v-if="summary?.channels.length" class="channel-list"><div v-for="channel in summary.channels" :key="channel.id" class="channel-row"><span class="channel-dot" :class="{ off: !channel.enabled, warn: channel.health_status === 'cooling' }" /><div class="channel-main"><strong>{{ channel.name }}</strong><span>{{ channel.provider }} · {{ channel.model }}</span></div><el-tag size="small" :type="channel.enabled ? 'success' : 'info'">{{ channel.enabled ? '启用' : '停用' }}</el-tag><span class="channel-priority">P{{ channel.priority }}</span></div></div><el-empty v-else description="尚未配置生图渠道" /></section><section class="admin-image-card"><div class="admin-image-card-head"><div><h2>运维说明</h2><p>任务、渠道和存储状态集中查看。</p></div></div><ul class="image-ops-list"><li><el-icon><VideoPlay /></el-icon><span>任务状态由数据库持久化，Worker 执行上游调用并转存结果。</span></li><li><el-icon><Setting /></el-icon><span>渠道密钥使用 CREDENTIAL_KEY 加密保存，列表只展示配置状态。</span></li><li><el-icon><Refresh /></el-icon><span>调用记录按 attempt 保留每次上游执行状态和错误信息。</span></li></ul></section></div>
+      <div class="admin-image-overview-grid"><section class="admin-image-card"><div class="admin-image-card-head"><div><h2>渠道健康</h2><p>当前可用的生图渠道与优先级。</p></div><el-button link type="primary" @click="channelWorkspace = 'management'; activeTab = 'channels'">管理渠道</el-button></div><div v-if="summary?.channels.length" class="channel-list"><div v-for="channel in summary.channels" :key="channel.id" class="channel-row"><span class="channel-dot" :class="{ off: !channel.enabled, warn: ['cooling', 'degraded'].includes(channel.health_status) }" /><div class="channel-main"><strong>{{ channel.name }}</strong><span>{{ channel.provider }} · {{ channel.model }}</span></div><el-tag size="small" :type="channel.enabled ? 'success' : 'info'">{{ channel.enabled ? '启用' : '停用' }}</el-tag><span class="channel-priority">P{{ channel.priority }}</span></div></div><el-empty v-else description="尚未配置生图渠道" /></section><section class="admin-image-card"><div class="admin-image-card-head"><div><h2>运维说明</h2><p>任务、渠道和存储状态集中查看。</p></div></div><ul class="image-ops-list"><li><el-icon><VideoPlay /></el-icon><span>任务状态由数据库持久化，Worker 执行上游调用并转存结果。</span></li><li><el-icon><Setting /></el-icon><span>渠道密钥使用 CREDENTIAL_KEY 加密保存，列表只展示配置状态。</span></li><li><el-icon><Refresh /></el-icon><span>调用记录按 attempt 保留每次上游执行状态和错误信息。</span></li></ul></section></div>
+    </template>
+
+    <template v-else-if="activeTab === 'basic'">
+      <div v-loading="imageBasicLoading" class="admin-image-overview-grid basic-settings-grid">
+        <section class="admin-image-card">
+          <div class="admin-image-card-head">
+            <div>
+              <h2>生图基础配置</h2>
+              <p>设置新打开工作台时自动带入的默认模型、画面比例、张数、画质和输出格式，用户仍可在提交前自行调整。</p>
+            </div>
+          </div>
+          <el-form label-position="top" class="image-basic-form">
+            <div class="image-basic-form-grid">
+              <el-form-item label="默认模型" class="wide-field">
+                <el-select v-model="imageBasicSettings.default_model_id" style="width: 100%" placeholder="自动选择默认模型">
+                  <el-option label="自动（使用默认逻辑模型）" value="" />
+                  <el-option v-for="model in basicModelOptions" :key="model.id" :label="model.nickname && model.nickname !== model.id ? `${model.nickname} · ${model.id}` : model.id" :value="model.id" />
+                </el-select>
+              </el-form-item>
+              <el-form-item label="默认画面比例">
+                <el-select v-model="imageBasicSettings.default_size" style="width: 100%">
+                  <el-option v-for="item in basicSizeOptions" :key="item" :label="sizeLabel(item)" :value="item" />
+                </el-select>
+              </el-form-item>
+              <el-form-item label="默认生成张数">
+                <el-input-number v-model="imageBasicSettings.default_count" :min="1" :max="basicMaxCount" controls-position="right" style="width: 100%" />
+              </el-form-item>
+              <el-form-item label="默认画质">
+                <el-select v-model="imageBasicSettings.default_quality" style="width: 100%">
+                  <el-option label="自动" value="auto" />
+                  <el-option label="快速" value="low" />
+                  <el-option label="标准" value="medium" />
+                  <el-option label="高清" value="high" />
+                </el-select>
+              </el-form-item>
+              <el-form-item label="默认输出格式">
+                <el-select v-model="imageBasicSettings.default_output_format" style="width: 100%">
+                  <el-option v-for="item in basicFormatOptions" :key="item" :label="item.toUpperCase()" :value="item" />
+                </el-select>
+              </el-form-item>
+            </div>
+            <el-form-item label="默认反向提示词">
+              <el-input v-model="imageBasicSettings.default_negative_prompt" type="textarea" :rows="3" maxlength="4000" show-word-limit placeholder="可选，例如：模糊，畸变，水印" />
+            </el-form-item>
+            <div class="image-basic-form-actions">
+              <el-button type="primary" :loading="imageBasicSaving" @click="saveImageBasicSettings">保存基础配置</el-button>
+            </div>
+          </el-form>
+        </section>
+        <section class="admin-image-card basic-preview-card">
+          <div class="admin-image-card-head">
+            <div>
+              <h2>工作台默认值预览</h2>
+              <p>这些值会在用户刷新或重新进入生图工作台时自动填入。</p>
+            </div>
+          </div>
+          <dl class="basic-preview-list">
+            <div><dt>默认模型</dt><dd>{{ selectedBasicModel ? (selectedBasicModel.nickname && selectedBasicModel.nickname !== selectedBasicModel.id ? `${selectedBasicModel.nickname} · ${selectedBasicModel.id}` : selectedBasicModel.id) : '自动选择默认模型' }}</dd></div>
+            <div><dt>画面比例</dt><dd>{{ sizeLabel(imageBasicSettings.default_size) }}</dd></div>
+            <div><dt>单次数量</dt><dd>{{ imageBasicSettings.default_count }} 张</dd></div>
+            <div><dt>画质</dt><dd>{{ ({ auto: '自动', low: '快速', medium: '标准', high: '高清' } as Record<string, string>)[imageBasicSettings.default_quality] || imageBasicSettings.default_quality }}</dd></div>
+            <div><dt>输出格式</dt><dd>{{ imageBasicSettings.default_output_format.toUpperCase() }}</dd></div>
+            <div><dt>反向提示词</dt><dd>{{ imageBasicSettings.default_negative_prompt || '未设置' }}</dd></div>
+          </dl>
+          <p class="image-basic-tip">这里的配置只影响新建任务的初始表单，不会修改历史任务和用户已保存的预设。</p>
+        </section>
+      </div>
     </template>
 
     <template v-else-if="activeTab === 'jobs'">
@@ -811,7 +942,7 @@ onMounted(() => { void loadSummary() })
           </el-table-column>
           <el-table-column label="默认模型" min-width="180">
             <template #default="scope">
-              <div class="channel-model-cell"><code>{{ scope.row.model }}</code><span>{{ scope.row.models.length }} 个模型</span></div>
+              <div class="channel-model-cell"><code>{{ scope.row.model }}</code><span>{{ scope.row.models.length }} 个模型 · 目录{{ scope.row.last_probe_ok === false ? '探测失败' : scope.row.last_probe_ok ? '已同步' : '未探测' }}</span></div>
             </template>
           </el-table-column>
           <el-table-column label="密钥" width="110">
@@ -820,7 +951,7 @@ onMounted(() => { void loadSummary() })
           <el-table-column label="单张成本" width="125"><template #default="scope">{{ scope.row.cost_currency }} {{ (scope.row.cost_per_image_cents / 100).toFixed(2) }}</template></el-table-column>
           <el-table-column prop="priority" label="优先级" width="90" />
           <el-table-column label="健康" width="110">
-            <template #default="scope"><el-tag size="small" :type="scope.row.health_status === 'healthy' ? 'success' : scope.row.health_status === 'cooling' ? 'warning' : 'info'">{{ scope.row.health_status === 'healthy' ? '健康' : scope.row.health_status === 'cooling' ? '冷却中' : scope.row.health_status }}</el-tag></template>
+            <template #default="scope"><el-tag size="small" :type="scope.row.health_status === 'healthy' || scope.row.health_status === 'degraded' ? 'success' : scope.row.health_status === 'cooling' ? 'warning' : 'info'">{{ scope.row.health_status === 'healthy' ? '健康' : scope.row.health_status === 'degraded' ? '降级可用' : scope.row.health_status === 'cooling' ? '冷却中' : scope.row.health_status }}</el-tag></template>
           </el-table-column>
           <el-table-column label="操作" width="300" align="right">
             <template #default="scope">
@@ -846,7 +977,7 @@ onMounted(() => { void loadSummary() })
         <el-table :data="logicalModels" v-loading="logicalModelsLoading" stripe>
           <el-table-column label="逻辑模型" min-width="220"><template #default="scope"><div class="channel-name-cell"><strong>{{ scope.row.nickname }}</strong><code>{{ scope.row.id }}</code></div></template></el-table-column>
           <el-table-column label="状态" width="130"><template #default="scope"><div class="logical-channel-list"><el-tag size="small" :type="scope.row.enabled ? 'success' : 'info'">{{ scope.row.enabled ? '启用' : '停用' }}</el-tag><el-tag v-if="scope.row.is_default" size="small" type="warning">默认</el-tag></div></template></el-table-column>
-          <el-table-column label="渠道绑定" min-width="330"><template #default="scope"><div class="logical-channel-list"><el-tag v-for="binding in scope.row.bindings" :key="`${binding.channel_id}-${binding.upstream_model}`" size="small" :type="binding.channel_enabled && binding.enabled && binding.health_status === 'healthy' ? 'success' : 'info'">{{ binding.channel_name || '渠道已移除' }} · P{{ binding.priority }} / W{{ binding.weight }}</el-tag><span v-if="!scope.row.bindings.length">未绑定</span></div></template></el-table-column>
+          <el-table-column label="渠道绑定" min-width="330"><template #default="scope"><div class="logical-channel-list"><el-tag v-for="binding in scope.row.bindings" :key="`${binding.channel_id}-${binding.upstream_model}`" size="small" :type="binding.channel_enabled && binding.enabled && ['healthy', 'degraded'].includes(binding.health_status) ? 'success' : 'info'">{{ binding.channel_name || '渠道已移除' }} · P{{ binding.priority }} / W{{ binding.weight }}</el-tag><span v-if="!scope.row.bindings.length">未绑定</span></div></template></el-table-column>
           <el-table-column label="能力" min-width="180"><template #default="scope"><span class="logical-capability-summary">{{ scope.row.capabilities.max_images_per_job || 4 }} 张 · {{ scope.row.capabilities.supports_reference_image === false ? '无参考图' : '支持参考图' }} · {{ scope.row.base_points }} 积分</span></template></el-table-column>
           <el-table-column label="备用链" min-width="150"><template #default="scope">{{ scope.row.fallback_chain.map((id: string) => logicalModels.find((item) => item.id === id)?.nickname || id).join(' → ') || '无' }}</template></el-table-column>
           <el-table-column label="操作" width="110" align="right"><template #default="scope"><el-button link type="primary" @click="openLogicalEditor(scope.row)">配置</el-button></template></el-table-column>
@@ -963,7 +1094,7 @@ onMounted(() => { void loadSummary() })
               <el-form-item label="基础积分"><el-input-number v-model="logicalDraft.base_points" :min="0" :max="1000000" controls-position="right" /></el-form-item>
             </div>
             <section class="logical-binding-editor"><div><h3>上游渠道绑定</h3><p>优先级数字越小越先尝试，同优先级按权重随机分配。</p></div><div v-for="binding in logicalBindings" :key="`${binding.channel_id}-${binding.upstream_model}`" class="logical-binding-row"><div><strong>{{ binding.channel_name }}</strong><code>{{ binding.upstream_model }}</code></div><el-input-number v-model="binding.priority" :min="0" :max="10000" controls-position="right" /><el-input-number v-model="binding.weight" :min="1" :max="1000" controls-position="right" /><el-switch v-model="binding.enabled" /></div><el-empty v-if="!logicalBindings.length" description="当前没有渠道绑定，请同步模型目录" /></section>
-            <section class="logical-binding-editor"><div><h3>生成能力</h3><p>能力限制会同时用于工作台控件和服务端请求校验。</p></div><div class="logical-config-grid"><el-form-item label="单次最多张数"><el-input-number v-model="logicalDraft.max_images_per_job" :min="1" :max="4" controls-position="right" /></el-form-item><el-form-item label="支持参考图"><el-switch v-model="logicalDraft.supports_reference_image" /></el-form-item><el-form-item label="支持遮罩"><el-switch v-model="logicalDraft.supports_mask" /></el-form-item><el-form-item label="允许比例"><el-input v-model="logicalDraft.sizes_text" placeholder="1:1, 16:9, 3:2" /></el-form-item><el-form-item label="允许质量"><el-input v-model="logicalDraft.qualities_text" placeholder="auto, low, medium, high" /></el-form-item><el-form-item label="允许格式"><el-input v-model="logicalDraft.formats_text" placeholder="png, jpeg, webp" /></el-form-item></div></section>
+            <section class="logical-binding-editor"><div><h3>生成能力</h3><p>能力限制会同时用于工作台控件和服务端请求校验。</p></div><div class="logical-config-grid"><el-form-item label="单次最多张数"><el-input-number v-model="logicalDraft.max_images_per_job" :min="1" :max="4" controls-position="right" /></el-form-item><el-form-item label="支持参考图"><el-switch v-model="logicalDraft.supports_reference_image" /></el-form-item><el-form-item label="支持遮罩"><el-switch v-model="logicalDraft.supports_mask" /></el-form-item><el-form-item label="允许比例"><el-input v-model="logicalDraft.sizes_text" placeholder="1:1, 4:3, 3:4, 16:9" /></el-form-item><el-form-item label="允许质量"><el-input v-model="logicalDraft.qualities_text" placeholder="auto, low, medium, high" /></el-form-item><el-form-item label="允许格式"><el-input v-model="logicalDraft.formats_text" placeholder="png, jpeg, webp" /></el-form-item></div></section>
             <el-form-item label="备用模型链"><el-select v-model="logicalDraft.fallback_chain" multiple filterable style="width: 100%" placeholder="按尝试顺序选择备用模型"><el-option v-for="model in logicalModels.filter((item) => item.id !== logicalDraft.id && item.enabled)" :key="model.id" :label="`${model.nickname} · ${model.id}`" :value="model.id" /></el-select><p class="logical-editor-help">仅在本模型所有绑定不可用时按顺序回退。不能选择自身。</p></el-form-item>
           </el-form>
         </div>
@@ -1245,6 +1376,18 @@ onMounted(() => { void loadSummary() })
 .points-total-balance { color: var(--primary); font-size: 18px; }
 .points-ledger-card { padding: 0; overflow: hidden; }
 .points-ledger-card .admin-image-card-head { margin: 0; padding: 16px 20px; }
+.basic-settings-grid { grid-template-columns: minmax(0, 1.35fr) minmax(280px, .65fr); align-items: start; }
+.image-basic-form { display: grid; gap: 2px; }
+.image-basic-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 14px; }
+.image-basic-form-grid .wide-field { grid-column: 1 / -1; }
+.image-basic-form :deep(.el-form-item) { margin-bottom: 16px; }
+.image-basic-form-actions { display: flex; justify-content: flex-end; padding-top: 4px; }
+.basic-preview-list { display: grid; gap: 0; margin: 0; }
+.basic-preview-list > div { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 12px; padding: 11px 0; border-bottom: 1px solid var(--border); }
+.basic-preview-list > div:last-child { border-bottom: 0; }
+.basic-preview-list dt { color: var(--text-muted); font-size: 12px; }
+.basic-preview-list dd { margin: 0; color: var(--text-strong); font-size: 13px; overflow-wrap: anywhere; }
+.image-basic-tip { margin: 14px 0 0; padding: 10px 12px; color: var(--text-muted); background: var(--surface-subtle); border-radius: 8px; font-size: 12px; line-height: 1.6; }
 @media (max-width: 900px) { .points-admin-grid { grid-template-columns: 1fr; } }
 @media (max-width: 760px) { .billing-entry-form { grid-template-columns: 1fr 1fr; }.billing-entry-form > .el-button { grid-column: 1 / -1; }.billing-workspace > .admin-image-card-head { align-items: flex-start; flex-direction: column; }.billing-workspace > .admin-image-card-head > .media-library-actions { width: 100%; justify-content: flex-start; } }
 .protocol-center-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
@@ -1297,6 +1440,7 @@ onMounted(() => { void loadSummary() })
 .model-catalog-row code { overflow-wrap: anywhere; color: var(--text-strong); font-size: 11px; }
 .model-catalog-row span, .model-index { color: var(--text-muted); font-size: 10px; }
 @media (max-width: 850px) { .image-stat-grid { grid-template-columns: repeat(2, 1fr); }.admin-image-overview-grid { grid-template-columns: 1fr; }.admin-image-head { flex-direction: column; }.admin-image-head-actions { align-self: stretch; }.admin-image-filter { flex-wrap: wrap; }.admin-image-filter .el-input { width: 100%; } }
-@media (max-width: 620px) { .channel-toolbar { grid-template-columns: 1fr; }.channel-form-grid, .channel-info-grid, .logical-config-grid { grid-template-columns: 1fr; }.wide-field { grid-column: auto; }.channel-drawer-header, .channel-drawer-tabs, .logical-drawer-content { padding-right: 16px; padding-left: 16px; }.channel-drawer-footer { padding-right: 16px; padding-left: 16px; }.logical-binding-row { grid-template-columns: minmax(0, 1fr) 80px 80px 40px; gap: 5px; } }
+@media (max-width: 900px) { .basic-settings-grid { grid-template-columns: 1fr; } }
+@media (max-width: 620px) { .channel-toolbar { grid-template-columns: 1fr; }.channel-form-grid, .channel-info-grid, .logical-config-grid, .image-basic-form-grid { grid-template-columns: 1fr; }.wide-field, .image-basic-form-grid .wide-field { grid-column: auto; }.channel-drawer-header, .channel-drawer-tabs, .logical-drawer-content { padding-right: 16px; padding-left: 16px; }.channel-drawer-footer { padding-right: 16px; padding-left: 16px; }.logical-binding-row { grid-template-columns: minmax(0, 1fr) 80px 80px 40px; gap: 5px; } }
 @media (max-width: 720px) { .protocol-center-grid, .channel-advanced-grid, .channel-route-grid { grid-template-columns: 1fr; }.route-editor-actions { align-items: flex-start; flex-direction: column; }.route-editor-actions > div { width: 100%; justify-content: flex-end; } }
 </style>
