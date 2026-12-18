@@ -1011,6 +1011,8 @@ export interface AppSettings {
   }
 }
 
+export type RegionModule = 'orders' | 'activities'
+
 export interface RegionSummary {
   id: number
   code: string
@@ -1018,6 +1020,7 @@ export interface RegionSummary {
   currency: string
   enabled: boolean
   is_default: boolean
+  enabled_modules: RegionModule[]
   sort_order: number
 }
 
@@ -1034,12 +1037,12 @@ export interface BusinessProfile {
 
 export interface RegionProfile extends RegionSummary {
   company_id: number
-  business_profile: BusinessProfile
+  business_profile: BusinessProfile | null
   order_strategy: string
   activity_strategy: string
   order_version: number
   activity_version: number
-  settings: AppSettings
+  settings: AppSettings | null
 }
 
 export interface SystemSettings {

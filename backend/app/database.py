@@ -40,6 +40,9 @@ class Base(DeclarativeBase):
     pass
 
 
+DEFAULT_REGION_MODULES_JSON = '["orders","activities"]'
+
+
 class InventoryVersion(Base):
     __tablename__ = "inventory_versions"
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -119,6 +122,7 @@ class Region(Base):
     currency: Mapped[str] = mapped_column(String(8), default="CNY")
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     is_default: Mapped[bool] = mapped_column(Boolean, default=False)
+    enabled_modules_json: Mapped[str] = mapped_column(Text, nullable=False, default=DEFAULT_REGION_MODULES_JSON, server_default=DEFAULT_REGION_MODULES_JSON)
     sort_order: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
@@ -1201,6 +1205,7 @@ def init_database() -> None:
         # companies.is_default：必须在 ensure_default_company 之前补好（它要写这一列）
         ensure_company_flag_schema()
         ensure_default_company()
+        ensure_company_primary_regions()
         # app_settings 的主键升级依赖默认公司 id，放在其后
         _ensure_app_settings_schema()
         # 旧版全局业务文件（库存表/缓存/头程名单）迁到默认公司目录，幂等
@@ -1923,6 +1928,27 @@ def company_dict(row: Optional[Company]) -> Optional[dict]:
     }
 
 
+def _company_region_info(session, company_id: int) -> dict:
+    rows = session.scalars(
+        select(Region).where(Region.company_id == company_id).order_by(Region.sort_order, Region.id)
+    ).all()
+    primary = next((region for region in rows if region.is_default), None)
+    return {
+        "region_count": len(rows),
+        "primary_region": (
+            {
+                "id": primary.id,
+                "code": primary.code,
+                "name": primary.name,
+                "enabled": bool(primary.enabled),
+                "enabled_modules": _json_value(getattr(primary, "enabled_modules_json", DEFAULT_REGION_MODULES_JSON), ["orders", "activities"]),
+            }
+            if primary
+            else None
+        ),
+    }
+
+
 def ensure_company_flag_schema() -> None:
     """补 companies.is_default 列，并在「一家默认公司都没有」时把锚点设为默认。
 
@@ -1943,6 +1969,32 @@ def ensure_company_flag_schema() -> None:
                 text("UPDATE companies SET is_default = TRUE WHERE code = :code"),
                 {"code": DEFAULT_COMPANY_CODE},
             )
+
+
+def ensure_company_primary_regions() -> None:
+    """保证已有区域的公司恰好有一个启用的主区域。
+
+    历史上可能因为旧数据或异常导入出现「没有主区域」或「多个主区域」。
+    优先保留已启用的主区域，其次选择排序最靠前的启用区域，最后才退回停用区域。
+    """
+    with db_session() as session:
+        company_ids = list(session.scalars(select(Region.company_id).distinct()).all())
+        changed = 0
+        for company_id in company_ids:
+            rows = session.scalars(
+                select(Region).where(Region.company_id == company_id).order_by(Region.sort_order, Region.id)
+            ).all()
+            if not rows:
+                continue
+            primary = next((row for row in rows if row.is_default and row.enabled), None)
+            primary = primary or next((row for row in rows if row.enabled), None) or rows[0]
+            for row in rows:
+                expected = row.id == primary.id
+                if row.is_default != expected:
+                    row.is_default = expected
+                    changed += 1
+        if changed:
+            logger.info("已修正 %s 个区域的主区域标记", changed)
 
 
 def _company_or_default(session, company_id: Optional[int]) -> int:
@@ -2130,7 +2182,12 @@ def list_companies() -> list[dict]:
             session.execute(select(User.company_id, func.count(User.id)).group_by(User.company_id)).all()
         )
         return [
-            {**company_dict(row), "user_count": int(counts.get(row.id, 0)), "data_summary": company_data_summary(session, row.id)}
+            {
+                **company_dict(row),
+                "user_count": int(counts.get(row.id, 0)),
+                "data_summary": company_data_summary(session, row.id),
+                **_company_region_info(session, row.id),
+            }
             for row in rows
         ]
 
@@ -2141,7 +2198,7 @@ def get_company(company_id: int) -> Optional[dict]:
         if row is None:
             return None
         count = session.scalar(select(func.count(User.id)).where(User.company_id == company_id)) or 0
-        return {**company_dict(row), "user_count": int(count)}
+        return {**company_dict(row), "user_count": int(count), **_company_region_info(session, row.id)}
 
 
 def get_company_inventory_profile(company_id: Optional[int]) -> Optional[str]:
@@ -2210,7 +2267,7 @@ def create_company(code: str, name: str, note: str = "") -> dict:
         row = Company(code=code, name=name, note=note or "", inventory_profile=None, business_profile="", business_set_types="[]")
         session.add(row)
         session.flush()
-        return {**company_dict(row), "user_count": 0}
+        return {**company_dict(row), "user_count": 0, "region_count": 0, "primary_region": None}
 
 
 def update_company(
@@ -2249,6 +2306,15 @@ def update_company(
                 raise ValueError("停用的公司不能设为默认公司")
             if not row.business_profile:
                 raise ValueError("业务处理规则尚未确定的公司不能设为新注册账号默认归属")
+            primary_region = session.scalar(
+                select(Region.id).where(
+                    Region.company_id == company_id,
+                    Region.is_default.is_(True),
+                    Region.enabled.is_(True),
+                ).limit(1)
+            )
+            if primary_region is None:
+                raise ValueError("公司尚未绑定主区域，不能设为新注册账号默认归属")
             for other in session.scalars(select(Company).where(Company.is_default.is_(True))).all():
                 other.is_default = False
             row.is_default = True
@@ -2269,7 +2335,7 @@ def update_company(
         session.flush()
         count = session.scalar(select(func.count(User.id)).where(User.company_id == company_id)) or 0
         summary = company_data_summary(session, company_id)
-        return {**company_dict(row), "user_count": int(count), "data_summary": summary}
+        return {**company_dict(row), "user_count": int(count), "data_summary": summary, **_company_region_info(session, row.id)}
 
 
 def company_data_summary(session, company_id: int) -> dict:

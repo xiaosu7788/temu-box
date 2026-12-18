@@ -1578,7 +1578,7 @@ async def preview_bulk_activity(
     parse_config = parse_activity_rules(skc_rules, frozenset(profile["set_keys"]))
     parsed_id_profit_rules = parse_activity_id_profit_rules(id_profit_rules)
     try:
-        snapshot = await run_in_threadpool(lambda: region_snapshot(region_code, company_id=company))
+        snapshot = await run_in_threadpool(lambda: region_snapshot(region_code, company_id=company, required_module="activities"))
         return await run_in_threadpool(preview_activity_workbook, content, parse_config, snapshot["settings"], parsed_id_profit_rules, page, page_size, result_filter or None)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1615,7 +1615,7 @@ async def process_bulk_activity(
         # 两个参数都不传 → 默认删除全部；显式传了 SKC 列表（即使是空数组）→ 按列表执行
         drop_everything = drop_unrecognized_skcs is None
     try:
-        snapshot = await run_in_threadpool(lambda: region_snapshot(region_code, company_id=company))
+        snapshot = await run_in_threadpool(lambda: region_snapshot(region_code, company_id=company, required_module="activities"))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if activity_task_manager.queue_full():
@@ -2036,7 +2036,7 @@ async def create_task(
         validate_excel(half_headcost)
     try:
         # 快照按当前公司取：任务执行时用这份快照，不会因为管理员切了公司而算错成本
-        snapshot = await run_in_threadpool(lambda: region_snapshot(region_code, company_id=company))
+        snapshot = await run_in_threadpool(lambda: region_snapshot(region_code, company_id=company, required_module="orders"))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     bound_inventory = require_inventory_profile(company)
@@ -2733,7 +2733,7 @@ def admin_regions(_admin: dict = Depends(admin_access), company: Optional[int] =
 @app.get("/api/admin/regions/{code}")
 def admin_region(code: str, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     try:
-        return get_region_profile(code, include_disabled=True, company_id=company)
+        return get_region_profile(code, include_disabled=True, company_id=company, allow_missing_profile=True)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 

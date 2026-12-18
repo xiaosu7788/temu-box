@@ -1781,6 +1781,14 @@ export interface Company {
   note: string
   /** 该公司下的用户数（后端统计，用于删除前提示） */
   user_count: number
+  region_count?: number
+  primary_region?: {
+    id: number
+    code: string
+    name: string
+    enabled: boolean
+    enabled_modules: Array<'orders' | 'activities'>
+  } | null
   /** 该公司名下的业务数据量；有任何一项就不能停用/删除 */
   data_summary?: {
     regions: number
@@ -1901,7 +1909,7 @@ export async function getAdminRegion(code: string) {
   return data
 }
 
-export async function createAdminRegion(payload: Pick<RegionSummary, 'code' | 'name' | 'currency' | 'sort_order'> & { copy_from?: string }) {
+export async function createAdminRegion(payload: Pick<RegionSummary, 'code' | 'name' | 'currency' | 'sort_order'> & { copy_from?: string; enabled_modules?: RegionSummary['enabled_modules'] }) {
   const { data } = await http.post<RegionProfile>('/admin/regions', payload)
   return data
 }

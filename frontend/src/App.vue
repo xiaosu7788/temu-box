@@ -49,6 +49,10 @@ const displayName = computed(() => user.value?.display_name || user.value?.usern
 const avatarText = computed(() => [...displayName.value][0]?.toUpperCase() || '用')
 const fixedDataPage = computed(() => route.path === '/inventory')
 const showRegionPicker = computed(() => route.path === '/orders' || route.path === '/activities')
+const regionModule = computed<'orders' | 'activities' | undefined>(() => route.path === '/orders' ? 'orders' : route.path === '/activities' ? 'activities' : undefined)
+watch(regionModule, (module, previous) => {
+  if (module && module !== previous) selectedRegionCode.value = ''
+})
 const inventoryPage = computed(() => route.path === '/inventory')
 // 后台管理是独立页面：/admin 路由下整体切换为 AdminLayout 外壳
 const isAdminRoute = computed(() => route.path.startsWith('/admin'))
@@ -340,7 +344,7 @@ onBeforeUnmount(() => {
         <div class="admin-topbar-actions">
           <!-- 管理员的公司切换是操作，留在功能区 -->
           <CompanySwitcher />
-          <RegionPicker v-if="showRegionPicker" v-model="selectedRegionCode" compact />
+          <RegionPicker v-if="showRegionPicker" v-model="selectedRegionCode" :module="regionModule" compact />
           <div id="store-topbar-target" class="store-topbar-target"></div>
           <button class="admin-search-trigger" type="button" @click="paletteOpen = true">
             <el-icon><Search /></el-icon>

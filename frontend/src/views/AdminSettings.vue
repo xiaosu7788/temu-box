@@ -16,6 +16,8 @@ const loadError = ref('')
 const emptyTarget = ref<'' | 'regions'>('')
 const regions = ref<RegionSummary[]>([])
 const regionCode = ref('')
+const selectedRegion = computed(() => regions.value.find((item) => item.code === regionCode.value) || null)
+const regionSupports = (module: 'orders' | 'activities') => !selectedRegion.value?.enabled_modules || selectedRegion.value.enabled_modules.includes(module)
 const settings = reactive<AppSettings>({
   order: {
     headcost: { '单品': 5, '4件套': 5, '5件套': 5, '6件套': 5, '8件套': 10, '10件套': 10, '12件套': 15 },
@@ -151,13 +153,13 @@ onMounted(bootstrap)
         </div>
       </div>
       <el-tabs v-else type="border-card" class="settings-tabs">
-        <el-tab-pane label="订单计算">
+        <el-tab-pane v-if="regionSupports('orders')" label="订单计算">
           <div class="settings-category-grid">
             <div class="settings-category"><h3>头程设置</h3><div class="settings-form-grid"><label v-for="type in orderTypes" :key="type">{{ type }}头程<el-input-number v-model="settings.order.headcost[type]" :min="0" :precision="2" controls-position="right" /></label></div></div>
             <div class="settings-category"><h3>基础费用</h3><div class="settings-form-grid"><label>操作费<el-input-number v-model="settings.order.operation_fee" :min="0" :precision="2" controls-position="right" /></label><label>续件费<el-input-number v-model="settings.order.extra_item_fee" :min="0" :precision="2" controls-position="right" /></label><label>尾程<el-input-number v-model="settings.order.tail_fee" :min="0" :precision="2" controls-position="right" /></label><label>运费补贴<el-input-number v-model="settings.order.shipping_subsidy" :min="0" :precision="2" controls-position="right" /></label></div><p class="settings-note">尾程计入成本，运费补贴从最终成本中扣减。</p></div>
           </div>
         </el-tab-pane>
-        <el-tab-pane label="批量报名活动">
+        <el-tab-pane v-if="regionSupports('activities')" label="批量报名活动">
           <div class="settings-category-grid">
             <div class="settings-category"><h3>单品费用</h3><div class="settings-form-grid"><label>单品头程<el-input-number v-model="settings.activity.headcost" :min="0" :precision="2" controls-position="right" /></label><label>操作费<el-input-number v-model="settings.activity.operation_fee" :min="0" :precision="2" controls-position="right" /></label><label>默认浮动上限<el-input-number v-model="settings.activity.uplift_limit" :min="0" :max="1000" :precision="2" controls-position="right" /></label></div><p class="settings-note">用户未设置自定义浮动值时使用此默认值。</p></div>
             <div v-if="setTypes.length" class="settings-category"><h3>多件套活动价</h3><div class="settings-form-grid"><label v-for="type in setTypes" :key="type">{{ type }}件套活动价<el-input-number v-model="settings.activity.set_prices[type]" :min="0" :precision="2" controls-position="right" /></label></div></div>

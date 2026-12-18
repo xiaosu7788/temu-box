@@ -11,6 +11,7 @@ from app.database import (
 )
 from app.main import app
 from app.services.auth import hash_password
+from app.services.regions import create_region
 
 
 def _login(client: TestClient, username: str, password: str) -> None:
@@ -119,6 +120,7 @@ def test_default_company_flag_can_move():
         row = session.get(Company, target["id"])
         row.business_profile = "set_based"
         row.business_set_types = "[4,5,6,8,10,12]"
+    create_region({"code": "MAIN", "name": "主区域"}, company_id=target["id"])
     create_user("co_admin6", hash_password("AdminPass12345"), role="admin", status="approved")
 
     try:

@@ -114,6 +114,15 @@ onBeforeUnmount(() => pollTimer && window.clearInterval(pollTimer))
 </script>
 
 <template>
+  <el-alert
+    v-if="!regionCode"
+    type="warning"
+    :closable="false"
+    show-icon
+    title="当前公司没有可用于订单计算的区域"
+    description="请管理员先在「区域设置」中创建区域、指定主区域并启用订单计算。"
+    style="margin-bottom: 12px"
+  />
   <CostRules mode="order" :region-code="regionCode" />
 
   <section class="section-band">

@@ -665,6 +665,15 @@ onBeforeUnmount(stopPolling)
 </script>
 
 <template>
+  <el-alert
+    v-if="!regionCode"
+    type="warning"
+    :closable="false"
+    show-icon
+    title="当前公司没有可用于批量活动的区域"
+    description="请管理员先在「区域设置」中创建区域、指定主区域并启用批量活动。"
+    style="margin-bottom: 12px"
+  />
   <CostRules mode="activity" :region-code="regionCode" />
 
   <section class="section-band activity-upload-panel">

@@ -36,6 +36,7 @@ const bulkRetrying = ref(false)
 const galleryDialogVisible = ref(false)
 const activeResult = ref<ImageJob | null>(null)
 const activeAssetIndex = ref(0)
+const activeDetailOriginalAssetId = ref('')
 const previewJob = ref<ImageJob | null>(null)
 const previewAssetIndex = ref(0)
 const selectedJobIds = ref(new Set<string>())
@@ -157,6 +158,9 @@ const activeResultSlots = computed(() => {
 const activeResultSlot = computed(() => activeResultSlots.value.find((slot) => slot.index === activeAssetIndex.value) || activeResultSlots.value.find((slot) => slot.asset) || activeResultSlots.value[0] || null)
 const activeAsset = computed(() => activeResultSlot.value?.asset || null)
 const activeOutput = computed(() => activeResultSlot.value?.output || null)
+const activeDetailOriginalReady = computed(() => Boolean(
+  activeAsset.value?.thumbnail_url && activeDetailOriginalAssetId.value === activeAsset.value.id,
+))
 const activePrompt = computed(() => {
   const assetPrompt = activeAsset.value?.actual_params?.prompt
   if (typeof assetPrompt === 'string' && assetPrompt.trim()) return assetPrompt
@@ -660,6 +664,16 @@ function fallbackThumbnailToOriginal(event: Event, originalUrl: string) {
   if (!(image instanceof HTMLImageElement) || image.dataset.thumbnailFallback === '1') return
   image.dataset.thumbnailFallback = '1'
   image.src = originalUrl
+}
+
+function onActiveDetailOriginalLoad(assetId: string) {
+  if (activeAsset.value?.id === assetId) activeDetailOriginalAssetId.value = assetId
+}
+
+function onActiveDetailOriginalError(assetId: string) {
+  if (activeAsset.value?.id === assetId && activeDetailOriginalAssetId.value === assetId) {
+    activeDetailOriginalAssetId.value = ''
+  }
 }
 
 function openJobImage(job: ImageJob, asset: ImageJob['assets'][number] | null = job.assets[0]) {
@@ -1696,7 +1710,8 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <button v-if="activeAsset" type="button" class="result-detail-image-open" aria-label="打开图片大图" @click="openJobImage(activeResult, activeAsset)">
-            <img class="result-detail-output-image" :src="activeAsset.url" alt="生成结果" data-image-quick-menu="true" :data-image-job-id="activeResult.id" :data-image-asset-id="activeAsset.id" :data-image-original-src="activeAsset.url" :data-image-mime="activeAsset.mime" :data-image-output-count="activeResult.assets.length" />
+            <img v-if="activeAsset.thumbnail_url" :key="`${activeAsset.id}-detail-thumbnail`" class="result-detail-output-image is-thumbnail" :src="activeAsset.thumbnail_url" alt="生成结果" decoding="async" data-image-quick-menu="true" :data-image-job-id="activeResult.id" :data-image-asset-id="activeAsset.id" :data-image-original-src="activeAsset.url" :data-image-mime="activeAsset.mime" :data-image-output-count="activeResult.assets.length" @error="fallbackThumbnailToOriginal($event, activeAsset.url)" />
+            <img :key="`${activeAsset.id}-detail-original`" class="result-detail-output-image is-original" :class="{ 'is-ready': !activeAsset.thumbnail_url || activeDetailOriginalReady }" :src="activeAsset.url" alt="生成结果" decoding="async" data-image-quick-menu="true" :data-image-job-id="activeResult.id" :data-image-asset-id="activeAsset.id" :data-image-original-src="activeAsset.url" :data-image-mime="activeAsset.mime" :data-image-output-count="activeResult.assets.length" @load="onActiveDetailOriginalLoad(activeAsset.id)" @error="onActiveDetailOriginalError(activeAsset.id)" />
           </button>
           <div v-else class="result-detail-empty" :class="{ 'is-error': activeOutput?.status === 'failed' || activeOutput?.status === 'cancelled' || ['failed', 'timed_out', 'cancelled'].includes(activeResult.status) }">
             <el-icon><Close /></el-icon>
@@ -1971,8 +1986,11 @@ onBeforeUnmount(() => {
 .result-detail-image-tools > span { padding: 2px 8px; color: #fff; background: rgb(113 113 122 / 80%); border-radius: 6px; font-size: 11px; font-weight: 500; }
 .result-detail-image-tools > div { display: flex; gap: 4px; margin-left: auto; }
 .result-detail-image-tools :deep(.el-button.is-materialized) { color: #047857; }
-.result-detail-image-open { display: flex; width: 100%; min-height: 0; flex: 1; align-items: center; justify-content: center; overflow: hidden; padding: 0; background: #fff; border: 0; border-radius: 8px; cursor: zoom-in; }
-.result-detail-output-image { max-width: 100%; max-height: 100%; border-radius: 6px; object-fit: contain; transition: transform .3s ease-out; }
+.result-detail-image-open { position: relative; display: flex; width: 100%; min-height: 0; flex: 1; align-items: center; justify-content: center; overflow: hidden; padding: 0; background: #fff; border: 0; border-radius: 8px; cursor: zoom-in; }
+.result-detail-output-image { display: block; max-width: 100%; max-height: 100%; border-radius: 6px; object-fit: contain; transition: opacity .16s ease, transform .3s ease-out; }
+.result-detail-output-image.is-thumbnail { position: absolute; inset: 0; width: auto; height: auto; margin: auto; }
+.result-detail-output-image.is-original { position: relative; z-index: 1; opacity: 0; }
+.result-detail-output-image.is-original.is-ready { opacity: 1; }
 .result-detail-image-open:hover .result-detail-output-image { transform: scale(1.008); }
 .result-detail-empty { display: grid; min-height: 0; flex: 1; place-content: center; justify-items: center; gap: 10px; padding: 24px; color: var(--text-muted); background: #fff; border: 1px dashed var(--border); border-radius: 8px; text-align: center; }
 .result-detail-empty.is-error { color: #b91c1c; background: rgb(239 68 68 / 5%); border-color: rgb(239 68 68 / 30%); }

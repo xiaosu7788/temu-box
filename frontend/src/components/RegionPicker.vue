@@ -1,23 +1,31 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { Location } from '@element-plus/icons-vue'
 import { getRegions } from '../api'
 import { notifyError } from '../feedback'
 import type { RegionSummary } from '../types'
 
-const props = withDefaults(defineProps<{ modelValue: string; compact?: boolean }>(), { compact: false })
+const props = withDefaults(defineProps<{ modelValue: string; compact?: boolean; module?: 'orders' | 'activities' }>(), { compact: false })
 const emit = defineEmits<{ 'update:modelValue': [value: string] }>()
 const regions = ref<RegionSummary[]>([])
 const loading = ref(false)
+const eligibleRegions = computed(() => regions.value.filter((item) => (
+  !props.module || !item.enabled_modules || item.enabled_modules.includes(props.module)
+)))
+
+function syncSelection() {
+  if (!eligibleRegions.value.some((item) => item.code === props.modelValue)) {
+    const fallback = eligibleRegions.value.find((item) => item.is_default) || eligibleRegions.value[0]
+    if (fallback) emit('update:modelValue', fallback.code)
+    else if (props.modelValue) emit('update:modelValue', '')
+  }
+}
 
 async function load() {
   loading.value = true
   try {
     regions.value = await getRegions()
-    if (!regions.value.some((item) => item.code === props.modelValue)) {
-      const fallback = regions.value.find((item) => item.is_default) || regions.value[0]
-      if (fallback) emit('update:modelValue', fallback.code)
-    }
+    syncSelection()
   } catch (error) {
     notifyError(error)
   } finally {
@@ -25,17 +33,16 @@ async function load() {
   }
 }
 
-watch(() => props.modelValue, (value) => {
-  if (!value && regions.value.length) emit('update:modelValue', (regions.value.find((item) => item.is_default) || regions.value[0]).code)
-})
+watch(() => props.modelValue, syncSelection)
+watch([() => props.module, regions], syncSelection)
 onMounted(load)
 </script>
 
 <template>
   <div class="region-picker" :class="{ 'region-picker--compact': props.compact }">
     <span><el-icon><Location /></el-icon>业务区域</span>
-    <el-select :model-value="modelValue" :loading="loading" placeholder="选择区域" @update:model-value="emit('update:modelValue', $event)">
-      <el-option v-for="region in regions" :key="region.code" :label="region.name" :value="region.code">
+    <el-select :model-value="modelValue" :loading="loading" :disabled="!loading && !eligibleRegions.length" :placeholder="eligibleRegions.length ? '选择区域' : '暂无可用区域'" no-data-text="暂无可用区域" @update:model-value="emit('update:modelValue', $event)">
+      <el-option v-for="region in eligibleRegions" :key="region.code" :label="region.name" :value="region.code">
         <span>{{ region.name }}</span><small>{{ region.code }} · {{ region.currency }}</small>
       </el-option>
     </el-select>

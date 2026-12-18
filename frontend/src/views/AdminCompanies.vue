@@ -85,7 +85,7 @@ async function submitCreate() {
   try {
     await createCompany({ code, name, note: createForm.note.trim() })
     createVisible.value = false
-    notifySuccess('公司已创建')
+    notifySuccess('公司已创建，请切换到该公司并先创建主区域')
     await load()
   } catch (error) {
     notifyError(error)
@@ -242,6 +242,12 @@ onMounted(load)
         <el-table-column prop="code" label="代号" width="140">
           <template #default="scope"><code class="company-code">{{ scope.row.code }}</code></template>
         </el-table-column>
+        <el-table-column label="主区域" width="140">
+          <template #default="scope">
+            <el-tag v-if="scope.row.primary_region" size="small" type="success" effect="plain">{{ scope.row.primary_region.name }}</el-tag>
+            <el-tag v-else size="small" type="danger" effect="plain">未绑定</el-tag>
+          </template>
+        </el-table-column>
         <el-table-column prop="user_count" label="用户数" width="100" align="right">
           <template #default="scope">{{ scope.row.user_count }}</template>
         </el-table-column>
@@ -263,15 +269,15 @@ onMounted(load)
               <el-button v-if="scope.row.is_anchor" link type="primary" :icon="Edit" @click="openBusinessProfile(scope.row)">业务档案</el-button>
               <el-button link type="primary" :icon="Edit" @click="openEdit(scope.row)">编辑</el-button>
               <el-tooltip
-                :disabled="scope.row.is_default || Boolean(scope.row.business_profile)"
-                :content="scope.row.is_default ? '已经是默认公司' : '业务处理规则尚未确定，暂不能设为默认公司'"
+                :disabled="scope.row.is_default || (Boolean(scope.row.primary_region) && Boolean(scope.row.business_profile))"
+                :content="scope.row.is_default ? '已经是默认公司' : !scope.row.primary_region ? '公司尚未绑定主区域' : '业务处理规则尚未确定，暂不能设为默认公司'"
                 placement="top"
               >
                 <span>
                   <el-button
                     link
                     type="primary"
-                    :disabled="scope.row.is_default || scope.row.status !== 'active' || !scope.row.business_profile"
+                    :disabled="scope.row.is_default || scope.row.status !== 'active' || !scope.row.business_profile || !scope.row.primary_region"
                     @click="setDefault(scope.row)"
                   >设为默认</el-button>
                 </span>
@@ -316,6 +322,7 @@ onMounted(load)
 
       <p class="company-hint">
         <strong>默认</strong>：新注册的账号自动归到这家公司；业务规则待定的公司暂不能设为默认。<br />
+        <strong>主区域</strong>：每家公司必须先创建并指定一个主区域；区域可分别启用订单计算和批量活动。<br />
         <strong>有业务数据的公司不能停用或删除</strong>：那样会让已有的库存、任务失去归属。
         把数据清空（或迁到别家）后即可操作。<br />
         淼龙的订单与活动业务结构由业务档案决定；其他公司的档案入口保持关闭，相关处理需待规则确定后启用。
