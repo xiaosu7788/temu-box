@@ -169,8 +169,8 @@ onMounted(load)
           <span v-if="tool.has_config" class="tool-card__badge" :class="{ custom: tool.config_customized }">
             {{ tool.config_customized ? `已自定义 v${tool.config_version}` : '默认参数' }}
           </span>
-          <span v-else class="tool-card__badge">无参数</span>
-          <span class="tool-card__action">{{ tool.has_config ? '配置参数 →' : '查看 →' }}</span>
+          <span v-else class="tool-card__badge">{{ tool.has_runtime_settings ? '全局设置' : '无参数' }}</span>
+          <span class="tool-card__action">{{ tool.has_config || tool.has_runtime_settings ? '配置参数 →' : '查看 →' }}</span>
         </span>
       </article>
       <el-empty v-if="!loading && !filtered.length" description="没有匹配的工具" />

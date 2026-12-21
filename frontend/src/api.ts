@@ -59,6 +59,10 @@ export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : '请求失败'
 }
 
+export function isUnauthorizedError(error: unknown): boolean {
+  return axios.isAxiosError(error) && error.response?.status === 401
+}
+
 export async function getMe() {
   const { data } = await http.get<User>('/auth/me')
   return data
@@ -169,6 +173,14 @@ export interface ImageJob {
   assets_cleaned?: boolean
   outputs: Array<{ request_index: number; status: 'pending' | 'succeeded' | 'failed' | 'cancelled'; asset_id: string | null; error_message: string | null; prompt?: string }>
   assets: ImageJobAsset[]
+  preview_images?: Array<{
+    request_index: number
+    url: string
+    mime: string
+    width: number | null
+    height: number | null
+    updated_at: string | null
+  }>
   batch_jobs?: ImageJob[]
   logical_model_id?: string | null
   owner_id?: number
@@ -197,7 +209,7 @@ export interface ImageStudioDefaults {
 
 export interface ImageUsage {
   daily_used: number
-  daily_limit: number
+  daily_limit: number | null
   active_jobs: number
   active_limit: number
   storage_bytes: number
@@ -379,6 +391,545 @@ export async function controlImageBatch(id: string, action: 'pause' | 'resume' |
   return data.batch
 }
 
+export interface EcomTemplate {
+  id: string
+  name: string
+  groups: Array<'hero' | 'detail' | 'marketing'>
+  keywords: string[]
+  trigger_phrases: string[]
+  variants: Array<{ key: string; description: string }>
+  supports_image_reference: boolean
+  version: string
+}
+
+export interface EcomSlotCopy {
+  headline?: string
+  subtitle?: string
+  selling_points?: string[]
+  usage_steps?: string
+  cta?: string
+  price?: string
+  dimensions?: string
+  labels?: string[]
+}
+
+export interface EcomPackageSlot {
+  slot_key: string
+  section: 'hero' | 'detail' | 'marketing'
+  title: string
+  template_id: string
+  template_name: string
+  variant: string
+  size: string
+  candidate_count: number
+  enabled?: boolean
+  use_reference?: boolean
+  copy?: EcomSlotCopy
+}
+
+export interface EcomPackage {
+  key: string
+  name: string
+  description: string
+  slots: EcomPackageSlot[]
+}
+
+export interface EcomPlatformRule {
+  hero_size: string
+  detail_size: string
+  safe_margin_pct: number
+  whitespace_pct: number
+  reserved_canvas: number[]
+  reserved_zones: EcomReservedZone[]
+}
+
+export interface EcomReservedZone {
+  id: string
+  name: string
+  section: 'all' | 'hero' | 'detail' | 'marketing'
+  position: string
+  x: number
+  y: number
+  width: number
+  height: number
+  kind: string
+}
+
+export interface EcomStylePreset {
+  id: string
+  name: string
+  style_lock: {
+    visual_direction: string
+    palette: string[]
+    color_temperature: string
+    lighting: string
+    background: string
+    typography: string
+    layout_system: string
+    icon_system: string
+    product_presentation: string
+    camera: string
+    negative: string
+  }
+  created_at: string | null
+  updated_at: string | null
+}
+
+export interface EcomProductArchive {
+  id: string
+  name: string
+  platform: string
+  category: string
+  copy_language: string
+  product: Record<string, unknown>
+  references: string[]
+  created_at: string | null
+  updated_at: string | null
+}
+
+export interface ImageBrandAsset {
+  id: string
+  kind: 'logo' | 'font' | 'icon'
+  name: string
+  filename: string
+  mime: string
+  bytes: number
+  metadata: Record<string, unknown>
+  url: string
+  created_at: string | null
+}
+
+export interface EcomLibraries {
+  styles: EcomStylePreset[]
+  products: EcomProductArchive[]
+}
+
+export interface EcomCatalog {
+  templates: EcomTemplate[]
+  packages: EcomPackage[]
+  default_package_key: string
+  default_candidate_count: number
+  default_style_lock: {
+    visual_direction: string
+    palette: string[]
+    color_temperature: string
+    lighting: string
+    background: string
+    typography: string
+    layout_system: string
+    icon_system: string
+    product_presentation: string
+    camera: string
+    negative: string
+  }
+  platforms: string[]
+  platform_rules: Record<string, EcomPlatformRule>
+  copy_languages: Array<{ key: 'auto' | 'en' | 'zh' | 'none'; label: string }>
+  conversion_drivers: Array<{ key: 'auto' | 'visual' | 'pain' | 'emotion'; label: string }>
+  section_labels: Record<string, string>
+  assistant: {
+    configured: boolean
+    reason: string
+    model: string
+  }
+  quality_learning?: {
+    min_runs: number
+    templates: Record<string, EcomQualityLearningItem>
+    models: Record<string, EcomQualityLearningItem>
+  }
+}
+
+export interface EcomQualityLearningItem {
+  quality_score: number | null
+  learning_status: 'insufficient' | 'recommended' | 'stable' | 'watch'
+  qa_checked: number
+  qa_avg_score: number | null
+}
+
+export interface EcomAssistSuggestion {
+  mode: 'analyze' | 'plan'
+  product: {
+    name: string
+    description: string
+    material: string
+    selling_points: string[]
+    brand_colors: string[]
+    dimensions: string
+    headline: string
+    subtitle: string
+    cta: string
+    price: string
+    usage_steps: string
+    copy_language?: 'en' | 'zh' | 'none'
+  }
+  style_lock: {
+    visual_direction: string
+    palette: string[]
+    color_temperature: string
+    lighting: string
+    background: string
+    typography: string
+    layout_system: string
+    icon_system: string
+    product_presentation: string
+    camera: string
+    negative: string
+  }
+  reason: string
+  conversion_driver?: 'visual' | 'pain' | 'emotion'
+  conversion_driver_source?: 'manual' | 'auto' | 'analyze'
+  conversion_driver_reason?: string
+  reference_views?: string[]
+  package_key?: string
+  title?: string
+  slots?: EcomPackageSlot[]
+}
+
+export interface EcomAdminTemplate {
+  id: string
+  name: string
+  groups: Array<'hero' | 'detail' | 'marketing'>
+  enabled: boolean
+  custom: boolean
+  overridden: boolean
+  keywords: string[]
+  trigger_phrases: string[]
+  prompt_template: Record<string, string>
+  defaults: Record<string, string>
+  variants: Record<string, { description: string; overrides: Record<string, string> }>
+  category_tips: Record<string, string>
+  examples: string[]
+  anti_ai_tips: string
+  supports_image_reference: boolean
+  version: string
+}
+
+export interface EcomAdminPackageSlot {
+  slot_key: string
+  section: 'hero' | 'detail' | 'marketing'
+  title: string
+  template_id: string
+  template_name?: string
+  variant: string
+  size: string
+}
+
+export interface EcomAdminPackage {
+  key: string
+  name: string
+  description: string
+  enabled: boolean
+  builtin: boolean
+  slots: EcomAdminPackageSlot[]
+}
+
+export interface AdminEcomSettings {
+  default_package_key: string
+  default_candidate_count: number
+  analysis_channel_id: string
+  analysis_model: string
+  analysis_path: string
+  qa_enabled: boolean
+  disabled_template_ids: string[]
+  disabled_package_keys: string[]
+  custom_packages: Array<{
+    key: string
+    name: string
+    description: string
+    slots: EcomAdminPackageSlot[]
+  }>
+  platform_rules: Record<string, EcomPlatformRule>
+  assistant: {
+    configured: boolean
+    reason: string
+    model: string
+  }
+  templates: EcomAdminTemplate[]
+  packages: EcomAdminPackage[]
+  channels: Array<{
+    id: string
+    name: string
+    provider: string
+    protocol: string
+    enabled: boolean
+    models: string[]
+    has_api_key: boolean
+  }>
+}
+
+export interface AdminEcomStatistics {
+  summary: {
+    projects: number
+    slots: number
+    generated_slots: number
+    explicit_selections: number
+    generated_images: number
+    runs: number
+    qa_checked: number
+    qa_passed: number
+    qa_warning: number
+    qa_failed: number
+    qa_avg_score: number | null
+    qa_pass_rate: number
+    identity_checked: number
+    identity_failed: number
+    vision_checked: number
+    issue_distribution: Array<{ code: string; count: number }>
+  }
+  templates: Array<{
+    template_id: string
+    template_name: string
+    runs: number
+    succeeded: number
+    images: number
+    generated_slots: number
+    explicit_selections: number
+    retries: number
+    success_rate: number
+    retry_rate: number
+    selection_rate: number
+    qa_checked: number
+    qa_passed: number
+    qa_warning: number
+    qa_failed: number
+    qa_avg_score: number | null
+    qa_pass_rate: number
+    qa_failure_rate: number
+    identity_checked: number
+    identity_failed: number
+    quality_score: number | null
+    learning_status: 'insufficient' | 'recommended' | 'stable' | 'watch'
+  }>
+  models: Array<{
+    model_id: string
+    runs: number
+    succeeded: number
+    images: number
+    success_rate: number
+    avg_duration_seconds: number | null
+    qa_checked: number
+    qa_passed: number
+    qa_warning: number
+    qa_failed: number
+    qa_avg_score: number | null
+    qa_pass_rate: number
+    qa_failure_rate: number
+    identity_checked: number
+    identity_failed: number
+    selection_rate: number
+    quality_score: number | null
+    learning_status: 'insufficient' | 'recommended' | 'stable' | 'watch'
+  }>
+  candidate_usage: Array<{
+    position: number
+    selected: number
+    explicit_selections: number
+    share: number
+  }>
+  quality_learning: {
+    min_runs: number
+    templates: Record<string, EcomQualityLearningItem>
+    models: Record<string, EcomQualityLearningItem>
+  }
+}
+
+export interface ChannelCapabilityRow {
+  channel_id: string
+  channel_name: string
+  channel_enabled: boolean
+  health_status: string
+  provider: string
+  protocol: string
+  api_format: string
+  model: string
+  route_protocol: string | null
+  logical_models: string[]
+  supports_reference_image: boolean
+  supports_mask: boolean
+  max_images_per_job: number
+  sizes: string[]
+  qualities: string[]
+  output_formats: string[]
+  stream_previews: boolean
+  stream_previews_mode: 'enabled' | 'auto' | 'disabled'
+  supports_async_query: boolean
+}
+
+export interface EcomProjectSlot extends EcomPackageSlot {
+  id: string
+  order_index: number
+  template_version: string
+  compiled_prompt?: string
+  negative_prompt?: string
+  render_spec?: Record<string, unknown>
+  quality?: {
+    status: 'checking' | 'passed' | 'warning' | 'failed' | 'skipped'
+    score: number | null
+    mode: 'local' | 'local+vision' | 'local+identity' | 'local+vision+identity'
+    summary: string
+    issues: Array<{
+      asset_id?: string
+      request_index?: number
+      code: string
+      severity: 'warning' | 'error'
+      message: string
+    }>
+    assets?: Array<{
+      asset_id: string
+      request_index: number
+      status: 'passed' | 'warning' | 'failed'
+      score: number
+      summary: string
+      issues: Array<{ code: string; severity: 'warning' | 'error'; message: string }>
+      identity?: {
+        status: 'passed' | 'failed' | 'uncertain' | 'unverified'
+        verdict: 'same' | 'different' | 'uncertain'
+        confidence: number
+        summary: string
+        differences: string[]
+      } | null
+    }>
+    identity_status?: 'passed' | 'failed' | 'uncertain' | 'unverified'
+    identity_note?: string
+    vision_note?: string
+    checked_at: string
+  } | null
+  status: string
+  job_id: string | null
+  selected_asset_id: string | null
+  assets: ImageJobAsset[]
+  preview_images?: ImageJob['preview_images']
+  error_message: string | null
+}
+
+export interface EcomProject {
+  id: string
+  owner_id: number
+  title: string
+  platform: string
+  category: string
+  product_name: string
+  product: Record<string, unknown>
+  style_lock: Record<string, unknown>
+  style_lock_hash: string
+  package_key: string
+  params: Record<string, unknown>
+  status: string
+  batch_id: string | null
+  batch_status: string | null
+  last_error: string | null
+  slot_total: number
+  slot_completed: number
+  slot_failed: number
+  slots: EcomProjectSlot[]
+  created_at: string | null
+  updated_at: string | null
+}
+
+export async function getEcommerceCatalog() {
+  const { data } = await http.get<EcomCatalog>('/image/ecom/catalog')
+  return data
+}
+
+export async function getEcommerceLibraries() {
+  const { data } = await http.get<EcomLibraries>('/image/ecom/libraries')
+  return data
+}
+
+export async function getImageBrandAssets(kind = '') {
+  const { data } = await http.get<{ items: ImageBrandAsset[] }>('/image/brand-assets', { params: { kind } })
+  return data.items
+}
+
+export async function uploadImageBrandAsset(kind: ImageBrandAsset['kind'], name: string, file: File) {
+  const form = new FormData()
+  form.append('kind', kind)
+  form.append('name', name)
+  form.append('file', file)
+  const { data } = await uploadHttp.post<{ asset: ImageBrandAsset }>('/image/brand-assets', form)
+  return data.asset
+}
+
+export async function renameImageBrandAsset(id: string, name: string) {
+  const { data } = await http.put<{ asset: ImageBrandAsset }>(`/image/brand-assets/${encodeURIComponent(id)}`, { name })
+  return data.asset
+}
+
+export async function deleteImageBrandAsset(id: string) {
+  await http.delete(`/image/brand-assets/${encodeURIComponent(id)}`)
+}
+
+export async function saveEcommerceStylePreset(payload: Record<string, unknown>, presetId = '') {
+  const path = presetId ? `/image/ecom/style-presets/${encodeURIComponent(presetId)}` : '/image/ecom/style-presets'
+  const { data } = await http.request<{ preset: EcomStylePreset }>({ url: path, method: presetId ? 'put' : 'post', data: payload })
+  return data.preset
+}
+
+export async function deleteEcommerceStylePreset(presetId: string) {
+  await http.delete(`/image/ecom/style-presets/${encodeURIComponent(presetId)}`)
+}
+
+export async function saveEcommerceProductArchive(payload: Record<string, unknown>, archiveId = '') {
+  const path = archiveId ? `/image/ecom/product-archives/${encodeURIComponent(archiveId)}` : '/image/ecom/product-archives'
+  const { data } = await http.request<{ archive: EcomProductArchive }>({ url: path, method: archiveId ? 'put' : 'post', data: payload })
+  return data.archive
+}
+
+export async function deleteEcommerceProductArchive(archiveId: string) {
+  await http.delete(`/image/ecom/product-archives/${encodeURIComponent(archiveId)}`)
+}
+
+export async function previewEcommerceProject(payload: Record<string, unknown>) {
+  const { data } = await http.post<{
+    plan: {
+      title: string
+      conversion_driver: 'visual' | 'pain' | 'emotion'
+      shot_sequence: { categories: string[]; framing: string[]; warnings?: string[] }
+      slots: Array<EcomProjectSlot & { order_index: number; planning?: { category?: string; framing?: string } }>
+    }
+  }>('/image/ecom/plan/preview', payload)
+  return data.plan
+}
+
+export async function assistEcommerceProject(payload: Record<string, unknown>) {
+  const { data } = await http.post<{ suggestion: EcomAssistSuggestion }>('/image/ecom/assist', payload, { timeout: 120 * 1000 })
+  return data.suggestion
+}
+
+export async function getEcommerceProjects(limit = 30) {
+  const { data } = await http.get<{ items: EcomProject[] }>('/image/ecom/projects', { params: { limit } })
+  return data.items
+}
+
+export async function getEcommerceProject(id: string) {
+  const { data } = await http.get<{ project: EcomProject }>(`/image/ecom/projects/${encodeURIComponent(id)}`)
+  return data.project
+}
+
+export async function createEcommerceProject(payload: Record<string, unknown>, idempotencyKey: string) {
+  const { data } = await http.post<{ project: EcomProject }>('/image/ecom/projects', payload, { headers: { 'Idempotency-Key': idempotencyKey } })
+  return data.project
+}
+
+export async function retryEcommerceSlot(projectId: string, slotId: string) {
+  const { data } = await http.post<{ project: EcomProject }>(`/image/ecom/projects/${encodeURIComponent(projectId)}/slots/${encodeURIComponent(slotId)}/retry`)
+  return data.project
+}
+
+export async function selectEcommerceSlotAsset(projectId: string, slotId: string, assetId: string) {
+  const { data } = await http.patch<{ project: EcomProject }>(`/image/ecom/projects/${encodeURIComponent(projectId)}/slots/${encodeURIComponent(slotId)}/select`, { asset_id: assetId })
+  return data.project
+}
+
+export async function controlEcommerceProject(projectId: string, action: 'pause' | 'resume' | 'cancel') {
+  const { data } = await http.post<{ project: EcomProject }>(`/image/ecom/projects/${encodeURIComponent(projectId)}/control`, { action })
+  return data.project
+}
+
+export async function deleteEcommerceProject(projectId: string) {
+  await http.delete(`/image/ecom/projects/${encodeURIComponent(projectId)}`)
+}
+
 export async function cancelImageJob(id: string) {
   const { data } = await http.post<{ job: ImageJob }>(`/image-jobs/${encodeURIComponent(id)}/cancel`)
   return data.job
@@ -413,6 +964,41 @@ export async function updateAdminImageBasicSettings(payload: ImageStudioDefaults
   return data
 }
 
+export async function getAdminEcommerceSettings() {
+  const { data } = await http.get<AdminEcomSettings>('/admin/image/ecom/settings')
+  return data
+}
+
+export async function updateAdminEcommerceSettings(payload: AdminEcomSettings) {
+  const { data } = await http.put<AdminEcomSettings>('/admin/image/ecom/settings', payload)
+  return data
+}
+
+export async function getAdminEcommerceStatistics() {
+  const { data } = await http.get<AdminEcomStatistics>('/admin/image/ecom/statistics')
+  return data
+}
+
+export async function createAdminEcommerceTemplate(payload: Record<string, unknown>) {
+  const { data } = await http.post<AdminEcomSettings>('/admin/image/ecom/templates', payload)
+  return data
+}
+
+export async function updateAdminEcommerceTemplate(templateId: string, payload: Record<string, unknown>) {
+  const { data } = await http.put<AdminEcomSettings>(
+    `/admin/image/ecom/templates/${encodeURIComponent(templateId)}`,
+    payload,
+  )
+  return data
+}
+
+export async function deleteAdminEcommerceTemplate(templateId: string) {
+  const { data } = await http.delete<AdminEcomSettings>(
+    `/admin/image/ecom/templates/${encodeURIComponent(templateId)}`,
+  )
+  return data
+}
+
 export interface ImagePointsOverview {
   rule: { enabled: boolean; default_base_points: number; quality_multipliers: Record<'auto' | 'low' | 'medium' | 'high', number>; updated_by: number | null; updated_at: string | null }
   total_balance: number
@@ -437,6 +1023,11 @@ export async function grantAdminImagePoints(payload: { owner_id: number; amount:
 
 export async function getAdminImageLogicalModels() {
   const { data } = await http.get<{ items: ImageLogicalModel[] }>('/admin/image/logical-models')
+  return data.items
+}
+
+export async function getAdminImageCapabilityMatrix() {
+  const { data } = await http.get<{ items: ChannelCapabilityRow[] }>('/admin/image/capability-matrix')
   return data.items
 }
 
@@ -2005,6 +2596,7 @@ export interface ToolCard {
   category: string
   icon: string
   has_config: boolean
+  has_runtime_settings?: boolean
   path: string
   /** 该工具需要的权限 key（如 tool_eu_pricing）；没有就不显示卡片 */
   module?: string
@@ -2067,6 +2659,97 @@ export async function getToolDetail(code: string) {
 
 export async function calcEuPricing(weight: number) {
   const { data } = await http.get<EuPricingResult>('/tools/eu-pricing/calc', { params: { weight } })
+  return data
+}
+
+export interface PdfToolDownload {
+  blob: Blob
+  filename: string
+}
+
+function filenameFromDisposition(disposition: string | undefined, fallback: string) {
+  const encoded = disposition?.match(/filename\*=UTF-8''([^;]+)/i)?.[1]?.trim()
+  if (encoded) {
+    try {
+      return decodeURIComponent(encoded)
+    } catch {
+      return fallback
+    }
+  }
+  return disposition?.match(/filename="([^"]+)"/i)?.[1] || fallback
+}
+
+async function postPdfToolForm(path: string, form: FormData, fallbackFilename: string): Promise<PdfToolDownload> {
+  try {
+    const response = await uploadHttp.post<Blob>(path, form, { responseType: 'blob' })
+    return {
+      blob: response.data,
+      filename: filenameFromDisposition(response.headers['content-disposition'], fallbackFilename),
+    }
+  } catch (error) {
+    if (axios.isAxiosError(error) && error.response?.data instanceof Blob) {
+      const text = await error.response.data.text()
+      let detail: unknown = text
+      try {
+        detail = (JSON.parse(text) as { detail?: unknown }).detail ?? text
+      } catch {
+        detail = text
+      }
+      const message = typeof detail === 'string'
+        ? detail
+        : detail && typeof detail === 'object' && 'message' in detail
+          ? String(detail.message)
+          : ''
+      if (message) throw new Error(message)
+    }
+    throw error
+  }
+}
+
+export function convertPdfToWord(file: File) {
+  const form = new FormData()
+  form.append('file', file)
+  return postPdfToolForm('/tools/pdf-tools/pdf-to-word', form, 'converted.docx')
+}
+
+export function convertWordToPdf(file: File) {
+  const form = new FormData()
+  form.append('file', file)
+  return postPdfToolForm('/tools/pdf-tools/word-to-pdf', form, 'converted.pdf')
+}
+
+export function convertImagesToPdf(files: File[]) {
+  const form = new FormData()
+  files.forEach((file) => form.append('files', file))
+  return postPdfToolForm('/tools/pdf-tools/images-to-pdf', form, 'images.pdf')
+}
+
+export type PdfToolSettings = Pick<
+  SystemSettings,
+  | 'pdf_upload_limit_mb'
+  | 'pdf_output_limit_mb'
+  | 'pdf_max_pages'
+  | 'pdf_max_images'
+  | 'pdf_max_image_pixels_millions'
+  | 'pdf_max_total_image_pixels_millions'
+  | 'pdf_max_docx_uncompressed_mb'
+  | 'pdf_word_timeout_seconds'
+  | 'pdf_image_dpi'
+  | 'pdf_conversion_workers'
+>
+
+export async function getPdfToolSettings() {
+  const { data } = await http.get<PdfToolSettings>('/tools/pdf-tools/settings')
+  return data
+}
+
+export async function getAdminPdfToolSettings() {
+  const { data } = await http.get<PdfToolSettings>('/admin/tools/pdf-tools/settings')
+  return data
+}
+
+export async function saveAdminPdfToolSettings(settings: PdfToolSettings) {
+  const { data } = await http.put<PdfToolSettings>('/admin/tools/pdf-tools/settings', settings)
   return data
 }
 

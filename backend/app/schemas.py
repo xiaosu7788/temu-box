@@ -267,6 +267,32 @@ class SystemSettingsPayload(BaseModel):
     kefu_action_retention_days: int = Field(ge=7, le=3650)
     # 界面显示：用户端顶栏是否显示账号所属公司
     show_company_badge: bool = True
+    # PDF 工具运行限制。转换并发是每个后端进程的上限。
+    pdf_upload_limit_mb: int = Field(ge=1, le=200)
+    pdf_output_limit_mb: int = Field(ge=1, le=400)
+    pdf_max_pages: int = Field(ge=1, le=1000)
+    pdf_max_images: int = Field(ge=1, le=100)
+    pdf_max_image_pixels_millions: int = Field(ge=1, le=200)
+    pdf_max_total_image_pixels_millions: int = Field(ge=1, le=500)
+    pdf_max_docx_uncompressed_mb: int = Field(ge=1, le=2000)
+    pdf_word_timeout_seconds: int = Field(ge=10, le=600)
+    pdf_image_dpi: int = Field(ge=72, le=600)
+    pdf_conversion_workers: int = Field(ge=1, le=4)
+
+
+class PdfToolSettingsPayload(BaseModel):
+    """PDF 工具共享服务参数。"""
+
+    pdf_upload_limit_mb: int = Field(ge=1, le=200)
+    pdf_output_limit_mb: int = Field(ge=1, le=400)
+    pdf_max_pages: int = Field(ge=1, le=1000)
+    pdf_max_images: int = Field(ge=1, le=100)
+    pdf_max_image_pixels_millions: int = Field(ge=1, le=200)
+    pdf_max_total_image_pixels_millions: int = Field(ge=1, le=500)
+    pdf_max_docx_uncompressed_mb: int = Field(ge=1, le=2000)
+    pdf_word_timeout_seconds: int = Field(ge=10, le=600)
+    pdf_image_dpi: int = Field(ge=72, le=600)
+    pdf_conversion_workers: int = Field(ge=1, le=4)
 
 class RegionCreateRequest(BaseModel):
     code: str = Field(min_length=2, max_length=16)

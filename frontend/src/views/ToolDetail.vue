@@ -2,8 +2,7 @@
 /**
  * 工具详情页：按 `:code` 渲染对应工具主体。
  *
- * 目前只有泛欧定价计算器；以后加工具在这里登记一行即可，
- * 不需要为每个工具单独加路由。
+ * 工具主体按 code 登记在这里，详情页共用同一条路由。
  */
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -13,6 +12,7 @@ import type { ToolCard } from '../api'
 import { notifyError } from '../feedback'
 import { hasModule } from '../permissions'
 import EuPricingCalculator from '../components/tools/EuPricingCalculator.vue'
+import PdfTools from '../components/tools/PdfTools.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -25,6 +25,7 @@ const code = computed(() => String(route.params.code || ''))
 /** 工具 code → 主体组件。加新工具只改这里。 */
 const BODIES: Record<string, unknown> = {
   'eu-pricing': EuPricingCalculator,
+  'pdf-tools': PdfTools,
 }
 const body = computed(() => BODIES[code.value] || null)
 /** 工具级细分权限：没开通就不渲染主体 */
@@ -57,7 +58,7 @@ onMounted(load)
         <h2>{{ tool?.name || '工具' }}</h2>
         <p>{{ tool?.desc }}</p>
       </div>
-      <span v-if="meta" class="tool-detail__meta">
+      <span v-if="tool?.has_config && meta" class="tool-detail__meta">
         {{ meta.customized ? `参数已自定义（v${meta.version}）` : '使用默认参数' }}
       </span>
     </div>

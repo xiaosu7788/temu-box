@@ -1,0 +1,46 @@
+{
+  "id": "size-spec",
+  "name": "尺寸规格图",
+  "keywords": ["尺寸", "规格", "尺寸图", "规格图", "dimension", "size chart", "产品规格", "尺码"],
+  "trigger_phrases": ["尺寸图", "规格图", "尺寸标注", "产品规格", "dimension chart", "size spec"],
+  "prompt_template": {
+    "type": "product dimension and specification infographic",
+    "subject": "{product_description}",
+    "view": "clean front or side orthographic-style product view, full product visible and centered, product occupies 38% of the frame",
+    "measurement_layout": "thin dimension lines with clear arrowheads and extension ticks marking the height, width and depth positions around the product; keep a calm bottom 20% reserved for fixed measurement and specification labels",
+    "dimensions": "{size_annotations}",
+    "specs": "{feature_list}",
+    "background": "clean light neutral #F7F4EF studio background",
+    "quality": "professional e-commerce technical infographic photography"
+  },
+  "defaults": {
+    "background": "clean light neutral #F7F4EF studio background"
+  },
+  "variants": {
+    "technical": {
+      "description": "技术规格风格",
+      "overrides": {
+        "measurement_layout": "precise thin technical dimension lines, arrowheads and extension ticks marking height, width and depth; clean aligned spec grid in the bottom 20%"
+      }
+    },
+    "premium-editorial": {
+      "description": "高端简洁规格",
+      "overrides": {
+        "background": "soft warm off-white editorial studio background",
+        "measurement_layout": "elegant thin dimension lines with arrowheads and minimal ticks around the product, restrained bottom 20% for measurement labels"
+      }
+    }
+  },
+  "category_tips": {
+    "beauty": "height, diameter, net weight, material and usage amount",
+    "electronics": "length, width, height, weight, material and key specifications",
+    "food": "net weight, serving size, package dimensions and ingredients",
+    "fashion": "garment length, bust/waist measurements and fabric composition"
+  },
+  "examples": [
+    "Size and specification infographic on #F7F4EF. Center the exact product in a clean side view, product occupies 40%, thin dimension lines with arrowheads marking confirmed height and width, clean bottom spec labels for confirmed weight and material",
+    "Product dimension chart. Exact product centered in clean front/side view, precise measurement lines and ticks, fixed bottom row for confirmed specifications and measurements, generous whitespace"
+  ],
+  "anti_ai_tips": "Only show confirmed measurement values. Never invent dimensions, weight, material grades or certifications.",
+  "supports_image_reference": true
+}

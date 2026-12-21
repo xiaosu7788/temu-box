@@ -457,6 +457,11 @@ onMounted(load)
 .eu-price-sheet__actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 .eu-copy-color { width: 112px; }
 .eu-price-strip { display: flex; gap: 8px; overflow-x: auto; overflow-y: hidden; padding: 2px 1px 10px; scroll-snap-type: x proximity; overscroll-behavior-inline: contain; }
+.eu-price-strip, .eu-table-wrap { scrollbar-width: thin; -ms-overflow-style: auto; scrollbar-color: #aeb7c5 #eef1f5; }
+.eu-price-strip::-webkit-scrollbar, .eu-table-wrap::-webkit-scrollbar { display: block; width: 8px; height: 8px; }
+.eu-price-strip::-webkit-scrollbar-track, .eu-table-wrap::-webkit-scrollbar-track { background: #eef1f5; border-radius: 999px; }
+.eu-price-strip::-webkit-scrollbar-thumb, .eu-table-wrap::-webkit-scrollbar-thumb { background: #aeb7c5; border: 2px solid #eef1f5; border-radius: 999px; }
+.eu-price-strip::-webkit-scrollbar-thumb:hover, .eu-table-wrap::-webkit-scrollbar-thumb:hover { background: #7f8b9d; }
 .eu-price-card { flex: 0 0 148px; min-width: 148px; min-height: 116px; display: flex; flex-direction: column; align-items: center; gap: 7px; padding: 11px 10px; border: 1px solid var(--border); border-radius: 8px; background: #fff; scroll-snap-align: start; }
 .eu-price-card:first-child { background: #f7f9fc; }
 .eu-price-card.is-search-target { border-color: var(--primary); box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 16%, transparent); transition: border-color 160ms ease, box-shadow 160ms ease; }

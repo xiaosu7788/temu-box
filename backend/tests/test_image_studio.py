@@ -1,4 +1,5 @@
 import base64
+import io
 import json
 import time
 import uuid
@@ -6,7 +7,7 @@ from datetime import timedelta
 
 import pytest
 
-from app.database import ImageChannel, ImageJob, ImageJobAttempt, ImageJobBatch, ImageJobOutput, SessionLocal, create_user
+from app.database import ImageChannel, ImageJob, ImageJobAttempt, ImageJobBatch, ImageJobOutput, ImageLogicalModel, SessionLocal, create_user
 from app.services.auth import hash_password
 from app.services import image_queue, image_studio
 
@@ -1457,6 +1458,8 @@ def test_async_image_submission_polls_without_creating_another_attempt(monkeypat
             assert method == "GET"
             assert target == "/v1/tasks/upstream-task-1"
             assert headers["Accept"] == "application/json"
+            assert headers["User-Agent"] == image_studio.UPSTREAM_USER_AGENT
+            assert headers["Accept-Language"] == image_studio.UPSTREAM_ACCEPT_LANGUAGE
 
         def getresponse(self):
             return FakeResponse(responses.pop(0))
@@ -1580,6 +1583,8 @@ def test_async_poll_keeps_partial_image_when_upstream_fails(monkeypatch):
 
         def request(self, _method, _target, headers):
             assert headers["Accept"] == "application/json"
+            assert headers["User-Agent"] == image_studio.UPSTREAM_USER_AGENT
+            assert headers["Accept-Language"] == image_studio.UPSTREAM_ACCEPT_LANGUAGE
             pass
 
         def getresponse(self):
@@ -1605,3 +1610,236 @@ def test_async_poll_keeps_partial_image_when_upstream_fails(monkeypatch):
     assert result["message"] == "第二张生成失败"
     assert result["outputs"][0] == ("image/png", image_bytes)
     assert result["outputs"][1] is None
+
+
+def test_openai_image_stream_emits_partial_frame_and_returns_final_image(monkeypatch):
+    partial = image_studio._fake_png(96, 96, "partial", 1)
+    final = image_studio._fake_png(128, 128, "final", 2)
+    events = [
+        b"event: image_generation.partial_image\n",
+        (
+            "data: "
+            + json.dumps({
+                "type": "image_generation.partial_image",
+                "b64_json": base64.b64encode(partial).decode("ascii"),
+                "partial_image_index": 1,
+            })
+            + "\n\n"
+        ).encode(),
+        b"event: image_generation.completed\n",
+        (
+            "data: "
+            + json.dumps({
+                "type": "image_generation.completed",
+                "b64_json": base64.b64encode(final).decode("ascii"),
+            })
+            + "\n\n"
+        ).encode(),
+        b"data: [DONE]\n\n",
+    ]
+    seen_partials = []
+    response = io.BytesIO(b"".join(events))
+    outputs = image_studio._read_openai_image_stream(
+        response,
+        1,
+        lambda index, partial_index, mime, content: seen_partials.append(
+            (index, partial_index, mime, content)
+        ),
+    )
+    assert seen_partials == [(0, 1, "image/png", partial)]
+    assert outputs == [("image/png", final)]
+
+
+def test_model_route_stream_preview_requests_openai_stream(monkeypatch):
+    final = image_studio._fake_png(64, 64, "stream final", 3)
+
+    class FakeResponse(io.BytesIO):
+        headers = {"Content-Type": "text/event-stream; charset=utf-8"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            body = json.loads(request.data.decode("utf-8"))
+            assert body["stream"] is True
+            assert body["partial_images"] == 2
+            event = (
+                "data: "
+                + json.dumps({
+                    "type": "image_generation.completed",
+                    "b64_json": base64.b64encode(final).decode("ascii"),
+                })
+                + "\n\n"
+            ).encode()
+            return FakeResponse(event)
+
+    monkeypatch.setattr(image_studio.urllib.request, "build_opener", lambda *_handlers: FakeOpener())
+    channel = ImageChannel(
+        base_url="https://images.example.test/v1",
+        model="gpt-image-test",
+    )
+    channel.model_routes_json = json.dumps([{
+        "model": "gpt-image-test",
+        "api_format": "openai",
+        "protocol": "openai",
+        "stream_previews": True,
+    }])
+
+    outputs = image_studio._openai_outputs(
+        channel,
+        {
+            "model": "gpt-image-test",
+            "prompt": "流式预览",
+            "count": 1,
+            "size": "1:1",
+            "quality": "auto",
+            "output_format": "png",
+        },
+        on_partial_image=lambda *_args: None,
+    )
+
+    assert outputs == [("image/png", final)]
+
+
+def test_multi_image_stream_preview_splits_requests_and_maps_every_preview(monkeypatch):
+    partial = image_studio._fake_png(64, 64, "multi partial", 1)
+    final = image_studio._fake_png(64, 64, "multi final", 2)
+    requests_seen = []
+
+    class FakeResponse(io.BytesIO):
+        headers = {"Content-Type": "text/event-stream; charset=utf-8"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            body = json.loads(request.data.decode("utf-8"))
+            requests_seen.append(body)
+            events = (
+                "data: "
+                + json.dumps({
+                    "type": "image_generation.partial_image",
+                    "b64_json": base64.b64encode(partial).decode("ascii"),
+                    "partial_image_index": 0,
+                })
+                + "\n\n"
+                + "data: "
+                + json.dumps({
+                    "type": "image_generation.completed",
+                    "b64_json": base64.b64encode(final).decode("ascii"),
+                })
+                + "\n\n"
+            ).encode()
+            return FakeResponse(events)
+
+    monkeypatch.setattr(image_studio.urllib.request, "build_opener", lambda *_handlers: FakeOpener())
+    channel = ImageChannel(
+        base_url="https://images.example.test/v1",
+        model="gpt-image-multi",
+    )
+    channel.model_routes_json = json.dumps([{
+        "model": "gpt-image-multi",
+        "api_format": "openai",
+        "protocol": "openai",
+        "stream_previews": True,
+    }])
+    previews = []
+
+    outputs = image_studio._openai_outputs(
+        channel,
+        {
+            "model": "gpt-image-multi",
+            "prompt": "四张流式预览",
+            "count": 4,
+            "size": "1:1",
+            "quality": "auto",
+            "output_format": "png",
+        },
+        on_partial_image=lambda index, partial_index, mime, content: previews.append(
+            (index, partial_index, mime, len(content))
+        ),
+    )
+
+    assert len(requests_seen) == 4
+    assert all(item["n"] == 1 and item["stream"] is True for item in requests_seen)
+    assert {item[0] for item in previews} == {0, 1, 2, 3}
+    assert len(outputs) == 4
+    assert all(output == ("image/png", final) for output in outputs)
+
+
+def test_running_job_preview_is_private_and_removed_after_cleanup():
+    owner = create_user(f"preview_owner_{uuid.uuid4().hex[:8]}", hash_password("PreviewOwner12345"), status="approved")
+    other = create_user(f"preview_other_{uuid.uuid4().hex[:8]}", hash_password("PreviewOther12345"), status="approved")
+    job_id = uuid.uuid4().hex
+    image_bytes = image_studio._fake_png(180, 180, "preview", 0)
+    with SessionLocal.begin() as session:
+        session.add(ImageJob(
+            id=job_id,
+            owner_id=owner["id"],
+            prompt="预览测试",
+            provider="openai-compatible",
+            model="preview-model",
+            status="running",
+            requested_images=1,
+            progress=10,
+        ))
+    try:
+        image_studio._store_job_preview(job_id, 0, 1, "image/png", image_bytes)
+        job = image_studio.get_job(job_id, owner["id"])
+        assert job and job["preview_images"]
+        preview = image_studio.get_job_preview_content(job_id, 0, owner["id"])
+        assert preview and preview[0] == "image/webp"
+        assert preview[1].startswith(b"RIFF")
+        assert image_studio.get_job_preview_content(job_id, 0, other["id"]) is None
+
+        image_studio._cleanup_job_previews(job_id)
+        assert image_studio.get_job_preview_content(job_id, 0, owner["id"]) is None
+    finally:
+        image_studio._cleanup_job_previews(job_id)
+        with SessionLocal.begin() as session:
+            row = session.get(ImageJob, job_id)
+            if row:
+                session.delete(row)
+
+
+def test_channel_capability_matrix_includes_stream_and_model_constraints():
+    model = f"stream-capability-{uuid.uuid4().hex[:8]}"
+    channel = image_studio.save_channel({
+        "name": "能力矩阵测试",
+        "provider": "openai-compatible",
+        "protocol": "openai",
+        "base_url": "https://images.example.test/v1",
+        "model": model,
+        "models": [model],
+        "model_routes": [{
+            "model": model,
+            "api_format": "openai",
+            "protocol": "openai",
+            "supports_reference_image": True,
+            "stream_previews": True,
+        }],
+    })
+    try:
+        image_studio.sync_logical_models()
+        row = next(
+            item for item in image_studio.channel_capability_matrix()["items"]
+            if item["channel_id"] == channel["id"] and item["model"] == model
+        )
+        assert row["stream_previews"] is True
+        assert row["stream_previews_mode"] == "enabled"
+        assert row["supports_reference_image"] is True
+        assert row["max_images_per_job"] >= 1
+    finally:
+        image_studio.delete_channel(channel["id"])
+        with SessionLocal.begin() as session:
+            logical = session.get(ImageLogicalModel, model)
+            if logical:
+                session.delete(logical)

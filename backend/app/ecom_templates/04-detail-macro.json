@@ -1,0 +1,54 @@
+{
+  "id": "detail-macro",
+  "name": "细节微距图",
+  "keywords": ["细节图", "微距", "macro", "特写", "close-up", "detail shot", "细节展示", "材质特写"],
+  "trigger_phrases": ["细节图", "微距图", "产品特写", "材质特写", "detail shot", "macro photography"],
+  "prompt_template": {
+    "type": "extreme macro product photography",
+    "subject": "{product_description}",
+    "focus_area": "{focus_area}",
+    "framing": "tight extreme macro crop where the chosen product detail fills 55-65% of the frame; only a small portion of the product is visible; never a full-product view or packshot",
+    "detail": "visible {texture_description}",
+    "lighting": "soft directional side lighting revealing real surface texture, shallow depth of field with soft foreground and background blur",
+    "camera": "dedicated macro lens, close focus",
+    "quality": "ultra macro detail, photorealistic commercial product photography"
+  },
+  "defaults": {
+    "focus_area": "the most distinctive visible material, texture, seam, joint or construction detail of this exact product",
+    "detail": "fine surface grain, seams and real material texture"
+  },
+  "variants": {
+    "texture": {
+      "description": "材质纹理展示",
+      "overrides": {
+        "focus_area": "the most distinctive visible material surface, grain, weave or finish of this exact product"
+      }
+    },
+    "formula": {
+      "description": "配方/内料展示",
+      "overrides": {
+        "focus_area": "the visible formula, liquid, cream or material inside this product",
+        "detail": "real formula consistency, refraction and light reflection"
+      }
+    },
+    "craftsmanship": {
+      "description": "工艺细节展示",
+      "overrides": {
+        "focus_area": "the most distinctive visible seam, joint, edge, hardware or construction detail of this exact product"
+      }
+    }
+  },
+  "category_tips": {
+    "beauty": "show cream formula texture, shimmer particles, light reflection",
+    "electronics": "show port precision, material finish, button detail",
+    "food": "show ingredient texture, cross-section, freshness",
+    "fashion": "show fabric weave, stitching quality, hardware detail",
+    "jewelry": "show gemstone cut, metal finish, clasp detail"
+  },
+  "examples": [
+    "Extreme macro close-up of {product}, tight crop filling 60% of frame on {focus_area}, dedicated macro lens, shallow depth of field, soft directional side light, photorealistic surface texture",
+    "Macro detail of {product}, focus on genuinely visible material joints and surface finish, soft blur foreground and background, premium commercial product photography"
+  ],
+  "anti_ai_tips": "Only magnify details that are genuinely visible in the reference image. Never invent internal components, textures or construction.",
+  "supports_image_reference": true
+}

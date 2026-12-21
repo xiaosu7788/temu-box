@@ -1,6 +1,11 @@
 ﻿param(
     # 后端端口；8089 被本机其它进程占用时可传 -Port 8091
-    [int]$Port = 8089
+    [int]$Port = 8089,
+    # 后台常驻启动；脚本验证健康检查后退出，后端进程继续运行
+    [switch]$Background,
+    # Windows 下 uvicorn 的 WatchFiles reloader 在文件变化后可能直接退出；
+    # 默认关闭，改完代码后重新执行本脚本即可
+    [switch]$Reload
 )
 
 # 本地启动后端（开发用）
@@ -28,6 +33,10 @@ if (Test-Path $envFile) {
 }
 $keyLen = ($env:CREDENTIAL_KEY | Measure-Object -Character).Characters
 Write-Host "配置：CREDENTIAL_KEY 长度=$keyLen（44 表示正常）, bridge=$($env:STORE_BRIDGE_URL)"
+$env:PYTHONUTF8 = '1'
+$env:PYTHONIOENCODING = 'utf-8'
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
+$OutputEncoding = [System.Text.Encoding]::UTF8
 
 # 2. 清理占用端口的旧实例
 for ($i = 0; $i -lt 5; $i++) {
@@ -45,9 +54,54 @@ for ($i = 0; $i -lt 5; $i++) {
 
 # 3. 启动
 New-Item -ItemType Directory -Force -Path (Join-Path $Root 'data\logs') | Out-Null
-Set-Location (Join-Path $Root 'backend')
 # 日志按天分文件：固定文件名会被上一个实例占住，导致新实例启动即失败
 $logFile = Join-Path $Root ("data\logs\dev-backend-" + (Get-Date -Format 'yyyyMMdd') + ".log")
-# --reload-dir app：只监控应用代码。默认监控整个 backend/ 时，
-# 改测试或日志文件也会触发 reload，正在跑的任务会被打断。
-& .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port $Port --reload --reload-dir app *>> $logFile
+# Windows 上 uvicorn 的 --reload 在代码变化后可能直接退出 reloader，
+# 导致后端停止并让前端回落到登录页；这里默认关闭，显式重启更稳定。
+$uvicornArgs = @('-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', "$Port")
+if ($Reload) {
+    $uvicornArgs += @('--reload', '--reload-dir', 'app')
+}
+
+if ($Background) {
+    if ($Reload) {
+        Write-Host "警告：Windows 下启用 --reload 可能在代码变化后退出后端，建议保持默认关闭。" -ForegroundColor Yellow
+    }
+    $shellCommand = Get-Command pwsh.exe -ErrorAction SilentlyContinue
+    if (-not $shellCommand) {
+        $shellCommand = Get-Command powershell.exe -ErrorAction Stop
+    }
+    $childArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Port $Port"
+    if ($Reload) {
+        $childArgs += ' -Reload'
+    }
+    Start-Process -FilePath $shellCommand.Source -ArgumentList $childArgs -WorkingDirectory $Root -WindowStyle Hidden | Out-Null
+
+    $healthUrl = "http://127.0.0.1:$Port/api/health"
+    $ready = $false
+    for ($i = 0; $i -lt 30; $i++) {
+        Start-Sleep -Milliseconds 500
+        try {
+            $response = Invoke-WebRequest -Uri $healthUrl -UseBasicParsing -TimeoutSec 2
+            if ($response.StatusCode -eq 200) {
+                $ready = $true
+                break
+            }
+        } catch {
+            # 启动中的连接拒绝属于正常重试范围
+        }
+    }
+    if (-not $ready) {
+        Write-Host "后端后台启动失败，请查看日志：$logFile" -ForegroundColor Red
+        if (Test-Path $logFile) {
+            Get-Content -LiteralPath $logFile -Tail 40
+        }
+        exit 1
+    }
+    Write-Host "后端已在后台启动：http://127.0.0.1:$Port"
+    Write-Host "日志：$logFile"
+    exit 0
+}
+
+Set-Location (Join-Path $Root 'backend')
+& .\.venv\Scripts\python.exe @uvicornArgs *>> $logFile

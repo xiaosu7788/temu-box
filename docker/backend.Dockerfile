@@ -10,7 +10,10 @@ ENV TEMUBOX_GIT_SHA=${GIT_SHA}
 
 WORKDIR /app
 COPY backend/requirements.txt /app/backend/requirements.txt
-RUN pip install -r /app/backend/requirements.txt
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends fonts-noto-cjk fonts-dejavu-core libreoffice-writer \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install -r /app/backend/requirements.txt
 
 COPY backend /app/backend
 COPY VERSION /app/VERSION

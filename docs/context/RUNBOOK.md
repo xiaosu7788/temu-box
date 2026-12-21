@@ -14,7 +14,8 @@ cd <仓库根目录>
 .\scripts\dev-bridge-local.ps1
 
 # 2) 后端（8089）
-.\scripts\dev-backend-local.ps1        # 换端口：-Port 8091
+.\scripts\dev-backend-local.ps1             # 前台运行，换端口：-Port 8091
+.\scripts\dev-backend-local.ps1 -Background # 后台常驻，不占当前终端
 
 # 3) 前端（5173，代理到 8089）
 cd frontend
@@ -22,6 +23,8 @@ npm run dev
 ```
 
 也可以一次起前后端：`pwsh -ExecutionPolicy Bypass -File .\scripts\dev.ps1`
+（后端与前端都在后台启动，日志写入 `data/logs/`；改完代码后重新执行脚本即可重启后端；
+默认不启用 Windows 下不稳定的 `--reload`）。
 （该脚本不含 bridge，店铺管理需另外启动）。
 
 **验证状态**：三个脚本本轮均已实际启动并通过 `GET /api/health` 检查。
@@ -147,7 +150,7 @@ netstat -ano | Select-String ":8898\s.*LISTENING"
 | `.env` 的值少几个字符 | 用 cmd 的 `for /f "delims=="` 解析，值里的 `=` 被当分隔符 | 用 PowerShell 正则解析，`dev*.ps1` 已统一 |
 | 脚本中文显示为乱码 | Windows PowerShell 5.1 按 ANSI 读 UTF-8 无 BOM 文件 | 脚本保存为 UTF-8 with BOM |
 | 脚本刷一屏红色 CIM 错误 | `Get-NetTCPConnection` 无匹配结果时抛异常，`-ErrorAction SilentlyContinue` 挡不住 | 改用 `netstat -ano \| Select-String` |
-| 改测试文件后服务重启 | `--reload` 默认监控整个 `backend/` | 启动参数加 `--reload-dir app` |
+| 改代码后后端退出、页面回到登录页 | Windows 上 uvicorn WatchFiles reloader 在文件变化后可能直接退出 | 默认关闭 `--reload`，改完代码重新运行 `dev-backend-local.ps1 -Background`；前端会自动重连并保留登录态 |
 | 后端日志写入失败 | 固定文件名被上一个实例占用 | 日志按天分文件 `data/logs/dev-backend-YYYYMMDD.log` |
 
 ## 生产部署

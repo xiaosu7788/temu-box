@@ -23,9 +23,10 @@ import urllib.error
 import urllib.request
 import uuid
 import zlib
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
@@ -33,17 +34,23 @@ from openpyxl import load_workbook  # noqa: F401  # 保持后端依赖按现有�
 from sqlalchemy import and_, func, or_, select
 
 from app.config import IMAGE_RESULTS_DIR, IMAGE_THUMBNAILS_DIR, IMAGE_UPLOADS_DIR, IMAGE_WORKER_ENABLED, IMAGE_STORAGE_MODE, REDIS_URL
-from app.database import AppSetting, ImageAsset, ImageBillingEntry, ImageChannel, ImageJob, ImageJobAttempt, ImageJobBatch, ImageJobOutput, ImageLogicalModel, ImageMaterial, ImagePointAccount, ImagePointTransaction, ImagePointsRule, ImagePreset, ImageUpload, SYSTEM_COMPANY_ID, SessionLocal, User
+from app.database import AppSetting, ImageAsset, ImageBillingEntry, ImageChannel, ImageEcomProject, ImageEcomSlot, ImageJob, ImageJobAttempt, ImageJobBatch, ImageJobOutput, ImageJobPreview, ImageLogicalModel, ImageMaterial, ImagePointAccount, ImagePointTransaction, ImagePointsRule, ImagePreset, ImageUpload, SYSTEM_COMPANY_ID, SessionLocal, User
 from app.services import credential_cipher, image_queue, image_storage
 
 logger = logging.getLogger("temubox.image_studio")
+
+UPSTREAM_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+UPSTREAM_ACCEPT_LANGUAGE = "zh-CN,zh;q=0.9,en;q=0.8"
 
 IMAGE_PROMPT_MAX = 8000
 IMAGE_REFERENCE_MAX = 8
 IMAGE_COUNT_MAX = 4
 IMAGE_BATCH_MAX = 10
+IMAGE_ECOM_SLOT_MAX = 16
 IMAGE_TIMEOUT_SECONDS = 20 * 60
-IMAGE_DAILY_JOB_LIMIT = 20
 IMAGE_ACTIVE_JOB_LIMIT = 2
 IMAGE_MAX_STORAGE_BYTES_PER_USER = 256 * 1024 * 1024
 IMAGE_UPLOAD_MAX_BYTES = 20 * 1024 * 1024
@@ -52,6 +59,8 @@ IMAGE_RESULT_MAX_BYTES = 20 * 1024 * 1024
 IMAGE_THUMBNAIL_MAX_SIZE = 480
 IMAGE_THUMBNAIL_VERSION = 1
 IMAGE_THUMBNAIL_QUALITY = 78
+IMAGE_PREVIEW_MAX_SIZE = 960
+IMAGE_PREVIEW_QUALITY = 76
 IMAGE_UPSTREAM_RESPONSE_MAX_BYTES = 100 * 1024 * 1024
 IMAGE_QUERY_RESPONSE_MAX_BYTES = 2 * 1024 * 1024
 IMAGE_POLL_DELAY_SECONDS = 5
@@ -500,6 +509,78 @@ def list_logical_models() -> list[dict]:
             "created_at": None,
             "updated_at": None,
         } for model, model_channels in ephemeral.items()]
+
+
+def channel_capability_matrix() -> dict:
+    """按渠道模型汇总前台可用能力，管理端只读取不含密钥的能力视图。"""
+    channels = list_channels()
+    logical_models = list_logical_models()
+    rows = []
+    for channel in channels:
+        route_by_model = {item.get("model"): item for item in channel.get("model_routes") or []}
+        for model in channel.get("models") or []:
+            route = route_by_model.get(model)
+            matching_logical = [
+                item for item in logical_models
+                if any(
+                    binding.get("channel_id") == channel["id"]
+                    and binding.get("upstream_model") == model
+                    for binding in item.get("bindings") or []
+                )
+            ]
+            capabilities = [item.get("capabilities") or {} for item in matching_logical]
+            sizes: list[str] = []
+            qualities: list[str] = []
+            output_formats: list[str] = []
+            for capability in capabilities:
+                for target, key in (
+                    (sizes, "sizes"),
+                    (qualities, "qualities"),
+                    (output_formats, "output_formats"),
+                ):
+                    values = capability.get(key)
+                    if isinstance(values, list):
+                        target.extend(str(value) for value in values if str(value).strip())
+            protocol = route.get("protocol") if route else None
+            protocol = protocol or channel.get("protocol") or "openai"
+            api_format = route.get("api_format") if route else None
+            api_format = api_format or "openai"
+            configured_stream = bool(
+                route
+                and route.get("stream_previews")
+                and protocol == "openai"
+                and api_format == "openai"
+            )
+            auto_stream = not route and protocol == "openai" and api_format == "openai" and model.lower().startswith("gpt-image-")
+            query_path = route.get("query_path") if route else None
+            query_path = query_path or channel.get("query_path") or ""
+            rows.append({
+                "channel_id": channel["id"],
+                "channel_name": channel["name"],
+                "channel_enabled": bool(channel.get("enabled")),
+                "health_status": channel.get("health_status") or "unknown",
+                "provider": channel.get("provider") or "",
+                "protocol": protocol,
+                "api_format": api_format,
+                "model": model,
+                "route_protocol": route.get("protocol") if route else None,
+                "logical_models": [item["id"] for item in matching_logical],
+                "supports_reference_image": (
+                    bool(route.get("supports_reference_image", True)) if route else True
+                ) and not any(item.get("supports_reference_image") is False for item in capabilities),
+                "supports_mask": any(item.get("supports_mask") is not False for item in capabilities) if capabilities else True,
+                "max_images_per_job": max(
+                    [int(item.get("max_images_per_job") or 4) for item in capabilities] or [4]
+                ),
+                "sizes": list(dict.fromkeys(sizes)),
+                "qualities": list(dict.fromkeys(qualities)),
+                "output_formats": list(dict.fromkeys(output_formats)),
+                "stream_previews": configured_stream or auto_stream,
+                "stream_previews_mode": "enabled" if configured_stream else "auto" if auto_stream else "disabled",
+                "supports_async_query": bool(query_path and ":task_id" in query_path),
+            })
+    rows.sort(key=lambda item: (item["channel_name"].casefold(), item["model"].casefold()))
+    return {"items": rows}
 
 
 def save_logical_model(model_id: str, payload: dict) -> dict:
@@ -961,7 +1042,7 @@ def availability() -> dict:
         "points": points_rule,
         "channels": channels,
         "policy": {
-            "daily_jobs": IMAGE_DAILY_JOB_LIMIT,
+            "daily_jobs": None,
             "max_active_jobs": IMAGE_ACTIVE_JOB_LIMIT,
             "max_images_per_job": IMAGE_COUNT_MAX,
             "max_storage_bytes": IMAGE_MAX_STORAGE_BYTES_PER_USER,
@@ -975,7 +1056,12 @@ def usage(owner_id: int) -> dict:
     day_start = now().replace(hour=0, minute=0, second=0, microsecond=0)
     with SessionLocal() as session:
         points_rule = session.get(ImagePointsRule, 1)
-        jobs_created, batch_reservations = _daily_job_usage(session, owner_id, day_start)
+        daily_used = int(session.scalar(
+            select(func.count()).select_from(ImageJob).where(
+                ImageJob.owner_id == int(owner_id),
+                ImageJob.created_at >= day_start,
+            )
+        ) or 0)
         active_count = _active_job_count(session, owner_id)
         storage_bytes = int(session.scalar(
             select(func.coalesce(func.sum(ImageAsset.bytes), 0)).where(
@@ -983,10 +1069,9 @@ def usage(owner_id: int) -> dict:
                 ImageAsset.deleted_at.is_(None),
             )
         ) or 0)
-        daily_used = jobs_created + batch_reservations
         return {
             "daily_used": daily_used,
-            "daily_limit": IMAGE_DAILY_JOB_LIMIT,
+            "daily_limit": None,
             "active_jobs": active_count,
             "active_limit": IMAGE_ACTIVE_JOB_LIMIT,
             "storage_bytes": storage_bytes,
@@ -1196,34 +1281,8 @@ def _lock_owner(session, owner_id: int) -> None:
         raise ImageStudioError("用户不存在。", "IMAGE_USER_NOT_FOUND")
 
 
-def _daily_job_usage(session, owner_id: int, day_start: datetime) -> tuple[int, int]:
-    jobs_created = int(session.scalar(
-        select(func.count()).select_from(ImageJob).where(
-            ImageJob.owner_id == int(owner_id),
-            ImageJob.created_at >= day_start,
-        )
-    ) or 0)
-    reservations = 0
-    batches = session.scalars(select(ImageJobBatch).where(
-        ImageJobBatch.owner_id == int(owner_id),
-        ImageJobBatch.status.in_(("active", "paused", "failed")),
-        ImageJobBatch.created_at >= day_start,
-    )).all()
-    for batch in batches:
-        prompts = _json(batch.prompts_json, [])
-        reservations += max(0, len(prompts) - batch.next_index)
-    return jobs_created, reservations
-
-
-def _check_submission_limits(session, owner_id: int, *, daily_jobs: int, active_jobs: int) -> None:
+def _check_submission_limits(session, owner_id: int, *, active_jobs: int) -> None:
     _lock_owner(session, owner_id)
-    day_start = now().replace(hour=0, minute=0, second=0, microsecond=0)
-    jobs_created, batch_reservations = _daily_job_usage(session, owner_id, day_start)
-    if jobs_created + batch_reservations + daily_jobs > IMAGE_DAILY_JOB_LIMIT:
-        raise ImageStudioError(
-            f"每日最多提交 {IMAGE_DAILY_JOB_LIMIT} 个生图任务，包含尚未调度的批次提示词。",
-            "IMAGE_DAILY_LIMIT",
-        )
     active_count = int(session.scalar(
         select(func.count()).select_from(ImageJob).where(
             ImageJob.owner_id == int(owner_id),
@@ -1403,6 +1462,15 @@ def _channel_auth_headers(api_key: str, auth_mode: str = "bearer", auth_header: 
     return {"Authorization": f"{prefix} {api_key}".strip()}
 
 
+def _upstream_request_headers(accept: str = "application/json") -> dict[str, str]:
+    return {
+        "Accept": accept,
+        "Accept-Language": UPSTREAM_ACCEPT_LANGUAGE,
+        "User-Agent": UPSTREAM_USER_AGENT,
+        "Connection": "close",
+    }
+
+
 def _channel_endpoint(base_url: str, configured_path: str, fallback: str) -> str:
     configured = _safe_text(configured_path, 500).strip()
     suffix = configured or fallback
@@ -1445,7 +1513,7 @@ def discover_channel_models(
         connection_type = _PinnedHTTPConnection if parsed.scheme == "http" else _PinnedHTTPSConnection
         connection = connection_type(parsed.hostname, port, address, 15)
         try:
-            headers = {"Accept": "application/json", "Connection": "close"}
+            headers = _upstream_request_headers()
             headers.update(_channel_auth_headers(api_key, auth_mode, auth_header, auth_prefix))
             connection.request("GET", request_target, headers=headers)
             response = connection.getresponse()
@@ -1639,6 +1707,11 @@ def _apply_logical_route(session, params: dict) -> tuple[ImageChannel, Optional[
 def _job_dict(session, row: ImageJob) -> dict:
     assets = session.query(ImageAsset).filter(ImageAsset.job_id == row.id, ImageAsset.deleted_at.is_(None)).order_by(ImageAsset.sort_order).all()
     outputs = session.scalars(select(ImageJobOutput).where(ImageJobOutput.job_id == row.id).order_by(ImageJobOutput.request_index)).all()
+    previews = session.scalars(
+        select(ImageJobPreview)
+        .where(ImageJobPreview.job_id == row.id)
+        .order_by(ImageJobPreview.request_index)
+    ).all() if row.status == "running" else []
     output_by_index = {output.request_index: output for output in outputs}
     asset_by_index = {asset.sort_order: asset for asset in assets}
     active_asset_ids = {asset.id for asset in assets}
@@ -1703,6 +1776,21 @@ def _job_dict(session, row: ImageJob) -> dict:
             }
             for asset in assets
         ],
+        "preview_images": [
+            {
+                "request_index": preview.request_index,
+                "url": (
+                    f"/api/image-jobs/{row.id}/previews/{preview.request_index}"
+                    f"?v={int(preview.updated_at.timestamp() * 1000)}"
+                    if preview.updated_at else f"/api/image-jobs/{row.id}/previews/{preview.request_index}"
+                ),
+                "mime": preview.mime,
+                "width": preview.width,
+                "height": preview.height,
+                "updated_at": preview.updated_at.isoformat() if preview.updated_at else None,
+            }
+            for preview in previews
+        ],
     }
 
 
@@ -1745,11 +1833,44 @@ def _create_next_batch_job(session, batch: ImageJobBatch) -> Optional[str]:
     params = _json(batch.params_json, {})
     params["prompt"] = prompts[index]
     params["count"] = counts[index] if index < len(counts) else params.get("count", 1)
+    ecom_project_id = params.get("ecom_project_id")
+    ecom_slot = None
+    if ecom_project_id:
+        ecom_slot = session.scalar(select(ImageEcomSlot).where(
+            ImageEcomSlot.project_id == str(ecom_project_id),
+            ImageEcomSlot.owner_id == batch.owner_id,
+            ImageEcomSlot.order_index == index,
+        ))
+        if ecom_slot is None:
+            raise ImageStudioError("电商套图槽位不存在，无法创建生图任务。", "IMAGE_ECOM_SLOT_MISSING")
+        params["prompt"] = ecom_slot.compiled_prompt
+        params["negative_prompt"] = ecom_slot.negative_prompt
+        params["size"] = ecom_slot.size
+        params["count"] = ecom_slot.candidate_count
+        if not ecom_slot.use_reference:
+            params["references"] = []
     normalized = normalize_request(params)
     channel, logical_model_id = _apply_logical_route(session, normalized)
     job_id = uuid.uuid4().hex
     _reserve_image_points(session, batch.owner_id, job_id, normalized, logical_model_id)
     normalized.update({"batch_id": batch.id, "batch_index": index + 1, "batch_size": len(prompts)})
+    if ecom_slot is not None:
+        overlay = _json(ecom_slot.render_json, {})
+        if isinstance(overlay, dict) and (
+            overlay.get("mode") == "fixed_overlay" or overlay.get("brand_assets")
+        ):
+            normalized["ecom_overlay"] = overlay
+            if overlay.get("brand_assets"):
+                normalized["brand_asset_owner_id"] = batch.owner_id
+        normalized.update({
+            "ecom_project_id": ecom_slot.project_id,
+            "ecom_slot_id": ecom_slot.id,
+            "ecom_slot_key": ecom_slot.slot_key,
+            "ecom_template_id": ecom_slot.template_id,
+            "ecom_template_version": ecom_slot.template_version,
+        })
+        ecom_slot.job_id = job_id
+        ecom_slot.updated_at = now()
     session.add(ImageJob(
         id=job_id,
         owner_id=batch.owner_id,
@@ -1919,6 +2040,7 @@ def _store_async_partial_outputs(job_id: str, outputs: list[Optional[tuple[str, 
 
     staged: list[tuple[int, str, str, bytes, int | None, int | None]] = []
     for index, output in candidates:
+        output = _postprocess_image_output(params, output)
         mime, content = output
         if mime not in IMAGE_ALLOWED_MIME or not content or len(content) > IMAGE_RESULT_MAX_BYTES or _sniff_image_mime(content) != mime:
             continue
@@ -1986,6 +2108,151 @@ def _store_async_partial_outputs(job_id: str, outputs: list[Optional[tuple[str, 
                 logger.warning("无法清理重复的异步生图结果对象。")
 
 
+def _render_image_stream_preview(content: bytes) -> tuple[bytes, int, int]:
+    from PIL import Image, ImageOps
+
+    try:
+        with Image.open(io.BytesIO(content)) as source:
+            image = ImageOps.exif_transpose(source)
+            has_alpha = image.mode in {"RGBA", "LA"} or "transparency" in image.info
+            image = image.convert("RGBA" if has_alpha else "RGB")
+            image.thumbnail(
+                (IMAGE_PREVIEW_MAX_SIZE, IMAGE_PREVIEW_MAX_SIZE),
+                Image.Resampling.LANCZOS,
+            )
+            output = io.BytesIO()
+            image.save(output, format="WEBP", quality=IMAGE_PREVIEW_QUALITY, method=4)
+            return output.getvalue(), image.width, image.height
+    except Exception as exc:  # noqa: BLE001 - Pillow exposes multiple decoder exceptions
+        raise ImageStudioError("上游流式预览不是有效图片。", "IMAGE_STREAM_INVALID") from exc
+
+
+def _store_job_preview(
+    job_id: str,
+    request_index: int,
+    partial_index: Optional[int],
+    mime: str,
+    content: bytes,
+) -> None:
+    if mime not in IMAGE_ALLOWED_MIME or not content or len(content) > IMAGE_RESULT_MAX_BYTES:
+        return
+    preview_bytes, width, height = _render_image_stream_preview(content)
+    if len(preview_bytes) > IMAGE_RESULT_MAX_BYTES:
+        return
+    key = image_storage.object_key("previews", "webp")
+    stored_key = image_storage.put_bytes(key, preview_bytes, "image/webp")
+    previous_key = ""
+    saved = False
+    try:
+        with SessionLocal.begin() as session:
+            job = session.scalar(select(ImageJob).where(ImageJob.id == job_id).with_for_update())
+            if not job or job.deleted_at or job.status != "running":
+                return
+            row = session.scalar(select(ImageJobPreview).where(
+                ImageJobPreview.job_id == job_id,
+                ImageJobPreview.request_index == request_index,
+            ).with_for_update())
+            if (
+                row
+                and row.partial_index is not None
+                and partial_index is not None
+                and partial_index < row.partial_index
+            ):
+                return
+            moment = now()
+            if row is None:
+                session.add(ImageJobPreview(
+                    id=uuid.uuid4().hex,
+                    job_id=job_id,
+                    owner_id=job.owner_id,
+                    request_index=request_index,
+                    storage_key=stored_key,
+                    mime="image/webp",
+                    bytes=len(preview_bytes),
+                    width=width,
+                    height=height,
+                    partial_index=partial_index,
+                    created_at=moment,
+                    updated_at=moment,
+                ))
+            else:
+                previous_key = row.storage_key
+                row.storage_key = stored_key
+                row.mime = "image/webp"
+                row.bytes = len(preview_bytes)
+                row.width, row.height = width, height
+                row.partial_index = partial_index
+                row.updated_at = moment
+            preview_progress = 25 + min(max(0, partial_index or 0), 4) * 10
+            job.progress = max(int(job.progress or 0), min(75, preview_progress))
+            job.updated_at = moment
+            saved = True
+    finally:
+        if not saved:
+            try:
+                image_storage.delete(stored_key)
+            except OSError:
+                logger.warning("无法清理未登记的流式预览对象。")
+    if previous_key and previous_key != stored_key:
+        try:
+            image_storage.delete(previous_key)
+        except OSError:
+            logger.warning("无法清理被替换的流式预览对象。")
+
+
+def get_job_preview(job_id: str, request_index: int, owner_id: int) -> Optional[dict]:
+    with SessionLocal() as session:
+        job = session.get(ImageJob, job_id)
+        if (
+            not job
+            or job.deleted_at
+            or job.owner_id != int(owner_id)
+            or job.status != "running"
+        ):
+            return None
+        row = session.scalar(select(ImageJobPreview).where(
+            ImageJobPreview.job_id == job_id,
+            ImageJobPreview.owner_id == int(owner_id),
+            ImageJobPreview.request_index == request_index,
+        ))
+        if row is None:
+            return None
+        return {
+            "storage_key": row.storage_key,
+            "mime": row.mime,
+            "bytes": row.bytes,
+        }
+
+
+def get_job_preview_content(job_id: str, request_index: int, owner_id: int) -> Optional[tuple[str, bytes]]:
+    item = get_job_preview(job_id, request_index, owner_id)
+    if item is None:
+        return None
+    try:
+        return item["mime"], image_storage.read_bytes(item["storage_key"])
+    except Exception:  # noqa: BLE001 - 预览对象可能已被清理或存储暂时不可用
+        logger.warning("读取生图预览对象失败：%s/%s", job_id, request_index)
+        return None
+
+
+def _cleanup_job_previews(job_id: str) -> None:
+    keys: list[str] = []
+    try:
+        with SessionLocal.begin() as session:
+            rows = session.scalars(select(ImageJobPreview).where(ImageJobPreview.job_id == job_id)).all()
+            keys = [row.storage_key for row in rows]
+            for row in rows:
+                session.delete(row)
+    except Exception:  # noqa: BLE001 - 预览清理失败不能覆盖任务最终状态
+        logger.warning("清理生图预览记录失败：%s", job_id, exc_info=True)
+        return
+    for key in keys:
+        try:
+            image_storage.delete(key)
+        except OSError:
+            logger.warning("清理生图预览对象失败：%s", job_id)
+
+
 def _ensure_job_outputs(session, job: ImageJob) -> None:
     existing = set(session.scalars(select(ImageJobOutput.request_index).where(ImageJobOutput.job_id == job.id)).all())
     for request_index in range(job.requested_images or 1):
@@ -2011,8 +2278,9 @@ def create_batch(owner_id: int, payload: dict, request_key: str = "") -> dict:
         raise ImageStudioError("批量提示词格式无效。", "IMAGE_BATCH_INVALID")
     prompts = [_safe_text(item, IMAGE_PROMPT_MAX) for item in prompts]
     prompts = [item for item in prompts if item]
-    if not prompts or len(prompts) > IMAGE_BATCH_MAX:
-        raise ImageStudioError(f"批量提示词必须为 1–{IMAGE_BATCH_MAX} 条。", "IMAGE_BATCH_INVALID")
+    batch_limit = IMAGE_ECOM_SLOT_MAX if payload.get("ecom_project_id") else IMAGE_BATCH_MAX
+    if not prompts or len(prompts) > batch_limit:
+        raise ImageStudioError(f"批量提示词必须为 1–{batch_limit} 条。", "IMAGE_BATCH_INVALID")
     counts = payload.get("prompt_counts") or [payload.get("count", 1)] * len(prompts)
     if not isinstance(counts, list) or len(counts) != len(prompts):
         raise ImageStudioError("批量张数与提示词数量不一致。", "IMAGE_BATCH_INVALID")
@@ -2022,13 +2290,16 @@ def create_batch(owner_id: int, payload: dict, request_key: str = "") -> dict:
     normalized = dict(normalized_requests[0])
     normalized.pop("prompt")
     normalized.pop("count")
+    ecom_project_id = _safe_text(payload.get("ecom_project_id"), 64)
+    if ecom_project_id:
+        normalized["ecom_project_id"] = ecom_project_id
     with SessionLocal.begin() as session:
         _lock_owner(session, owner_id)
         if request_key:
             previous = session.scalar(select(ImageJobBatch).where(ImageJobBatch.owner_id == int(owner_id), ImageJobBatch.request_key == request_key))
             if previous:
                 return _batch_dict(session, previous)
-        _check_submission_limits(session, owner_id, daily_jobs=len(prompts), active_jobs=0)
+        _check_submission_limits(session, owner_id, active_jobs=0)
         batch = ImageJobBatch(
             id=uuid.uuid4().hex,
             owner_id=int(owner_id),
@@ -2062,6 +2333,7 @@ def control_batch(batch_id: str, owner_id: int, action: str) -> dict:
         raise ImageStudioError("批次操作无效。", "IMAGE_BATCH_ACTION_INVALID")
     if action == "cancel":
         # 先提交批次取消，再处理活动任务，避免与 Worker 的「任务行 → 批次行」锁序反转。
+        cancelled_job_ids: list[str] = []
         with SessionLocal.begin() as session:
             _lock_owner(session, owner_id)
             batch = session.scalar(select(ImageJobBatch).where(ImageJobBatch.id == batch_id, ImageJobBatch.owner_id == int(owner_id)).with_for_update())
@@ -2080,9 +2352,12 @@ def control_batch(batch_id: str, owner_id: int, action: str) -> dict:
             ).with_for_update().all()
             for job in related_jobs:
                 _cancel_job_row(session, job)
+                cancelled_job_ids.append(job.id)
             scheduled_job_ids = _schedule_pending_batches(session, owner_id)
             batch = session.scalar(select(ImageJobBatch).where(ImageJobBatch.id == batch_id, ImageJobBatch.owner_id == int(owner_id)))
             result = _batch_dict(session, batch)
+        for job_id in cancelled_job_ids:
+            _cleanup_job_previews(job_id)
         _wake_jobs(scheduled_job_ids)
         return result
 
@@ -2350,17 +2625,37 @@ def create_job(
     request_key: str = "",
     retry_of_id: Optional[str] = None,
     retry_mode: Optional[str] = None,
+    metadata: Optional[dict] = None,
 ) -> dict:
     normalized = normalize_request(payload)
+    overlay = payload.get("ecom_overlay")
+    if isinstance(overlay, dict) and (
+        overlay.get("mode") == "fixed_overlay" or overlay.get("brand_assets")
+    ):
+        normalized["ecom_overlay"] = overlay
+        if overlay.get("brand_assets"):
+            normalized["brand_asset_owner_id"] = owner_id
     if retry_mode == "failed":
         normalized["retryMode"] = "failed"
+    if metadata:
+        for key in ("ecom_project_id", "ecom_slot_id", "ecom_slot_key", "ecom_template_id", "ecom_template_version"):
+            value = _safe_text(metadata.get(key), 160)
+            if value:
+                normalized[key] = value
+        overlay = metadata.get("ecom_overlay")
+        if isinstance(overlay, dict) and (
+            overlay.get("mode") == "fixed_overlay" or overlay.get("brand_assets")
+        ):
+            normalized["ecom_overlay"] = overlay
+            if overlay.get("brand_assets"):
+                normalized["brand_asset_owner_id"] = owner_id
     with SessionLocal.begin() as session:
         _lock_owner(session, owner_id)
         if request_key:
             existing = session.query(ImageJob).filter(ImageJob.owner_id == owner_id, ImageJob.request_key == request_key, ImageJob.deleted_at.is_(None)).first()
             if existing:
                 return _job_dict(session, existing)
-        _check_submission_limits(session, owner_id, daily_jobs=1, active_jobs=1)
+        _check_submission_limits(session, owner_id, active_jobs=1)
         channel, logical_model_id = _apply_logical_route(session, normalized)
         job_id = uuid.uuid4().hex
         _reserve_image_points(session, owner_id, job_id, normalized, logical_model_id)
@@ -2398,6 +2693,17 @@ def _spawn(job_id: str) -> None:
         _RUNNING.add(job_id)
     thread = threading.Thread(target=_run_job, args=(job_id,), daemon=True, name=f"image-job-{job_id[:8]}")
     thread.start()
+
+
+def _enqueue_ecom_quality_check(job_id: str, params: dict) -> None:
+    if not params.get("ecom_project_id"):
+        return
+    try:
+        from app.services import image_ecom_quality
+
+        image_ecom_quality.enqueue_job(job_id)
+    except Exception:  # noqa: BLE001 - 自动质检失败不影响正式生图任务
+        logger.warning("无法启动电商成图自动质检：%s", job_id, exc_info=True)
 
 
 def _run_job(job_id: str, claimed: bool = False) -> None:
@@ -2509,7 +2815,35 @@ def _run_job(job_id: str, claimed: bool = False) -> None:
             outputs = [("image/png", _fake_png(*_dimensions(params.get("size", "1:1")), params.get("prompt", ""), index)) for index in range(int(params.get("count", 1)))]
         else:
             references, mask = _load_job_images(row.owner_id, params)
-            provider_outputs = _openai_outputs(channel, params, references, mask)
+            route = next(
+                (item for item in _channel_routes(channel) if item.get("model") == params.get("model")),
+                {},
+            )
+            route_protocol = route.get("protocol") or getattr(channel, "protocol", "openai") or "openai"
+            auto_stream_model = (
+                not route
+                and str(params.get("model") or "").lower().startswith("gpt-image-")
+            )
+            if (
+                (route.get("stream_previews") or auto_stream_model)
+                and route.get("api_format", "openai") == "openai"
+                and route_protocol == "openai"
+            ):
+                provider_outputs = _openai_outputs(
+                    channel,
+                    params,
+                    references,
+                    mask,
+                    on_partial_image=lambda request_index, partial_index, mime, content: _store_job_preview(
+                        job_id,
+                        request_index,
+                        partial_index,
+                        mime,
+                        content,
+                    ),
+                )
+            else:
+                provider_outputs = _openai_outputs(channel, params, references, mask)
             provider_task_id = getattr(provider_outputs, "provider_task_id", "")
             provider_status = getattr(provider_outputs, "upstream_status", "succeeded")
             outputs = list(provider_outputs)
@@ -2582,6 +2916,7 @@ def _run_job(job_id: str, claimed: bool = False) -> None:
                     continue
                 if output and output.status in {"failed", "cancelled"}:
                     continue
+                output_data = _postprocess_image_output(params, output_data)
                 mime, content = output_data
                 if used_storage_bytes + len(content) > IMAGE_MAX_STORAGE_BYTES_PER_USER:
                     if output:
@@ -2636,6 +2971,8 @@ def _run_job(job_id: str, claimed: bool = False) -> None:
             _settle_image_points(session, row, saved_count, "生图结果部分缺失，按成功图片数结算。")
             _advance_batch_after_job(session, row)
             scheduled_batch_job_ids = _schedule_pending_batches(session, row.owner_id)
+        if saved_count:
+            _enqueue_ecom_quality_check(job_id, params)
     except Exception as exc:  # noqa: BLE001 - task failures are persisted for the user
         logger.exception("image job failed: %s", job_id)
         with SessionLocal.begin() as session:
@@ -2693,6 +3030,13 @@ def _run_job(job_id: str, claimed: bool = False) -> None:
                         output.status, output.error_message, output.updated_at = "failed", str(exc)[:500], now()
                     scheduled_batch_job_ids = _schedule_pending_batches(session, row.owner_id)
     finally:
+        try:
+            with SessionLocal() as session:
+                current_status = session.scalar(select(ImageJob.status).where(ImageJob.id == job_id))
+            if current_status and current_status not in {"queued", "running"}:
+                _cleanup_job_previews(job_id)
+        except Exception:  # noqa: BLE001 - 预览仅是临时对象
+            logger.warning("检查生图预览清理状态失败：%s", job_id, exc_info=True)
         with _JOB_LOCK:
             _RUNNING.discard(job_id)
         if poll_delay is not None:
@@ -2724,7 +3068,47 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
         self.sock = socket.create_connection((self._address, self.port), timeout=self.timeout)
 
 
-def _multipart_body(params: dict, references: list[dict], mask: Optional[dict]) -> tuple[str, bytes]:
+def _postprocess_image_output(
+    params: dict,
+    output: Optional[tuple[str, bytes]],
+) -> Optional[tuple[str, bytes]]:
+    spec = params.get("ecom_overlay")
+    if not output or not isinstance(spec, dict) or not (
+        spec.get("mode") == "fixed_overlay" or spec.get("brand_assets")
+    ):
+        return output
+    mime, content = output
+    try:
+        from app.services import image_brand_assets, image_ecom_overlay
+
+        assets = image_brand_assets.load_render_assets(
+            params.get("brand_asset_owner_id"),
+            spec.get("brand_assets"),
+        )
+        rendered = content
+        if spec.get("mode") == "fixed_overlay":
+            rendered = image_ecom_overlay.apply_overlay_bytes(
+                rendered,
+                mime,
+                spec,
+                font_bytes=assets.get("font_bytes") if isinstance(assets.get("font_bytes"), bytes) else None,
+            )
+        if isinstance(assets.get("logo_bytes"), bytes):
+            rendered = image_ecom_overlay.apply_brand_logo_bytes(rendered, mime, spec, assets["logo_bytes"])
+        if _sniff_image_mime(rendered) != mime:
+            raise ImageStudioError("固定排版后的图片格式无效。", "IMAGE_OVERLAY_INVALID")
+        return mime, rendered
+    except Exception as exc:  # noqa: BLE001 - 叠字失败时保留原始生图结果
+        logger.exception("电商固定排版叠字失败，保留无字原图：%s", type(exc).__name__)
+        return output
+
+
+def _multipart_body(
+    params: dict,
+    references: list[dict],
+    mask: Optional[dict],
+    stream_previews: bool = False,
+) -> tuple[str, bytes]:
     boundary = f"temubox-{uuid.uuid4().hex}"
     parts: list[bytes] = []
     fields = {
@@ -2735,6 +3119,8 @@ def _multipart_body(params: dict, references: list[dict], mask: Optional[dict]) 
         "quality": params["quality"],
         "output_format": params["output_format"],
     }
+    if stream_previews:
+        fields.update({"stream": "true", "partial_images": "2"})
     for name, value in fields.items():
         parts.extend((
             f"--{boundary}\r\n".encode(),
@@ -2950,7 +3336,7 @@ def _poll_openai_task(channel: ImageChannel, params: dict, task_id: str) -> dict
 
     request_target = urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
     key = credential_cipher.decrypt(channel.api_key_ciphertext) if channel.api_key_ciphertext else ""
-    headers = {"Accept": "application/json", "Connection": "close"}
+    headers = _upstream_request_headers()
     headers.update(_channel_auth_headers(key, channel.auth_mode or "bearer", channel.auth_header or "", channel.auth_prefix or ""))
     connection_error: Optional[Exception] = None
     payload: object = None
@@ -3083,7 +3469,7 @@ def _download_result_url(value: str, resolver=None, connection_factory=None) -> 
         for address in addresses:
             connection = create_connection(host, port, address, 30)
             try:
-                connection.request("GET", request_target, headers={"Accept": "image/png,image/jpeg,image/webp", "Connection": "close"})
+                connection.request("GET", request_target, headers=_upstream_request_headers("image/png,image/jpeg,image/webp"))
                 response = connection.getresponse()
                 break
             except (OSError, http.client.HTTPException) as exc:
@@ -3119,7 +3505,180 @@ def _download_result_url(value: str, resolver=None, connection_factory=None) -> 
     raise ImageStudioError("上游图片结果重定向过多。", "IMAGE_RESULT_URL_UNSAFE")
 
 
-def _openai_outputs(channel: ImageChannel, params: dict, references: Optional[list[dict]] = None, mask: Optional[dict] = None) -> list[Optional[tuple[str, bytes]]]:
+def _stream_event_int(value: object, keys: tuple[str, ...], depth: int = 0) -> Optional[int]:
+    if depth > 5:
+        return None
+    if isinstance(value, dict):
+        for key in keys:
+            candidate = value.get(key)
+            if isinstance(candidate, int) and not isinstance(candidate, bool):
+                return candidate
+        for key in ("data", "response", "output", "item", "result"):
+            found = _stream_event_int(value.get(key), keys, depth + 1)
+            if found is not None:
+                return found
+    elif isinstance(value, list):
+        for item in value:
+            found = _stream_event_int(item, keys, depth + 1)
+            if found is not None:
+                return found
+    return None
+
+
+def _stream_event_image_content(encoded: str) -> Optional[tuple[str, bytes]]:
+    raw = encoded.strip()
+    if raw.startswith("data:image/") and ";base64," in raw:
+        raw = raw.split(";base64,", 1)[1]
+    if not raw:
+        return None
+    try:
+        content = base64.b64decode(raw, validate=True)
+    except (ValueError, base64.binascii.Error):
+        return None
+    mime = _sniff_image_mime(content)
+    if not mime or not content or len(content) > IMAGE_RESULT_MAX_BYTES:
+        return None
+    return mime, content
+
+
+def _stream_final_image_items(value: object, depth: int = 0) -> list[object]:
+    """提取流式结束事件中的最终图片，忽略 partial 帧。"""
+    if depth > 7:
+        return []
+    if isinstance(value, list):
+        items: list[object] = []
+        for item in value:
+            items.extend(_stream_final_image_items(item, depth + 1))
+        return items
+    if not isinstance(value, dict):
+        return []
+    event_type = str(value.get("type") or "").lower()
+    if "partial_image" in event_type:
+        return []
+    item_type = str(value.get("type") or "").lower()
+    if item_type in {"image_generation_call", "image_edit_call"} and isinstance(value.get("result"), str):
+        return [{"b64_json": value["result"]}]
+    encoded = next((
+        str(value.get(key)).strip()
+        for key in ("b64_json", "image_base64", "imageBase64")
+        if isinstance(value.get(key), str) and str(value.get(key)).strip()
+    ), "")
+    url = next((
+        str(value.get(key)).strip()
+        for key in ("url", "result_url", "image_url")
+        if isinstance(value.get(key), str) and str(value.get(key)).strip()
+    ), "")
+    if encoded:
+        return [{"b64_json": encoded}]
+    if url:
+        return [{"url": url}]
+    items = []
+    for key in ("data", "response", "output", "item", "result", "results", "images"):
+        if key in value:
+            items.extend(_stream_final_image_items(value[key], depth + 1))
+    return items
+
+
+def _read_openai_image_stream(
+    response,
+    count: int,
+    on_partial_image: Callable[[int, Optional[int], str, bytes], None],
+) -> list[Optional[tuple[str, bytes]]]:
+    data_lines: list[str] = []
+    completed_events: list[object] = []
+    stream_error = ""
+    total_bytes = 0
+
+    def process_event(block: list[str]) -> None:
+        nonlocal stream_error
+        event_name = next(
+            (
+                line[6:].strip()
+                for line in block
+                if line.startswith("event:") and line[6:].strip()
+            ),
+            "",
+        )
+        data = "\n".join(line[5:].lstrip() for line in block if line.startswith("data:"))
+        if not data or data == "[DONE]":
+            return
+        try:
+            event = json.loads(data)
+        except json.JSONDecodeError as exc:
+            raise ImageStudioError("上游返回了无效的流式事件。", "IMAGE_STREAM_INVALID") from exc
+        if not isinstance(event, dict):
+            return
+        if event_name and not event.get("type"):
+            event["type"] = event_name
+        event_type = str(event.get("type") or "").lower()
+        if event_type == "error" or event_type.endswith(".failed"):
+            stream_error = _upstream_task_error(event) or "上游流式生图失败。"
+            return
+        if event_type.endswith(".partial_image"):
+            encoded = _nested_string(event, ("partial_image_b64", "b64_json"))
+            decoded = _stream_event_image_content(encoded)
+            if decoded is None:
+                return
+            mime, content = decoded
+            request_index = max(
+                0,
+                min(
+                    count - 1,
+                    _stream_event_int(event, ("output_index", "image_index", "request_index")) or 0,
+                ),
+            )
+            partial_index = _stream_event_int(event, ("partial_image_index", "partial_index"))
+            try:
+                on_partial_image(request_index, partial_index, mime, content)
+            except Exception:  # noqa: BLE001 - 临时预览失败不能中断正式结果
+                logger.warning("保存生图中间预览失败，继续接收正式结果。", exc_info=True)
+            return
+        if (
+            event_type.endswith(".completed")
+            or event_type == "response.output_item.done"
+            or str(event.get("object") or "") in {"image.generation.result", "image.edit.result"}
+        ):
+            completed_events.append(event)
+
+    while True:
+        raw = response.readline(IMAGE_UPSTREAM_RESPONSE_MAX_BYTES + 1)
+        if not raw:
+            break
+        total_bytes += len(raw)
+        if len(raw) > IMAGE_UPSTREAM_RESPONSE_MAX_BYTES or total_bytes > IMAGE_UPSTREAM_RESPONSE_MAX_BYTES:
+            raise ImageStudioError("上游流式生图响应超过大小限制。", "IMAGE_UPSTREAM_TOO_LARGE")
+        try:
+            line = raw.decode("utf-8").rstrip("\r\n")
+        except UnicodeDecodeError as exc:
+            raise ImageStudioError("上游流式事件编码无效。", "IMAGE_STREAM_INVALID") from exc
+        if not line:
+            if data_lines:
+                process_event(data_lines)
+                data_lines = []
+            continue
+        if line.startswith("data:") or line.startswith("event:"):
+            data_lines.append(line)
+    if data_lines:
+        process_event(data_lines)
+    if stream_error:
+        raise ImageStudioError(stream_error[:500], "IMAGE_UPSTREAM_FAILED")
+
+    items: list[object] = []
+    for event in completed_events:
+        items.extend(_stream_final_image_items(event))
+    outputs = _decode_upstream_images(items, max(1, count))
+    if not any(outputs):
+        raise ImageStudioError("流式接口没有返回最终图片。", "IMAGE_STREAM_EMPTY")
+    return outputs
+
+
+def _openai_outputs(
+    channel: ImageChannel,
+    params: dict,
+    references: Optional[list[dict]] = None,
+    mask: Optional[dict] = None,
+    on_partial_image: Optional[Callable[[int, Optional[int], str, bytes], None]] = None,
+) -> list[Optional[tuple[str, bytes]]]:
     if not channel.base_url:
         raise ImageStudioError("渠道未配置 Base URL。", "IMAGE_CHANNEL_INVALID")
     key = ""
@@ -3133,21 +3692,47 @@ def _openai_outputs(channel: ImageChannel, params: dict, references: Optional[li
     if is_edit and not route.get("supports_reference_image", True):
         raise ImageStudioError("所选模型不支持参考图或遮罩。", "IMAGE_REFERENCE_UNSUPPORTED")
     api_format = route.get("api_format", "openai")
+    auto_stream_model = (
+        not route
+        and str(request_params["model"]).lower().startswith("gpt-image-")
+    )
     if protocol == "stable-diffusion":
         fallback_path = "sdapi/v1/img2img" if is_edit else "sdapi/v1/txt2img"
     else:
         fallback_path = "images/edits" if is_edit else "images/generations"
     configured_path = route.get("edit_path" if is_edit else "create_path") or getattr(channel, "edit_path" if is_edit else "create_path", None)
     endpoint = _channel_endpoint(channel.base_url, configured_path or "", fallback_path)
-    headers = _channel_auth_headers(key, getattr(channel, "auth_mode", "bearer") or "bearer", getattr(channel, "auth_header", "") or "", getattr(channel, "auth_prefix", "") or "")
+    headers = _upstream_request_headers()
+    headers.update(_channel_auth_headers(key, getattr(channel, "auth_mode", "bearer") or "bearer", getattr(channel, "auth_header", "") or "", getattr(channel, "auth_prefix", "") or ""))
     submission_task_id = ""
     submission_status = "succeeded"
 
-    def request_once(request_params: dict) -> list[Optional[tuple[str, bytes]]]:
+    def request_once(
+        request_params: dict,
+        allow_stream: bool = True,
+    ) -> list[Optional[tuple[str, bytes]]]:
         nonlocal submission_task_id, submission_status
         request_headers = dict(headers)
+        use_stream = bool(
+            allow_stream
+            and on_partial_image is not None
+            and (bool(route.get("stream_previews")) or auto_stream_model)
+            and protocol == "openai"
+            and api_format == "openai"
+        )
+        if use_stream:
+            request_headers["Accept"] = "text/event-stream, application/json"
         if route.get("request_template"):
             body = _template_request_body(route["request_template"], request_params, references, mask)
+            if use_stream:
+                try:
+                    templated = json.loads(body.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    templated = None
+                if isinstance(templated, dict):
+                    templated["stream"] = True
+                    templated["partial_images"] = 2
+                    body = json.dumps(templated, ensure_ascii=False).encode("utf-8")
             request_headers["Content-Type"] = "application/json"
         elif protocol == "stable-diffusion":
             width, height = _dimensions(request_params["size"])
@@ -3176,7 +3761,7 @@ def _openai_outputs(channel: ImageChannel, params: dict, references: Optional[li
             }).encode()
             request_headers["Content-Type"] = "application/json"
         elif is_edit:
-            boundary, body = _multipart_body(request_params, references, mask)
+            boundary, body = _multipart_body(request_params, references, mask, use_stream)
             request_headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
         else:
             body = json.dumps({
@@ -3186,17 +3771,32 @@ def _openai_outputs(channel: ImageChannel, params: dict, references: Optional[li
                 "size": request_params["size"],
                 "quality": request_params["quality"],
                 "output_format": request_params["output_format"],
+                **({"stream": True, "partial_images": 2} if use_stream else {}),
             }).encode()
             request_headers["Content-Type"] = "application/json"
         request = urllib.request.Request(endpoint, data=body, headers=request_headers, method="POST")
         try:
             opener = urllib.request.build_opener(_NoRedirectHandler())
             with opener.open(request, timeout=120) as response:
+                response_headers = getattr(response, "headers", None)
+                content_type = (
+                    response_headers.get("Content-Type") or ""
+                    if response_headers is not None else ""
+                ).lower()
+                if use_stream and "text/event-stream" in content_type:
+                    return _read_openai_image_stream(
+                        response,
+                        int(request_params["count"]),
+                        on_partial_image,
+                    )
                 payload_body = response.read(IMAGE_UPSTREAM_RESPONSE_MAX_BYTES + 1)
             if len(payload_body) > IMAGE_UPSTREAM_RESPONSE_MAX_BYTES:
                 raise ImageStudioError("上游生图响应超过大小限制。", "IMAGE_UPSTREAM_TOO_LARGE")
             payload = json.loads(payload_body.decode("utf-8"))
         except urllib.error.HTTPError as exc:
+            if use_stream and exc.code in {400, 415, 422}:
+                exc.close()
+                return request_once(request_params, allow_stream=False)
             raise ImageStudioError(f"上游生图服务返回 HTTP {exc.code}。", "IMAGE_UPSTREAM_FAILED") from exc
         except ImageStudioError:
             raise
@@ -3251,6 +3851,65 @@ def _openai_outputs(channel: ImageChannel, params: dict, references: Optional[li
         return outputs + [None] * max(0, int(request_params["count"]) - len(outputs))
 
     target_count = int(params["count"])
+    stream_preview_enabled = bool(
+        on_partial_image is not None
+        and (route.get("stream_previews") or auto_stream_model)
+        and protocol == "openai"
+        and api_format == "openai"
+    )
+    if stream_preview_enabled and target_count > 1:
+        outputs: list[Optional[tuple[str, bytes]]] = [None] * target_count
+        errors: dict[int, Exception] = {}
+
+        def request_single_stream(index: int) -> tuple[int, Optional[tuple[str, bytes]], Optional[Exception]]:
+            def forward_partial(
+                _request_index: int,
+                partial_index: Optional[int],
+                mime: str,
+                content: bytes,
+            ) -> None:
+                on_partial_image(index, partial_index, mime, content)
+
+            try:
+                single = _openai_outputs(
+                    channel,
+                    {**params, "count": 1},
+                    references,
+                    mask,
+                    on_partial_image=forward_partial,
+                )
+                return index, single[0] if single else None, None
+            except Exception as exc:  # noqa: BLE001 - 单张失败不能丢弃其它已完成预览和结果
+                return index, None, exc
+
+        with ThreadPoolExecutor(
+            max_workers=min(4, target_count),
+            thread_name_prefix="image-stream",
+        ) as executor:
+            futures = [executor.submit(request_single_stream, index) for index in range(target_count)]
+            for future in as_completed(futures):
+                index, output, error = future.result()
+                outputs[index] = output
+                if error is not None:
+                    errors[index] = error
+                    logger.warning("多图流式请求第 %s 张失败：%s", index + 1, type(error).__name__)
+        if any(outputs):
+            return ImageProviderOutputs(
+                outputs,
+                "",
+                "succeeded" if all(output is not None for output in outputs) else "partial",
+            )
+        uncertain = next((
+            error for error in errors.values()
+            if isinstance(error, ImageStudioError) and error.code == "IMAGE_UPSTREAM_UNCERTAIN"
+        ), None)
+        if uncertain is not None:
+            raise uncertain
+        first_error = next(iter(errors.values()), None)
+        if isinstance(first_error, ImageStudioError):
+            raise first_error
+        raise ImageStudioError("上游没有返回图片。", "IMAGE_UPSTREAM_EMPTY") from first_error
+
     outputs = request_once({**request_params, "count": target_count})[:target_count]
     pending_statuses = {"queued", "pending", "waiting", "starting", "submitted", "processing", "running", "in_progress", "generating"}
     terminal_failure_statuses = {"failed", "error", "cancelled", "canceled", "rejected", "failure"}
@@ -3299,6 +3958,7 @@ def _complete_needs_review_job(job_id: str, outputs: list[Optional[tuple[str, by
         for index, output in enumerate(normalized_outputs):
             if output is None:
                 continue
+            output = _postprocess_image_output(params, output)
             mime, content = output
             if mime not in IMAGE_ALLOWED_MIME or not content or len(content) > IMAGE_RESULT_MAX_BYTES or _sniff_image_mime(content) != mime:
                 raise ImageStudioError("人工核对图片格式或大小无效。", "IMAGE_REVIEW_RESULT_INVALID")
@@ -3391,6 +4051,8 @@ def _complete_needs_review_job(job_id: str, outputs: list[Optional[tuple[str, by
             except OSError:
                 logger.warning("无法清理未登记的人工核对结果对象：%s", storage_key)
         raise
+    _enqueue_ecom_quality_check(job_id, params)
+    _cleanup_job_previews(job_id)
     _wake_jobs(scheduled_batch_job_ids)
     return result
 
@@ -3461,6 +4123,8 @@ def confirm_review_failed(job_id: str, reason: str) -> dict:
         _advance_batch_after_job(session, row)
         scheduled_batch_job_ids = _schedule_pending_batches(session, owner_id)
         result = _job_dict(session, row)
+    if result["status"] not in {"queued", "running"}:
+        _cleanup_job_previews(job_id)
     _wake_jobs(scheduled_batch_job_ids)
     return result
 
@@ -3507,7 +4171,7 @@ def resume_review_query(job_id: str, provider_task_id: str = "") -> dict:
         connection_type = _PinnedHTTPConnection if parsed.scheme == "http" else _PinnedHTTPSConnection
         connection = connection_type(parsed.hostname, port, address, 30)
         try:
-            headers = {"Accept": "application/json", "Connection": "close"}
+            headers = _upstream_request_headers()
             headers.update(_channel_auth_headers(api_key, auth_mode, auth_header, auth_prefix))
             connection.request("GET", request_target, headers=headers)
             response = connection.getresponse()
@@ -3603,6 +4267,8 @@ def cancel_job(job_id: str, owner_id: Optional[int] = None) -> dict:
             _advance_batch_after_job(session, row)
             scheduled_batch_job_ids = _schedule_pending_batches(session, row.owner_id)
         result = _job_dict(session, row)
+    if result["status"] not in {"queued", "running"}:
+        _cleanup_job_previews(job_id)
     _wake_jobs(scheduled_batch_job_ids)
     return result
 
@@ -3666,6 +4332,7 @@ def delete_job(job_id: str, owner_id: Optional[int] = None) -> bool:
                     image_storage.delete_backup_object(asset.id, asset.mime)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("无法删除备份生图结果 %s：%s", asset.id, type(exc).__name__)
+    _cleanup_job_previews(job_id)
     _wake_jobs(scheduled_batch_job_ids)
     return True
 
@@ -4775,6 +5442,7 @@ def delete_image_billing_entry(entry_id: str) -> bool:
 def resume_queued_jobs() -> None:
     """服务重启后继续执行未完成任务。"""
     job_ids: list[str] = []
+    preview_cleanup_ids: list[str] = []
     poll_jobs: dict[str, float] = {}
     current_time = now()
     with SessionLocal.begin() as session:
@@ -4795,6 +5463,7 @@ def resume_queued_jobs() -> None:
                         row.error_code, row.error_message = "IMAGE_TIMEOUT", "生图任务执行超时。"
                     row.finished_at, row.updated_at = current_time, current_time
                     row.worker_id, row.lease_until, row.next_run_at = None, None, None
+                    preview_cleanup_ids.append(row.id)
                     _settle_image_points(session, row, saved_count, "生图任务超时，未生成图片的积分已退回。")
                     pending_outputs = session.scalars(select(ImageJobOutput).where(
                         ImageJobOutput.job_id == row.id, ImageJobOutput.status == "pending",
@@ -4829,6 +5498,7 @@ def resume_queued_jobs() -> None:
                 elif attempt is None:
                     row.status, row.progress = "queued", max(int(row.progress or 0), 10)
                     row.worker_id, row.lease_until, row.next_run_at = None, None, None
+                    preview_cleanup_ids.append(row.id)
                     row.updated_at = current_time
                     job_ids.append(row.id)
                 else:
@@ -4849,6 +5519,8 @@ def resume_queued_jobs() -> None:
                         batch.status, batch.last_error, batch.updated_at = "paused", f"任务 {row.id} 等待人工核对。", current_time
             if row.status == "queued":
                 job_ids.append(row.id)
+    for job_id in preview_cleanup_ids:
+        _cleanup_job_previews(job_id)
     with SessionLocal() as session:
         owner_ids = set(session.scalars(
             select(ImageJobBatch.owner_id).where(ImageJobBatch.status == "active").distinct()
@@ -4862,5 +5534,11 @@ def resume_queued_jobs() -> None:
             image_queue.enqueue(job_id)
         else:
             _spawn(job_id)
+    try:
+        from app.services import image_ecom_quality
+
+        image_ecom_quality.resume_pending_checks()
+    except Exception:  # noqa: BLE001 - 自动质检恢复失败不阻断服务启动
+        logger.warning("恢复电商成图自动质检失败", exc_info=True)
     for job_id, delay in poll_jobs.items():
         _schedule_poll_wakeup(job_id, delay)

@@ -30,6 +30,7 @@ Temu-Box 是用于 Temu 订单成本计算、库存管理和批量报名活动�
 - 库存上传、缓存重建、SKU 查询和明细管理
 - 头程减半名单管理
 - 批量报名活动、默认及自定义 SKC 识别规则
+- 工具箱文件转换：PDF 转 Word、Word 转 PDF、图片合并为 PDF
 - 用户任务记录和管理员任务管理
 - 后台一键热更新（可选）：在网页后台直接「拉代码 → 拉镜像 → 重启 → 健康检查」，见 [DEPLOYMENT.md](DEPLOYMENT.md) 第 7 节方式 C
 - 版本号与更新日志：`VERSION` 记录版本号、`CHANGELOG.md` 记录每个版本改了什么，后台「版本更新」弹窗可查看
@@ -103,6 +104,8 @@ cd frontend; npm run dev           # 前端，5173
 生图模块本地默认使用进程内 fake 渠道闭环。需要验证独立 Worker 时，先配置 `REDIS_URL`，
 再运行 `dev-image-worker-local.ps1`。生产 Docker Compose 会启动 Redis 与 `image-worker`，
 任务事实保存在 PostgreSQL，图片可通过 `IMAGE_STORAGE_MODE=s3` 切换到 MinIO / R2 等 S3 兼容存储。
+
+PDF 工具的 Word 转 PDF 依赖 LibreOffice Writer。Docker 镜像会安装该组件，本地 Windows 开发环境需单独安装 LibreOffice 并将 `soffice` 加入 `PATH`。
 
 启动脚本都会读根部 `.env` 注入环境变量。具体的前置条件、验证方式和已知陷阱见
 [docs/context/RUNBOOK.md](docs/context/RUNBOOK.md)。

@@ -130,6 +130,46 @@ def test_admin_can_view_and_update_system_settings_with_live_pool_apply():
     task_manager.apply_pool_settings(system.get())
 
 
+def test_admin_can_update_pdf_tool_limits_and_apply_conversion_concurrency():
+    from app.services import pdf_tools
+
+    original = system.get()
+    original_pdf = {key: original[key] for key in pdf_tools.PUBLIC_SETTINGS_KEYS}
+    password = "pdfsettingspass"
+    create_user("pdf_settings_admin", hash_password(password), role="admin", status="approved")
+    try:
+        with TestClient(app) as client:
+            login = client.post(
+                "/api/auth/login",
+                json={"username": "pdf_settings_admin", "password": password},
+            )
+            assert login.status_code == 200
+
+            payload = client.get("/api/admin/tools/pdf-tools/settings").json()
+            payload.update({
+                "pdf_upload_limit_mb": 80,
+                "pdf_max_pages": 240,
+                "pdf_max_images": 45,
+                "pdf_image_dpi": 300,
+                "pdf_conversion_workers": 1,
+            })
+            saved = client.put("/api/admin/tools/pdf-tools/settings", json=payload)
+
+            assert saved.status_code == 200
+            assert saved.json()["pdf_image_dpi"] == 300
+            assert client.get("/api/tools/pdf-tools/settings").json()["pdf_upload_limit_mb"] == 80
+            assert pdf_tools._CONVERSION_LIMITER.acquire(wait=False)
+            assert not pdf_tools._CONVERSION_LIMITER.acquire(wait=False)
+            pdf_tools._CONVERSION_LIMITER.release()
+
+            invalid = dict(payload)
+            invalid["pdf_image_dpi"] = 40
+            assert client.put("/api/admin/tools/pdf-tools/settings", json=invalid).status_code == 422
+    finally:
+        settings = system.update(original_pdf)
+        pdf_tools.apply_settings(settings)
+
+
 def test_show_company_badge_setting_persists():
     """界面开关必须能存进去。
 

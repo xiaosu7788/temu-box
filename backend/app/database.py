@@ -460,6 +460,26 @@ class ImageJobOutput(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
+class ImageJobPreview(Base):
+    """运行中任务的临时生成预览；任务结束后不保留。"""
+
+    __tablename__ = "image_job_previews"
+    __table_args__ = (UniqueConstraint("job_id", "request_index", name="uq_image_job_preview_slot"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    job_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    request_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    storage_key: Mapped[str] = mapped_column(String(1024), nullable=False)
+    mime: Mapped[str] = mapped_column(String(64), default="image/webp", server_default="image/webp")
+    bytes: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    width: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    height: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    partial_index: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
 class ImageJobBatch(Base):
     """持久化多提示词批次。"""
 
@@ -479,6 +499,110 @@ class ImageJobBatch(Base):
     finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class ImageEcomProject(Base):
+    """电商套图项目：保存商品、风格锁和整套生成快照。"""
+
+    __tablename__ = "image_ecom_projects"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    request_key: Mapped[str] = mapped_column(String(160), default="", server_default="", index=True)
+    title: Mapped[str] = mapped_column(String(160), nullable=False)
+    platform: Mapped[str] = mapped_column(String(40), default="", server_default="")
+    category: Mapped[str] = mapped_column(String(80), default="", server_default="")
+    product_name: Mapped[str] = mapped_column(String(160), nullable=False)
+    product_json: Mapped[str] = mapped_column(Text, default="{}", server_default="{}")
+    style_lock_json: Mapped[str] = mapped_column(Text, default="{}", server_default="{}")
+    style_lock_hash: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    package_key: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    params_json: Mapped[str] = mapped_column(Text, default="{}", server_default="{}")
+    status: Mapped[str] = mapped_column(String(24), default="creating", server_default="creating", index=True)
+    batch_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    last_error: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
+
+
+class ImageEcomSlot(Base):
+    """电商套图的单个图片槽位，绑定到一个普通生图任务。"""
+
+    __tablename__ = "image_ecom_slots"
+    __table_args__ = (UniqueConstraint("project_id", "slot_key", name="uq_image_ecom_slot_project_key"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    project_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    slot_key: Mapped[str] = mapped_column(String(80), nullable=False)
+    section: Mapped[str] = mapped_column(String(24), default="hero", server_default="hero")
+    order_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    title: Mapped[str] = mapped_column(String(160), nullable=False)
+    template_id: Mapped[str] = mapped_column(String(80), nullable=False)
+    template_name: Mapped[str] = mapped_column(String(160), nullable=False)
+    template_version: Mapped[str] = mapped_column(String(32), default="", server_default="")
+    variant: Mapped[str] = mapped_column(String(80), default="", server_default="")
+    size: Mapped[str] = mapped_column(String(32), default="1:1", server_default="1:1")
+    candidate_count: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    use_reference: Mapped[bool] = mapped_column(Boolean, default=True, server_default=sa_true(), nullable=False)
+    compiled_prompt: Mapped[str] = mapped_column(Text, nullable=False)
+    negative_prompt: Mapped[str] = mapped_column(Text, default="", server_default="")
+    render_json: Mapped[str] = mapped_column(Text, default="{}", server_default="{}")
+    job_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    selected_asset_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class ImageEcomStylePreset(Base):
+    """可跨项目复用的 Campaign Style Lock。"""
+
+    __tablename__ = "image_ecom_style_presets"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    style_lock_json: Mapped[str] = mapped_column(Text, default="{}", server_default="{}")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ImageEcomProductArchive(Base):
+    """可复用的商品资料档案；参考图仍按上传对象归属校验。"""
+
+    __tablename__ = "image_ecom_product_archives"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    platform: Mapped[str] = mapped_column(String(40), default="", server_default="")
+    category: Mapped[str] = mapped_column(String(80), default="", server_default="")
+    copy_language: Mapped[str] = mapped_column(String(16), default="auto", server_default="auto")
+    product_json: Mapped[str] = mapped_column(Text, default="{}", server_default="{}")
+    references_json: Mapped[str] = mapped_column(Text, default="[]", server_default="[]")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ImageBrandAsset(Base):
+    """用户级品牌资产：Logo、字体与图标素材。"""
+
+    __tablename__ = "image_brand_assets"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    filename: Mapped[str] = mapped_column(String(255), default="", server_default="")
+    storage_key: Mapped[str] = mapped_column(String(1024), nullable=False)
+    mime: Mapped[str] = mapped_column(String(64), nullable=False)
+    bytes: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    metadata_json: Mapped[str] = mapped_column(Text, default="{}", server_default="{}")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
+    deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class PermissionGroup(Base):
@@ -1124,7 +1248,11 @@ def _safe_add_column_sql(table_name: str, column) -> Optional[str]:
     if default is not None:
         arg = getattr(default, "arg", None)
         if isinstance(arg, str):
-            default_sql = f"DEFAULT {arg}"
+            value = arg.strip()
+            if value.upper() in {"CURRENT_TIMESTAMP", "NULL"} or value.startswith(("'", '"')):
+                default_sql = f"DEFAULT {value}"
+            else:
+                default_sql = "DEFAULT '" + arg.replace("'", "''") + "'"
         elif isinstance(arg, (int, float)):
             default_sql = f"DEFAULT {arg}"
         elif isinstance(arg, bool):

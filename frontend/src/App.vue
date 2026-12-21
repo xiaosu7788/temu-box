@@ -21,7 +21,7 @@ import {
   Setting,
   Shop,
 } from '@element-plus/icons-vue'
-import { getMe, getStatus, logout } from './api'
+import { getMe, getStatus, isUnauthorizedError, logout } from './api'
 import type { User } from './types'
 import { applyPermissions, allowedModules as permModules, allowedStoreModules as permStoreModules, canVisit, canVisitAdmin, firstAllowedAdminPath, firstAllowedPath, hasAnyAdminAccess, isAdminUser } from './permissions'
 import AuthView from './views/AuthView.vue'
@@ -43,6 +43,10 @@ const showCompanyBadge = ref(true)
 const mobileMenu = ref(false)
 const authLoading = ref(true)
 const user = ref<User | null>(null)
+const backendUnavailable = ref(false)
+const backendRetrying = ref(false)
+let reconnectTimer: number | undefined
+let reconnectInFlight = false
 const pageTitle = computed(() => String(route.meta.title || '工作台'))
 const paletteOpen = ref(false)
 const displayName = computed(() => user.value?.display_name || user.value?.username || '')
@@ -143,7 +147,7 @@ function handleGroupClick(path: string): void {
 }
 
 function isActive(item: NavItem): boolean {
-  return item.children ? route.path.startsWith(item.path) : route.path === item.path
+  return item.children ? route.path.startsWith(item.path) : route.path === item.path || route.path.startsWith(`${item.path}/`)
 }
 
 // 进入店铺任一子页时自动展开分组
@@ -192,17 +196,71 @@ function ensureLanding() {
   router.replace(firstAllowedAdminPath() || '/no-access')
 }
 
+function clearReconnectTimer() {
+  if (reconnectTimer !== undefined) {
+    window.clearTimeout(reconnectTimer)
+    reconnectTimer = undefined
+  }
+}
+
+function scheduleReconnect() {
+  clearReconnectTimer()
+  if (user.value || !backendUnavailable.value) return
+  reconnectTimer = window.setTimeout(() => {
+    void retryBackendConnection()
+  }, 3000)
+}
+
+async function retryBackendConnection() {
+  if (reconnectInFlight || user.value) return
+  reconnectInFlight = true
+  backendRetrying.value = true
+  try {
+    const nextUser = await getMe()
+    backendUnavailable.value = false
+    clearReconnectTimer()
+    authenticated(nextUser)
+  } catch (error) {
+    if (isUnauthorizedError(error)) {
+      backendUnavailable.value = false
+      clearReconnectTimer()
+      user.value = null
+      applyStoreFeature(null)
+      applyPermissions(null)
+      setHomeCompany('')
+    } else if (backendUnavailable.value) {
+      scheduleReconnect()
+    }
+  } finally {
+    reconnectInFlight = false
+    backendRetrying.value = false
+  }
+}
+
 async function bootstrap() {
-  try { user.value = await getMe() } catch { user.value = null } finally { authLoading.value = false }
-  applyStoreFeature(user.value)
-  applyPermissions(user.value)
-  // 记录自己绑定的公司名：切换器与面包屑用它显示「我的公司」的真实名字
-  setHomeCompany(user.value?.company_name || '')
-  ensureLanding()
-  if (user.value) checkHealth()
+  try {
+    const nextUser = await getMe()
+    backendUnavailable.value = false
+    authenticated(nextUser)
+  } catch (error) {
+    user.value = null
+    applyStoreFeature(null)
+    applyPermissions(null)
+    setHomeCompany('')
+    if (isUnauthorizedError(error)) {
+      backendUnavailable.value = false
+    } else {
+      backendUnavailable.value = true
+      scheduleReconnect()
+    }
+  } finally {
+    authLoading.value = false
+  }
 }
 
 function authenticated(nextUser: User) {
+  backendUnavailable.value = false
+  clearReconnectTimer()
   user.value = nextUser
   applyStoreFeature(nextUser)
   applyPermissions(nextUser)
@@ -213,6 +271,8 @@ function authenticated(nextUser: User) {
 
 async function signOut() {
   await logout()
+  backendUnavailable.value = false
+  clearReconnectTimer()
   user.value = null
   applyPermissions(null)
   applyStoreFeature(null)
@@ -244,12 +304,28 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onGlobalKeydown)
+  clearReconnectTimer()
 })
 </script>
 
 <template>
   <el-config-provider :locale="zhCn">
-  <AuthView v-if="!authLoading && !user" @authenticated="authenticated" />
+  <div v-if="!authLoading && !user && backendUnavailable" class="auth-shell backend-reconnect-shell">
+    <section class="backend-reconnect-card">
+      <div class="backend-reconnect-mark">API</div>
+      <h1>后端服务暂时不可用</h1>
+      <p>登录状态仍保留。服务恢复后会自动重新连接，无需重新登录。</p>
+      <button
+        type="button"
+        class="backend-reconnect-button"
+        :disabled="backendRetrying"
+        @click="retryBackendConnection"
+      >
+        {{ backendRetrying ? '正在重连…' : '立即重试' }}
+      </button>
+    </section>
+  </div>
+  <AuthView v-else-if="!authLoading && !user" @authenticated="authenticated" />
   <AdminLayout v-else-if="user && isAdminRoute" :user="user" :online="online" @sign-out="signOut">
     <router-view />
   </AdminLayout>
@@ -365,7 +441,7 @@ onBeforeUnmount(() => {
           </el-dropdown>
         </div>
       </header>
-      <main class="page-content" :class="{ 'page-content--fixed': fixedDataPage, 'page-content--inventory': inventoryPage, 'page-content--image': route.path === '/image' }">
+      <main class="page-content" :class="{ 'page-content--fixed': fixedDataPage, 'page-content--inventory': inventoryPage, 'page-content--image': route.path === '/image' || route.path === '/image/ecom' }">
         <!-- 页面本身按权限渲染，不再整页替换（无权限的地址由路由守卫处理） -->
         <router-view />
       </main>
@@ -378,6 +454,59 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+
+.backend-reconnect-card {
+  width: min(420px, 100%);
+  padding: 36px 32px;
+  border: 1px solid #dde4ec;
+  border-radius: 20px;
+  background: #fff;
+  box-shadow: 0 18px 48px rgba(15, 23, 42, 0.1);
+  text-align: center;
+}
+
+.backend-reconnect-mark {
+  display: grid;
+  width: 52px;
+  height: 52px;
+  margin: 0 auto 16px;
+  place-items: center;
+  border-radius: 15px;
+  background: #1f2937;
+  color: #fff;
+  font-size: 14px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+}
+
+.backend-reconnect-card h1 {
+  margin: 0 0 10px;
+  color: #17212f;
+  font-size: 22px;
+}
+
+.backend-reconnect-card p {
+  margin: 0 0 24px;
+  color: #667085;
+  line-height: 1.7;
+}
+
+.backend-reconnect-button {
+  min-width: 140px;
+  height: 42px;
+  border: 0;
+  border-radius: 10px;
+  background: #2563eb;
+  color: #fff;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.backend-reconnect-button:disabled {
+  cursor: wait;
+  opacity: 0.65;
+}
 
 .store-topbar-target {
   display: flex;

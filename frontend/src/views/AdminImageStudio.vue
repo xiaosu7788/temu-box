@@ -1,16 +1,16 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
-import { Check, Delete, Download, Picture, Plus, Refresh, Search, Setting, VideoPlay } from '@element-plus/icons-vue'
+import { Check, Delete, Download, EditPen, Picture, Plus, Refresh, Search, Setting, VideoPlay } from '@element-plus/icons-vue'
 import { DEFAULT_IMAGE_SIZES, imageSizeLabel } from '../imageStudioOptions'
-import { addAdminImageBillingEntry, backupAdminImageAsset, cancelAdminImageJob, confirmAdminImageJobFailed, createAdminImageChannel, deleteAdminImageAssets, deleteAdminImageBillingEntry, deleteAdminImageChannel, discoverAdminImageModels, getAdminImageAssets, getAdminImageAttempts, getAdminImageBasicSettings, getAdminImageBilling, getAdminImageJob, getAdminImageJobs, getAdminImageLogicalModels, getAdminImagePoints, getAdminImageStorageConfiguration, getAdminImageSummary, grantAdminImagePoints, probeAdminImageChannel, provideAdminImageJobResults, restoreAdminImageAsset, resumeAdminImageJobQuery, retryAdminImageJob, runAdminImageRestoreDrill, saveAdminImageLogicalModel, scanAdminImageBackup, syncAdminImageLogicalModels, toggleAdminImageChannel, updateAdminImageBasicSettings, updateAdminImageChannel, updateAdminImagePointsRule, updateAdminImageStorageLifecycle, updateAdminImageStorageVersioning } from '../api'
-import type { ImageBackupScan, ImageBillingSummary, ImageChannel, ImageJob, ImageJobAttempt, ImageLogicalModel, ImagePointsOverview, ImageStorageConfiguration, ImageStudioDefaults } from '../api'
+import { addAdminImageBillingEntry, backupAdminImageAsset, cancelAdminImageJob, confirmAdminImageJobFailed, createAdminImageChannel, createAdminEcommerceTemplate, deleteAdminImageAssets, deleteAdminImageBillingEntry, deleteAdminImageChannel, deleteAdminEcommerceTemplate, discoverAdminImageModels, getAdminEcommerceSettings, getAdminEcommerceStatistics, getAdminImageAssets, getAdminImageAttempts, getAdminImageBasicSettings, getAdminImageBilling, getAdminImageCapabilityMatrix, getAdminImageJob, getAdminImageJobs, getAdminImageLogicalModels, getAdminImagePoints, getAdminImageStorageConfiguration, getAdminImageSummary, grantAdminImagePoints, probeAdminImageChannel, provideAdminImageJobResults, restoreAdminImageAsset, resumeAdminImageJobQuery, retryAdminImageJob, runAdminImageRestoreDrill, saveAdminImageLogicalModel, scanAdminImageBackup, syncAdminImageLogicalModels, toggleAdminImageChannel, updateAdminEcommerceSettings, updateAdminEcommerceTemplate, updateAdminImageBasicSettings, updateAdminImageChannel, updateAdminImagePointsRule, updateAdminImageStorageLifecycle, updateAdminImageStorageVersioning } from '../api'
+import type { AdminEcomSettings, AdminEcomStatistics, ChannelCapabilityRow, EcomAdminPackage, EcomAdminPackageSlot, EcomAdminTemplate, EcomPlatformRule, EcomReservedZone, ImageBackupScan, ImageBillingSummary, ImageChannel, ImageJob, ImageJobAttempt, ImageLogicalModel, ImagePointsOverview, ImageStorageConfiguration, ImageStudioDefaults } from '../api'
 import { confirmAction, notifyError, notifySuccess, notifyWarning } from '../feedback'
 
-type AdminTab = 'overview' | 'basic' | 'jobs' | 'attempts' | 'channels' | 'storage' | 'points'
+type AdminTab = 'overview' | 'basic' | 'ecom' | 'jobs' | 'attempts' | 'channels' | 'storage' | 'points'
 const activeTab = ref<AdminTab>('overview')
 const storageWorkspace = ref<'external' | 'backup' | 'billing'>('external')
 const backupView = ref<'scan' | 'media'>('scan')
-const channelWorkspace = ref<'management' | 'protocols' | 'logical'>('management')
+const channelWorkspace = ref<'management' | 'protocols' | 'logical' | 'capabilities'>('management')
 const loading = ref(false)
 const summary = ref<{ total: number; counts: Record<string, number>; channels: ImageChannel[]; availability: Record<string, unknown> } | null>(null)
 const jobs = ref<ImageJob[]>([])
@@ -94,7 +94,7 @@ type ChannelModelRoute = ImageChannel['model_routes'][number]
 const form = reactive({ name: '', protocol: 'openai' as ChannelProtocol, auth_mode: 'bearer' as ImageChannel['auth_mode'], auth_header: '', auth_prefix: '', create_path: '', edit_path: '', query_path: '', base_url: '', model: 'temu-box-demo', models_text: 'temu-box-demo', api_key: '', cost_per_image: 0, cost_currency: 'USD', enabled: true, priority: 100 })
 const modelRoutes = ref<ChannelModelRoute[]>([])
 const routeModel = ref('')
-const routeDraft = reactive({ api_format: 'openai' as 'openai' | 'compatible', protocol: '' as '' | ImageChannel['protocol'], create_path: '', edit_path: '', query_path: '', result_field: '', request_template: '', supports_reference_image: true })
+const routeDraft = reactive({ api_format: 'openai' as 'openai' | 'compatible', protocol: '' as '' | ImageChannel['protocol'], create_path: '', edit_path: '', query_path: '', result_field: '', request_template: '', supports_reference_image: true, stream_previews: false })
 const protocolDefinitions = [
   { id: 'openai', label: 'OpenAI', description: 'OpenAI Images API，文生图使用 generations，参考图编辑使用 edits。', baseUrl: 'https://api.example.com/v1', modelsPath: '/models', reference: '参考图和遮罩使用 multipart/form-data。' },
   { id: 'sub2api', label: 'sub2api', description: '聚合接口，参考素材通过 JSON image_urls 字段提交。', baseUrl: 'https://gateway.example.com/v1', modelsPath: '/models', reference: '适用于支持 JSON 图生图的 sub2api 网关。' },
@@ -123,6 +123,97 @@ const basicFormatOptions = computed(() => selectedBasicModel.value?.capabilities
   ? selectedBasicModel.value.capabilities.output_formats
   : ['png', 'jpeg', 'webp'])
 const basicMaxCount = computed(() => Math.min(4, Number(selectedBasicModel.value?.capabilities.max_images_per_job || 4)))
+const ecomSettingsLoading = ref(false)
+const ecomSettingsSaving = ref(false)
+const ecomStatisticsLoading = ref(false)
+const ecomStatistics = ref<AdminEcomStatistics | null>(null)
+const capabilityRows = ref<ChannelCapabilityRow[]>([])
+const capabilityLoading = ref(false)
+const ECOM_PLATFORM_NAMES = ['Temu', 'Amazon', 'Shopify', '社媒内容', '通用电商']
+const ECOM_SIZE_OPTIONS = ['1:1', '4:3', '3:4', '3:2', '2:3', '16:9', '9:16']
+const ECOM_PLATFORM_RULE_DEFAULTS: Record<string, EcomPlatformRule> = {
+  Temu: { hero_size: '1:1', detail_size: '3:4', safe_margin_pct: 4, whitespace_pct: 20, reserved_canvas: [1000, 1000], reserved_zones: [] },
+  Amazon: { hero_size: '1:1', detail_size: '3:4', safe_margin_pct: 4, whitespace_pct: 22, reserved_canvas: [1000, 1000], reserved_zones: [] },
+  Shopify: { hero_size: '1:1', detail_size: '3:4', safe_margin_pct: 5, whitespace_pct: 20, reserved_canvas: [1000, 1000], reserved_zones: [] },
+  社媒内容: { hero_size: '1:1', detail_size: '3:4', safe_margin_pct: 6, whitespace_pct: 18, reserved_canvas: [1000, 1000], reserved_zones: [] },
+  通用电商: { hero_size: '1:1', detail_size: '3:4', safe_margin_pct: 4, whitespace_pct: 20, reserved_canvas: [1000, 1000], reserved_zones: [] },
+}
+const ECOM_GROUP_OPTIONS = [
+  { value: 'hero', label: '主图' },
+  { value: 'detail', label: '详情页' },
+  { value: 'marketing', label: '营销图' },
+] as const
+const ECOM_SECTION_OPTIONS = ECOM_GROUP_OPTIONS
+const ECOM_RESERVED_POSITIONS = [
+  { value: 'top_left', label: '左上' },
+  { value: 'top_center', label: '顶部居中' },
+  { value: 'top_right', label: '右上' },
+  { value: 'middle_left', label: '左侧居中' },
+  { value: 'middle_right', label: '右侧居中' },
+  { value: 'bottom_left', label: '左下' },
+  { value: 'bottom_center', label: '底部居中' },
+  { value: 'bottom_right', label: '右下' },
+]
+const platformZoneDialogVisible = ref(false)
+const platformZoneTarget = ref('')
+const platformZoneDraft = reactive<{ reserved_canvas: number[]; reserved_zones: EcomReservedZone[] }>({
+  reserved_canvas: [1000, 1000],
+  reserved_zones: [],
+})
+
+function cloneEcomValue<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T
+}
+
+const ecomSettings = reactive<AdminEcomSettings>({
+  default_package_key: 'full',
+  default_candidate_count: 1,
+  analysis_channel_id: '',
+  analysis_model: '',
+  analysis_path: 'chat/completions',
+  qa_enabled: true,
+  disabled_template_ids: [],
+  disabled_package_keys: [],
+  custom_packages: [],
+  platform_rules: Object.fromEntries(
+    Object.entries(ECOM_PLATFORM_RULE_DEFAULTS).map(([key, value]) => [key, { ...value }]),
+  ),
+  assistant: { configured: false, reason: '', model: '' },
+  templates: [],
+  packages: [],
+  channels: [],
+})
+const selectedEcomChannel = computed(() => ecomSettings.channels.find((channel) => channel.id === ecomSettings.analysis_channel_id))
+const ecomModelSuggestions = computed(() => selectedEcomChannel.value?.models || [])
+const ecomEnabledPackages = computed(() => ecomSettings.packages.filter((item) => item.enabled))
+const ecomPackageTemplateOptions = computed(() => ecomSettings.templates)
+const ecomTemplateDialogVisible = ref(false)
+const ecomTemplateSaving = ref(false)
+const ecomTemplateEditing = ref<EcomAdminTemplate | null>(null)
+const ecomTemplateForm = reactive({
+  id: '',
+  name: '',
+  groups: ['hero'] as Array<'hero' | 'detail' | 'marketing'>,
+  keywordsText: '',
+  triggersText: '',
+  supportsReference: true,
+  promptFields: [] as Array<{ key: string; value: string }>,
+  variantsJson: '{}',
+  defaultsJson: '{}',
+  categoryTipsJson: '{}',
+  examplesText: '',
+  antiAiTips: '',
+})
+const ecomPackageDialogVisible = ref(false)
+const ecomPackageSaving = ref(false)
+const ecomPackageEditing = ref<EcomAdminPackage | null>(null)
+const ecomPackageForm = reactive({
+  key: '',
+  name: '',
+  description: '',
+  slots: [] as EcomAdminPackageSlot[],
+})
+const ecomPackageReadonly = computed(() => ecomPackageEditing.value?.builtin === true)
 
 const sizeLabel = imageSizeLabel
 
@@ -158,6 +249,413 @@ async function saveImageBasicSettings() {
     await loadSummary()
     notifySuccess('生图基础配置已保存')
   } catch (error) { notifyError(error) } finally { imageBasicSaving.value = false }
+}
+
+async function loadEcomSettings() {
+  ecomSettingsLoading.value = true
+  ecomStatisticsLoading.value = true
+  try {
+    const [settings, statistics] = await Promise.all([
+      getAdminEcommerceSettings(),
+      getAdminEcommerceStatistics(),
+    ])
+    hydrateEcomSettings(settings)
+    ecomStatistics.value = statistics
+  } catch (error) { notifyError(error) } finally { ecomSettingsLoading.value = false }
+  ecomStatisticsLoading.value = false
+}
+
+async function loadCapabilities() {
+  capabilityLoading.value = true
+  try {
+    capabilityRows.value = await getAdminImageCapabilityMatrix()
+  } catch (error) { notifyError(error) } finally { capabilityLoading.value = false }
+}
+
+function hydrateEcomSettings(settings: AdminEcomSettings) {
+  Object.assign(ecomSettings, cloneEcomValue(settings), {
+    disabled_template_ids: [...settings.disabled_template_ids],
+    disabled_package_keys: [...settings.disabled_package_keys],
+    platform_rules: Object.fromEntries(
+      Object.entries(settings.platform_rules || {}).map(([key, value]) => [key, cloneEcomValue(value)]),
+    ),
+    assistant: { ...settings.assistant },
+    templates: settings.templates.map((item) => cloneEcomValue(item)),
+    packages: settings.packages.map((item) => ({
+      ...cloneEcomValue(item),
+      slots: item.slots.map((slot) => cloneEcomValue(slot)),
+    })),
+    custom_packages: settings.custom_packages.map((item) => cloneEcomValue(item)),
+    channels: settings.channels.map((item) => ({ ...item, models: [...item.models] })),
+  })
+}
+
+function mergeSavedEcomTemplates(saved: AdminEcomSettings) {
+  ecomSettings.templates = saved.templates.map((item) => cloneEcomValue(item))
+  ecomSettings.disabled_template_ids = [...saved.disabled_template_ids]
+  for (const pkg of ecomSettings.packages) {
+    for (const slot of pkg.slots) {
+      const template = ecomSettings.templates.find((item) => item.id === slot.template_id)
+      if (template) slot.template_name = template.name
+    }
+  }
+}
+
+function ecomSettingsPayload(): AdminEcomSettings {
+  return {
+    ...cloneEcomValue(ecomSettings),
+    disabled_template_ids: [...ecomSettings.disabled_template_ids],
+    disabled_package_keys: ecomSettings.packages.filter((item) => !item.enabled).map((item) => item.key),
+    custom_packages: ecomSettings.packages.filter((item) => !item.builtin).map((item) => ({
+      key: item.key,
+      name: item.name,
+      description: item.description,
+      slots: item.slots.map((slot) => ({
+        slot_key: slot.slot_key,
+        section: slot.section,
+        title: slot.title,
+        template_id: slot.template_id,
+        variant: slot.variant,
+        size: slot.size,
+      })),
+    })),
+  }
+}
+
+async function saveEcomSettings() {
+  if (ecomSettingsSaving.value) return false
+  ecomSettingsSaving.value = true
+  try {
+    const saved = await updateAdminEcommerceSettings(ecomSettingsPayload())
+    hydrateEcomSettings(saved)
+    notifySuccess('电商套图配置已保存')
+    return true
+  } catch (error) {
+    notifyError(error)
+    return false
+  } finally {
+    ecomSettingsSaving.value = false
+  }
+}
+
+function openPlatformZoneDialog(platform: string) {
+  const rule = ecomSettings.platform_rules[platform] || ECOM_PLATFORM_RULE_DEFAULTS[platform]
+  platformZoneTarget.value = platform
+  platformZoneDraft.reserved_canvas = [...(rule.reserved_canvas || [1000, 1000])]
+  platformZoneDraft.reserved_zones = cloneEcomValue(rule.reserved_zones || [])
+  platformZoneDialogVisible.value = true
+}
+
+function addPlatformZone() {
+  const canvasWidth = Math.max(100, Number(platformZoneDraft.reserved_canvas[0]) || 1000)
+  const canvasHeight = Math.max(100, Number(platformZoneDraft.reserved_canvas[1]) || 1000)
+  platformZoneDraft.reserved_zones.push({
+    id: `zone-${Date.now().toString(36)}`,
+    name: '',
+    section: 'all',
+    position: 'top_right',
+    x: Math.round(canvasWidth * 0.75),
+    y: 0,
+    width: Math.round(canvasWidth * 0.25),
+    height: Math.round(canvasHeight * 0.08),
+    kind: 'ui',
+  })
+}
+
+function removePlatformZone(index: number) {
+  platformZoneDraft.reserved_zones.splice(index, 1)
+}
+
+function applyPlatformZonePosition(zone: EcomReservedZone) {
+  const [canvasWidth, canvasHeight] = platformZoneDraft.reserved_canvas
+  const [vertical, horizontal = 'center'] = zone.position.split('_')
+  zone.x = horizontal === 'left'
+    ? 0
+    : horizontal === 'right' ? Math.max(0, canvasWidth - zone.width) : Math.max(0, Math.round((canvasWidth - zone.width) / 2))
+  zone.y = vertical === 'top'
+    ? 0
+    : vertical === 'bottom' ? Math.max(0, canvasHeight - zone.height) : Math.max(0, Math.round((canvasHeight - zone.height) / 2))
+}
+
+function applyPlatformZones() {
+  if (!platformZoneTarget.value) return
+  const rule = ecomSettings.platform_rules[platformZoneTarget.value]
+  rule.reserved_canvas = [...platformZoneDraft.reserved_canvas]
+  rule.reserved_zones = cloneEcomValue(platformZoneDraft.reserved_zones)
+  platformZoneDialogVisible.value = false
+}
+
+function queryEcomModels(query: string, callback: (items: Array<{ value: string }>) => void) {
+  const value = query.trim().toLowerCase()
+  callback(
+    ecomModelSuggestions.value
+      .filter((item) => item.toLowerCase().includes(value))
+      .map((item) => ({ value: item })),
+  )
+}
+
+function setEcomTemplateEnabled(templateId: string, value: string | number | boolean) {
+  const next = new Set(ecomSettings.disabled_template_ids)
+  if (Boolean(value)) next.delete(templateId)
+  else next.add(templateId)
+  ecomSettings.disabled_template_ids = [...next]
+}
+
+function setEcomPackageEnabled(packageKey: string, value: string | number | boolean) {
+  const enabled = Boolean(value)
+  if (!enabled && ecomEnabledPackages.value.length === 1 && ecomEnabledPackages.value[0]?.key === packageKey) {
+    notifyError(new Error('至少保留一个启用的套图方案'))
+    return
+  }
+  const pkg = ecomSettings.packages.find((item) => item.key === packageKey)
+  if (!pkg) return
+  pkg.enabled = enabled
+  const next = new Set(ecomSettings.disabled_package_keys)
+  if (enabled) next.delete(packageKey)
+  else next.add(packageKey)
+  ecomSettings.disabled_package_keys = [...next]
+  if (!enabled && ecomSettings.default_package_key === packageKey) {
+    ecomSettings.default_package_key = ecomEnabledPackages.value[0]?.key || 'hero'
+  }
+}
+
+function resetEcomTemplateForm() {
+  ecomTemplateForm.id = ''
+  ecomTemplateForm.name = ''
+  ecomTemplateForm.groups = ['hero']
+  ecomTemplateForm.keywordsText = ''
+  ecomTemplateForm.triggersText = ''
+  ecomTemplateForm.supportsReference = true
+  ecomTemplateForm.promptFields = []
+  ecomTemplateForm.variantsJson = '{}'
+  ecomTemplateForm.defaultsJson = '{}'
+  ecomTemplateForm.categoryTipsJson = '{}'
+  ecomTemplateForm.examplesText = ''
+  ecomTemplateForm.antiAiTips = ''
+}
+
+function openEcomTemplateDialog(template?: EcomAdminTemplate) {
+  resetEcomTemplateForm()
+  ecomTemplateEditing.value = template || null
+  if (template) {
+    ecomTemplateForm.id = template.id
+    ecomTemplateForm.name = template.name
+    ecomTemplateForm.groups = [...template.groups]
+    ecomTemplateForm.keywordsText = template.keywords.join(', ')
+    ecomTemplateForm.triggersText = template.trigger_phrases.join('\n')
+    ecomTemplateForm.supportsReference = template.supports_image_reference
+    ecomTemplateForm.promptFields = Object.entries(template.prompt_template || {}).map(([key, value]) => ({ key, value }))
+    ecomTemplateForm.variantsJson = JSON.stringify(template.variants || {}, null, 2)
+    ecomTemplateForm.defaultsJson = JSON.stringify(template.defaults || {}, null, 2)
+    ecomTemplateForm.categoryTipsJson = JSON.stringify(template.category_tips || {}, null, 2)
+    ecomTemplateForm.examplesText = (template.examples || []).join('\n')
+    ecomTemplateForm.antiAiTips = template.anti_ai_tips || ''
+  } else {
+    ecomTemplateForm.promptFields = [
+      { key: 'type', value: 'e-commerce product image' },
+      { key: 'subject', value: '{product_description}' },
+      { key: 'background', value: '{bg} studio background' },
+      { key: 'composition', value: 'centered product with generous negative space' },
+    ]
+  }
+  ecomTemplateDialogVisible.value = true
+}
+
+function addEcomPromptField() {
+  ecomTemplateForm.promptFields.push({ key: '', value: '' })
+}
+
+function removeEcomPromptField(index: number) {
+  ecomTemplateForm.promptFields.splice(index, 1)
+}
+
+function parseEcomJsonObject(value: string, label: string): Record<string, unknown> {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(value.trim() || '{}')
+  } catch {
+    throw new Error(`${label}不是有效的 JSON`)
+  }
+  if (!parsed || Array.isArray(parsed) || typeof parsed !== 'object') {
+    throw new Error(`${label}必须是 JSON 对象`)
+  }
+  return parsed as Record<string, unknown>
+}
+
+async function saveEcomTemplate() {
+  if (ecomTemplateSaving.value) return
+  const templateId = (ecomTemplateEditing.value?.id || ecomTemplateForm.id).trim().toLowerCase()
+  const name = ecomTemplateForm.name.trim()
+  if (!templateId) return notifyError(new Error('请输入模板 ID'))
+  if (!name) return notifyError(new Error('请输入模板名称'))
+  if (!ecomTemplateForm.groups.length) return notifyError(new Error('请选择模板分组'))
+  let promptTemplate: Record<string, string>
+  try {
+    promptTemplate = {}
+    for (const field of ecomTemplateForm.promptFields) {
+      const key = field.key.trim()
+      if (!key) continue
+      if (Object.prototype.hasOwnProperty.call(promptTemplate, key)) {
+        throw new Error(`提示词字段重复：${key}`)
+      }
+      promptTemplate[key] = field.value
+    }
+    if (!Object.keys(promptTemplate).length) throw new Error('请至少填写一个提示词字段')
+    const payload = {
+      id: templateId,
+      name,
+      groups: [...ecomTemplateForm.groups],
+      keywords: ecomTemplateForm.keywordsText.split(/[\n,，]+/).map((item) => item.trim()).filter(Boolean),
+      trigger_phrases: ecomTemplateForm.triggersText.split(/\n+/).map((item) => item.trim()).filter(Boolean),
+      supports_image_reference: ecomTemplateForm.supportsReference,
+      prompt_template: promptTemplate,
+      variants: parseEcomJsonObject(ecomTemplateForm.variantsJson, '风格变体'),
+      defaults: parseEcomJsonObject(ecomTemplateForm.defaultsJson, '默认字段'),
+      category_tips: parseEcomJsonObject(ecomTemplateForm.categoryTipsJson, '类目提示'),
+      examples: ecomTemplateForm.examplesText.split(/\n+/).map((item) => item.trim()).filter(Boolean),
+      anti_ai_tips: ecomTemplateForm.antiAiTips.trim(),
+    }
+    ecomTemplateSaving.value = true
+    const saved = ecomTemplateEditing.value
+      ? await updateAdminEcommerceTemplate(templateId, payload)
+      : await createAdminEcommerceTemplate(payload)
+    mergeSavedEcomTemplates(saved)
+    ecomTemplateDialogVisible.value = false
+    notifySuccess(ecomTemplateEditing.value ? '电商模板已更新' : '电商模板已创建')
+  } catch (error) {
+    notifyError(error instanceof Error ? error : new Error(String(error)))
+  } finally {
+    ecomTemplateSaving.value = false
+  }
+}
+
+async function resetOrDeleteEcomTemplate(template: EcomAdminTemplate) {
+  const custom = template.custom
+  const action = custom ? '删除' : '恢复默认'
+  if (!await confirmAction(`${action}模板「${template.name}」？`, `${action}模板`)) return
+  try {
+    const saved = await deleteAdminEcommerceTemplate(template.id)
+    mergeSavedEcomTemplates(saved)
+    notifySuccess(custom ? '自定义模板已删除' : '内置模板已恢复默认')
+  } catch (error) {
+    notifyError(error)
+  }
+}
+
+function resetEcomPackageForm() {
+  ecomPackageForm.key = ''
+  ecomPackageForm.name = ''
+  ecomPackageForm.description = ''
+  ecomPackageForm.slots = []
+}
+
+function openEcomPackageDialog(pkg?: EcomAdminPackage) {
+  resetEcomPackageForm()
+  ecomPackageEditing.value = pkg || null
+  if (pkg) {
+    ecomPackageForm.key = pkg.key
+    ecomPackageForm.name = pkg.name
+    ecomPackageForm.description = pkg.description
+    ecomPackageForm.slots = pkg.slots.map((slot) => ({ ...slot }))
+  } else {
+    ecomPackageForm.key = `custom-${Date.now().toString(36).slice(-5)}`
+  }
+  ecomPackageDialogVisible.value = true
+}
+
+function addEcomPackageSlot() {
+  const template = ecomPackageTemplateOptions.value.find((item) => item.enabled) || ecomPackageTemplateOptions.value[0]
+  if (!template) return notifyError(new Error('请先启用至少一个电商模板'))
+  const section = template.groups[0] || 'hero'
+  const suffix = Math.random().toString(36).slice(2, 7)
+  ecomPackageForm.slots.push({
+    slot_key: `${section}-pkg-${ecomPackageForm.key || 'custom'}-${suffix}`,
+    section,
+    title: template.name,
+    template_id: template.id,
+    template_name: template.name,
+    variant: '',
+    size: section === 'detail' ? '3:4' : '1:1',
+  })
+}
+
+function removeEcomPackageSlot(index: number) {
+  ecomPackageForm.slots.splice(index, 1)
+}
+
+function applyEcomPackageTemplate(slot: EcomAdminPackageSlot) {
+  const template = ecomSettings.templates.find((item) => item.id === slot.template_id)
+  if (!template) return
+  slot.title = template.name
+  slot.section = template.groups[0] || 'hero'
+  slot.variant = ''
+  slot.size = slot.section === 'detail' ? '3:4' : '1:1'
+  slot.template_name = template.name
+}
+
+async function saveEcomPackageDraft() {
+  if (ecomPackageSaving.value || ecomPackageReadonly.value) return
+  const key = ecomPackageForm.key.trim().toLowerCase()
+  const name = ecomPackageForm.name.trim()
+  if (!/^[a-z0-9][a-z0-9_-]{1,63}$/.test(key)) {
+    return notifyError(new Error('方案 ID 只能包含小写字母、数字、连字符和下划线'))
+  }
+  if (!name) return notifyError(new Error('请输入方案名称'))
+  if (!ecomPackageForm.slots.length) return notifyError(new Error('请至少添加一个槽位'))
+  if (ecomSettings.packages.some((item) => item.key === key && item.key !== ecomPackageEditing.value?.key)) {
+    return notifyError(new Error(`方案 ID 已存在：${key}`))
+  }
+  const editingKey = ecomPackageEditing.value?.key
+  const nextPackage: EcomAdminPackage = {
+    key,
+    name,
+    description: ecomPackageForm.description.trim(),
+    enabled: ecomPackageEditing.value?.enabled !== false,
+    builtin: false,
+    slots: ecomPackageForm.slots.map((slot) => ({
+      ...slot,
+      title: slot.title.trim() || ecomSettings.templates.find((item) => item.id === slot.template_id)?.name || slot.title,
+      template_name: ecomSettings.templates.find((item) => item.id === slot.template_id)?.name,
+    })),
+  }
+  if (editingKey) {
+    const index = ecomSettings.packages.findIndex((item) => item.key === editingKey)
+    if (index < 0) return notifyError(new Error('自定义套图方案不存在'))
+    ecomSettings.packages.splice(index, 1, nextPackage)
+  } else {
+    ecomSettings.packages.push(nextPackage)
+  }
+  if (nextPackage.enabled) {
+    ecomSettings.disabled_package_keys = ecomSettings.disabled_package_keys.filter((item) => item !== key)
+  }
+  ecomPackageSaving.value = true
+  const saved = await saveEcomSettings()
+  ecomPackageSaving.value = false
+  if (saved) {
+    ecomPackageDialogVisible.value = false
+    notifySuccess(editingKey ? '套图方案已更新' : '套图方案已创建')
+  } else {
+    await loadEcomSettings()
+  }
+}
+
+async function deleteEcomPackage(pkg: EcomAdminPackage) {
+  if (pkg.builtin) return
+  if (!await confirmAction(`删除套图方案「${pkg.name}」？`, '删除套图方案')) return
+  const previous = cloneEcomValue(ecomSettings.packages)
+  const previousDefault = ecomSettings.default_package_key
+  const previousDisabled = [...ecomSettings.disabled_package_keys]
+  ecomSettings.packages = ecomSettings.packages.filter((item) => item.key !== pkg.key)
+  ecomSettings.disabled_package_keys = ecomSettings.disabled_package_keys.filter((item) => item !== pkg.key)
+  if (ecomSettings.default_package_key === pkg.key) {
+    ecomSettings.default_package_key = ecomEnabledPackages.value[0]?.key || 'hero'
+  }
+  const saved = await saveEcomSettings()
+  if (!saved) {
+    ecomSettings.packages = previous
+    ecomSettings.default_package_key = previousDefault
+    ecomSettings.disabled_package_keys = previousDisabled
+  }
 }
 
 watch(() => imageBasicSettings.default_model_id, () => {
@@ -691,6 +1189,24 @@ function providerLabel(channel: ImageChannel) {
   return ({ openai: 'OpenAI Images', sub2api: 'sub2api', 'stable-diffusion': 'Stable Diffusion', compatible: '通用兼容' } as Record<string, string>)[channel.protocol] || 'OpenAI Images'
 }
 
+function percentLabel(value: number | undefined) {
+  return `${Math.round(Number(value || 0) * 100)}%`
+}
+
+function secondsLabel(value: number | null | undefined) {
+  if (value === null || value === undefined) return '—'
+  return `${Number(value).toFixed(value >= 10 ? 0 : 1)}s`
+}
+
+function learningLabel(status: string | undefined) {
+  return ({
+    insufficient: '样本不足',
+    recommended: '推荐',
+    stable: '稳定',
+    watch: '观察',
+  } as Record<string, string>)[status || ''] || '—'
+}
+
 function setProtocol(protocol: ChannelProtocol) {
   const wasFake = form.protocol === 'fake'
   form.protocol = protocol
@@ -719,11 +1235,13 @@ function loadRouteDraft(model: string) {
     result_field: route?.result_field || '',
     request_template: route?.request_template || '',
     supports_reference_image: route?.supports_reference_image ?? true,
+    stream_previews: route?.stream_previews ?? false,
   })
 }
 
 function saveModelRoute() {
   if (!routeModel.value) return
+  const effectiveProtocol = routeDraft.protocol || (form.protocol === 'fake' ? 'openai' : form.protocol)
   const route: ChannelModelRoute = {
     model: routeModel.value,
     api_format: routeDraft.api_format,
@@ -734,7 +1252,7 @@ function saveModelRoute() {
     result_field: routeDraft.result_field,
     request_template: routeDraft.request_template,
     supports_reference_image: routeDraft.supports_reference_image,
-    stream_previews: false,
+    stream_previews: routeDraft.stream_previews && routeDraft.api_format === 'openai' && effectiveProtocol === 'openai',
   }
   modelRoutes.value = [...modelRoutes.value.filter((item) => item.model !== routeModel.value), route]
 }
@@ -756,7 +1274,10 @@ function previewJobAsset(asset: ImageJob['assets'][number], job: ImageJob) {
   }
 }
 function refreshActiveTab() {
-  if (activeTab.value === 'basic') return loadImageBasicSettings()
+  if (activeTab.value === 'basic') {
+    return loadImageBasicSettings()
+  }
+  if (activeTab.value === 'ecom') return loadEcomSettings()
   if (activeTab.value === 'jobs') return loadJobs()
   if (activeTab.value === 'attempts') return loadAttempts()
   if (activeTab.value === 'points') return loadImagePoints()
@@ -774,9 +1295,10 @@ onMounted(() => { void loadSummary() })
 <template>
   <div class="admin-image-page">
     <div class="admin-image-head"><div><div class="admin-image-eyebrow"><el-icon><Setting /></el-icon> 资源与集成</div><h1>生图运维</h1><p>统一管理生图任务、渠道配置、模型健康和结果链路。</p></div><div class="admin-image-head-actions"><el-button :icon="Refresh" :loading="loading" @click="refreshActiveTab">刷新</el-button></div></div>
-    <el-tabs v-model="activeTab" class="admin-image-tabs" @tab-change="(tab: string) => tab === 'basic' ? loadImageBasicSettings() : tab === 'jobs' ? loadJobs() : tab === 'attempts' ? loadAttempts() : tab === 'storage' ? refreshActiveTab() : tab === 'points' ? loadImagePoints() : undefined">
+    <el-tabs v-model="activeTab" class="admin-image-tabs" @tab-change="(tab: string) => tab === 'basic' ? refreshActiveTab() : tab === 'ecom' ? loadEcomSettings() : tab === 'jobs' ? loadJobs() : tab === 'attempts' ? loadAttempts() : tab === 'storage' ? refreshActiveTab() : tab === 'points' ? loadImagePoints() : undefined">
       <el-tab-pane name="overview" label="运行概览" />
       <el-tab-pane name="basic" label="基础配置" />
+      <el-tab-pane name="ecom" label="电商生图配置" />
       <el-tab-pane name="jobs" label="任务记录" />
       <el-tab-pane name="attempts" label="调用记录" />
       <el-tab-pane name="channels" label="模型渠道" />
@@ -873,6 +1395,172 @@ onMounted(() => { void loadSummary() })
       </div>
     </template>
 
+    <template v-else-if="activeTab === 'ecom'">
+      <div v-loading="ecomSettingsLoading" class="ecom-admin-config">
+        <section class="admin-image-card ecom-assistant-config">
+          <div class="admin-image-card-head">
+            <div><h2>电商套图策划</h2></div>
+            <el-tag :type="ecomSettings.assistant.configured ? 'success' : 'info'">
+              {{ ecomSettings.assistant.configured ? '已配置' : '未配置' }}
+            </el-tag>
+          </div>
+          <el-form label-position="top" class="image-basic-form">
+            <div class="image-basic-form-grid">
+              <el-form-item label="默认套图方案">
+                <el-select v-model="ecomSettings.default_package_key" style="width: 100%">
+                  <el-option v-for="item in ecomEnabledPackages" :key="item.key" :label="item.name" :value="item.key" />
+                </el-select>
+              </el-form-item>
+              <el-form-item label="默认每槽候选数">
+                <el-input-number v-model="ecomSettings.default_candidate_count" :min="1" :max="4" controls-position="right" style="width: 100%" />
+              </el-form-item>
+              <el-form-item label="策划渠道">
+                <el-select v-model="ecomSettings.analysis_channel_id" clearable placeholder="选择 OpenAI 兼容渠道" style="width: 100%">
+                  <el-option
+                    v-for="channel in ecomSettings.channels"
+                    :key="channel.id"
+                    :label="`${channel.name} · ${channel.provider}`"
+                    :value="channel.id"
+                  />
+                </el-select>
+              </el-form-item>
+              <el-form-item label="策划模型">
+                <el-autocomplete
+                  v-model="ecomSettings.analysis_model"
+                  :fetch-suggestions="queryEcomModels"
+                  clearable
+                  placeholder="例如 agnes-2.0-flash、gpt-4o-mini"
+                  style="width: 100%"
+                />
+              </el-form-item>
+              <el-form-item label="Chat 接口路径">
+                <el-input v-model="ecomSettings.analysis_path" placeholder="chat/completions" />
+              </el-form-item>
+              <el-form-item label="生成后 AI 视觉质检">
+                <el-switch v-model="ecomSettings.qa_enabled" active-text="启用" inactive-text="关闭" />
+              </el-form-item>
+            </div>
+          </el-form>
+        </section>
+        <section class="admin-image-card ecom-template-config">
+          <div class="admin-image-card-head">
+            <div><h2>电商场景模板</h2></div>
+            <div class="ecom-admin-head-actions">
+              <el-tag effect="plain">{{ ecomSettings.templates.filter((item) => !ecomSettings.disabled_template_ids.includes(item.id)).length }} / {{ ecomSettings.templates.length }} 启用</el-tag>
+              <el-button size="small" type="primary" :icon="Plus" @click="openEcomTemplateDialog()">新增模板</el-button>
+            </div>
+          </div>
+          <div class="ecom-template-admin-grid">
+            <div v-for="template in ecomSettings.templates" :key="template.id" class="ecom-template-admin-row">
+              <el-checkbox
+                :model-value="!ecomSettings.disabled_template_ids.includes(template.id)"
+                @change="(value: string | number | boolean) => setEcomTemplateEnabled(template.id, value)"
+              />
+              <span class="ecom-admin-row-main">
+                <strong>{{ template.name }}</strong>
+                <small>{{ template.groups.map((group) => ({ hero: '主图', detail: '详情页', marketing: '营销图' } as Record<string, string>)[group] || group).join(' / ') }} · {{ template.id }}<template v-if="template.custom"> · 自定义</template><template v-else-if="template.overridden"> · 已修改</template></small>
+              </span>
+              <div class="ecom-admin-row-actions">
+                <el-button link type="primary" :icon="EditPen" @click="openEcomTemplateDialog(template)">编辑</el-button>
+                <el-button v-if="template.custom || template.overridden" link :type="template.custom ? 'danger' : 'warning'" @click="resetOrDeleteEcomTemplate(template)">{{ template.custom ? '删除' : '恢复默认' }}</el-button>
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="admin-image-card ecom-package-config">
+          <div class="admin-image-card-head">
+            <div><h2>套图方案</h2></div>
+            <el-button size="small" type="primary" :icon="Plus" @click="openEcomPackageDialog()">新增方案</el-button>
+          </div>
+          <div class="ecom-package-admin-list">
+            <div v-for="pkg in ecomSettings.packages" :key="pkg.key" class="ecom-package-admin-row">
+              <el-switch
+                :model-value="pkg.enabled"
+                @change="(value: string | number | boolean) => setEcomPackageEnabled(pkg.key, value)"
+              />
+              <span class="ecom-admin-row-main">
+                <strong>{{ pkg.name }}</strong>
+                <small>{{ pkg.key }} · {{ pkg.slots.length }} 个槽位<template v-if="pkg.builtin"> · 内置</template></small>
+              </span>
+              <div class="ecom-admin-row-actions">
+                <el-button link type="primary" @click="openEcomPackageDialog(pkg)">{{ pkg.builtin ? '查看' : '编辑' }}</el-button>
+                <el-button v-if="!pkg.builtin" link type="danger" @click="deleteEcomPackage(pkg)">删除</el-button>
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="admin-image-card ecom-platform-config">
+          <div class="admin-image-card-head">
+            <div><h2>平台尺寸与留白规则</h2></div>
+            <el-button type="primary" :loading="ecomSettingsSaving" @click="saveEcomSettings">保存电商配置</el-button>
+          </div>
+          <div class="ecom-platform-rule-grid">
+            <div class="ecom-platform-rule-head"><span>平台</span><span>主图比例</span><span>详情比例</span><span>安全边距</span><span>最低留白</span><span>固定区</span></div>
+            <div v-for="platform in ECOM_PLATFORM_NAMES" :key="platform" class="ecom-platform-rule-row">
+              <strong>{{ platform }}</strong>
+              <el-select v-model="ecomSettings.platform_rules[platform].hero_size" size="small">
+                <el-option v-for="size in ECOM_SIZE_OPTIONS" :key="size" :label="sizeLabel(size)" :value="size" />
+              </el-select>
+              <el-select v-model="ecomSettings.platform_rules[platform].detail_size" size="small">
+                <el-option v-for="size in ECOM_SIZE_OPTIONS" :key="size" :label="sizeLabel(size)" :value="size" />
+              </el-select>
+              <el-input-number v-model="ecomSettings.platform_rules[platform].safe_margin_pct" :min="0" :max="15" size="small" controls-position="right" />
+              <el-input-number v-model="ecomSettings.platform_rules[platform].whitespace_pct" :min="0" :max="50" size="small" controls-position="right" />
+              <el-button link type="primary" @click="openPlatformZoneDialog(platform)">
+                {{ ecomSettings.platform_rules[platform].reserved_zones?.length || 0 }} 个
+              </el-button>
+            </div>
+          </div>
+        </section>
+        <section v-loading="ecomStatisticsLoading" class="admin-image-card ecom-statistics-card">
+          <div class="admin-image-card-head">
+            <div><h2>效果统计</h2></div>
+            <el-tag effect="plain">{{ ecomStatistics?.summary.runs || 0 }} 次生成</el-tag>
+          </div>
+          <div class="image-stat-grid">
+            <div class="image-stat-card"><span>套图项目</span><strong>{{ ecomStatistics?.summary.projects || 0 }}</strong></div>
+            <div class="image-stat-card is-blue"><span>已完成槽位</span><strong>{{ ecomStatistics?.summary.generated_slots || 0 }}</strong></div>
+            <div class="image-stat-card is-green"><span>生成图片</span><strong>{{ ecomStatistics?.summary.generated_images || 0 }}</strong></div>
+            <div class="image-stat-card is-amber"><span>人工换候选</span><strong>{{ ecomStatistics?.summary.explicit_selections || 0 }}</strong></div>
+            <div class="image-stat-card"><span>质检覆盖</span><strong>{{ ecomStatistics?.summary.qa_checked || 0 }}</strong></div>
+            <div class="image-stat-card is-green"><span>质检均分</span><strong>{{ ecomStatistics?.summary.qa_avg_score ?? '—' }}</strong></div>
+            <div class="image-stat-card"><span>质检通过率</span><strong>{{ percentLabel(ecomStatistics?.summary.qa_pass_rate) }}</strong></div>
+            <div class="image-stat-card" :class="{ 'is-red': (ecomStatistics?.summary.identity_failed || 0) > 0 }"><span>身份不一致</span><strong>{{ ecomStatistics?.summary.identity_failed || 0 }}</strong></div>
+          </div>
+          <div v-if="ecomStatistics?.summary.issue_distribution?.length" class="ecom-issue-distribution">
+            <span v-for="item in ecomStatistics.summary.issue_distribution.slice(0, 8)" :key="item.code">{{ item.code }} · {{ item.count }}</span>
+          </div>
+          <div class="ecom-statistics-grid">
+            <el-table :data="ecomStatistics?.templates.slice(0, 12) || []" size="small">
+              <el-table-column prop="template_name" label="模板" min-width="160" show-overflow-tooltip />
+              <el-table-column prop="runs" label="生成" width="70" />
+              <el-table-column label="成功" width="76"><template #default="scope">{{ percentLabel(scope.row.success_rate) }}</template></el-table-column>
+              <el-table-column label="换选" width="76"><template #default="scope">{{ percentLabel(scope.row.selection_rate) }}</template></el-table-column>
+              <el-table-column prop="retries" label="重做" width="70" />
+              <el-table-column label="质检" width="76"><template #default="scope">{{ percentLabel(scope.row.qa_pass_rate) }}</template></el-table-column>
+              <el-table-column label="均分" width="68"><template #default="scope">{{ scope.row.qa_avg_score ?? '—' }}</template></el-table-column>
+              <el-table-column label="学习" width="88"><template #default="scope">{{ learningLabel(scope.row.learning_status) }} {{ scope.row.quality_score ?? '' }}</template></el-table-column>
+            </el-table>
+            <el-table :data="ecomStatistics?.models.slice(0, 12) || []" size="small">
+              <el-table-column prop="model_id" label="模型" min-width="170" show-overflow-tooltip />
+              <el-table-column prop="runs" label="生成" width="70" />
+              <el-table-column label="成功" width="76"><template #default="scope">{{ percentLabel(scope.row.success_rate) }}</template></el-table-column>
+              <el-table-column label="平均耗时" width="90"><template #default="scope">{{ secondsLabel(scope.row.avg_duration_seconds) }}</template></el-table-column>
+              <el-table-column label="质检" width="76"><template #default="scope">{{ percentLabel(scope.row.qa_pass_rate) }}</template></el-table-column>
+              <el-table-column label="均分" width="68"><template #default="scope">{{ scope.row.qa_avg_score ?? '—' }}</template></el-table-column>
+              <el-table-column label="学习" width="88"><template #default="scope">{{ learningLabel(scope.row.learning_status) }} {{ scope.row.quality_score ?? '' }}</template></el-table-column>
+            </el-table>
+            <el-table class="ecom-candidate-statistics" :data="ecomStatistics?.candidate_usage || []" size="small">
+              <el-table-column label="候选位" width="100"><template #default="scope">第 {{ scope.row.position }} 张</template></el-table-column>
+              <el-table-column prop="selected" label="采用" width="90" />
+              <el-table-column prop="explicit_selections" label="显式换选" width="110" />
+              <el-table-column label="占比" width="90"><template #default="scope">{{ percentLabel(scope.row.share) }}</template></el-table-column>
+            </el-table>
+          </div>
+        </section>
+      </div>
+    </template>
+
     <template v-else-if="activeTab === 'jobs'">
       <section class="admin-image-card job-queue-card">
         <div class="admin-image-filter"><el-input v-model="query" :prefix-icon="Search" clearable placeholder="搜索任务、提示词、用户、模型或渠道" @keyup.enter="changeJobFilter" /><el-select v-model="status" clearable placeholder="全部状态" @change="changeJobFilter"><el-option v-for="item in ['', 'queued', 'running', 'succeeded', 'failed', 'timed_out', 'needs_review', 'cancelled']" :key="item || 'all'" :label="item ? statusLabel(item) : '全部状态'" :value="item" /></el-select><el-button type="primary" @click="changeJobFilter">查询</el-button></div>
@@ -932,10 +1620,11 @@ onMounted(() => { void loadSummary() })
     </template>
 
     <template v-else-if="activeTab === 'channels'">
-      <el-tabs v-model="channelWorkspace" class="channel-workspace-tabs" @tab-change="(tab: string) => tab === 'logical' ? loadLogicalModels() : undefined">
+      <el-tabs v-model="channelWorkspace" class="channel-workspace-tabs" @tab-change="(tab: string) => tab === 'logical' ? loadLogicalModels() : tab === 'capabilities' ? loadCapabilities() : undefined">
         <el-tab-pane name="management" label="渠道管理" />
         <el-tab-pane name="protocols" label="协议中心" />
         <el-tab-pane name="logical" label="逻辑模型" />
+        <el-tab-pane name="capabilities" label="能力矩阵" />
       </el-tabs>
       <section v-if="channelWorkspace === 'management'" class="admin-image-card channel-management">
         <div class="admin-image-card-head">
@@ -999,7 +1688,7 @@ onMounted(() => { void loadSummary() })
           <el-button type="primary" plain @click="openCreate(protocol.id)">使用此协议接入</el-button>
         </section>
       </div>
-      <section v-else class="admin-image-card logical-models-card">
+      <section v-else-if="channelWorkspace === 'logical'" class="admin-image-card logical-models-card">
         <div class="admin-image-card-head"><div><h2>逻辑模型</h2><p>工作台选择逻辑模型，后台按绑定优先级与权重路由到健康渠道，并可设置能力和备用链。</p></div><div class="media-library-actions"><el-tag effect="plain">{{ logicalModels.length }} 个模型</el-tag><el-button :icon="Refresh" :loading="logicalSyncing" @click="syncLogicalModels">同步渠道模型</el-button></div></div>
         <el-table :data="logicalModels" v-loading="logicalModelsLoading" stripe>
           <el-table-column label="逻辑模型" min-width="220"><template #default="scope"><div class="channel-name-cell"><strong>{{ scope.row.nickname }}</strong><code>{{ scope.row.id }}</code></div></template></el-table-column>
@@ -1008,6 +1697,18 @@ onMounted(() => { void loadSummary() })
           <el-table-column label="能力" min-width="180"><template #default="scope"><span class="logical-capability-summary">{{ scope.row.capabilities.max_images_per_job || 4 }} 张 · {{ scope.row.capabilities.supports_reference_image === false ? '无参考图' : '支持参考图' }} · {{ scope.row.base_points }} 积分</span></template></el-table-column>
           <el-table-column label="备用链" min-width="150"><template #default="scope">{{ scope.row.fallback_chain.map((id: string) => logicalModels.find((item) => item.id === id)?.nickname || id).join(' → ') || '无' }}</template></el-table-column>
           <el-table-column label="操作" width="110" align="right"><template #default="scope"><el-button link type="primary" @click="openLogicalEditor(scope.row)">配置</el-button></template></el-table-column>
+        </el-table>
+      </section>
+      <section v-else class="admin-image-card logical-models-card">
+        <div class="admin-image-card-head"><div><h2>渠道能力矩阵</h2></div><el-button :icon="Refresh" :loading="capabilityLoading" @click="loadCapabilities">刷新</el-button></div>
+        <el-table :data="capabilityRows" v-loading="capabilityLoading" stripe>
+          <el-table-column label="渠道 / 模型" min-width="240"><template #default="scope"><div class="channel-name-cell"><strong>{{ scope.row.channel_name }}</strong><code>{{ scope.row.model }}</code></div></template></el-table-column>
+          <el-table-column label="协议" width="150"><template #default="scope"><div class="admin-job-primary"><span>{{ scope.row.protocol }}</span><code>{{ scope.row.api_format }}</code></div></template></el-table-column>
+          <el-table-column label="输入能力" min-width="185"><template #default="scope"><div class="logical-channel-list"><el-tag size="small" :type="scope.row.supports_reference_image ? 'success' : 'info'">{{ scope.row.supports_reference_image ? '参考图' : '无参考图' }}</el-tag><el-tag size="small" :type="scope.row.supports_mask ? 'success' : 'info'">遮罩</el-tag><span>{{ scope.row.max_images_per_job }} 张</span></div></template></el-table-column>
+          <el-table-column label="画幅 / 格式" min-width="220"><template #default="scope"><span class="logical-capability-summary">{{ scope.row.sizes.length ? scope.row.sizes.join(' / ') : '默认画幅' }} · {{ scope.row.output_formats.length ? scope.row.output_formats.join(' / ') : '默认格式' }}</span></template></el-table-column>
+          <el-table-column label="生成中预览" width="125"><template #default="scope"><el-tag size="small" :type="scope.row.stream_previews ? 'success' : 'info'">{{ scope.row.stream_previews ? (scope.row.stream_previews_mode === 'auto' ? '自动' : '已启用') : '未启用' }}</el-tag></template></el-table-column>
+          <el-table-column label="异步查询" width="105"><template #default="scope"><el-tag size="small" :type="scope.row.supports_async_query ? 'success' : 'info'">{{ scope.row.supports_async_query ? '支持' : '无' }}</el-tag></template></el-table-column>
+          <el-table-column label="渠道状态" width="105"><template #default="scope"><el-tag size="small" :type="scope.row.channel_enabled && ['healthy', 'degraded'].includes(scope.row.health_status) ? 'success' : scope.row.health_status === 'cooling' ? 'warning' : 'info'">{{ scope.row.channel_enabled ? scope.row.health_status : '已停用' }}</el-tag></template></el-table-column>
         </el-table>
       </section>
     </template>
@@ -1222,7 +1923,7 @@ onMounted(() => { void loadSummary() })
                   </div>
                   <el-form-item label="请求字段模板"><el-input v-model="routeDraft.request_template" type="textarea" :rows="4" resize="vertical" placeholder="留空使用所选 API 格式默认请求" /></el-form-item>
                   <p class="template-help">支持 model、prompt、negativePrompt、size、quality、count、outputFormat、image_urls、image_url 和 mask_url 模板变量。</p>
-                  <div class="route-editor-actions"><el-checkbox v-model="routeDraft.supports_reference_image">支持参考图</el-checkbox><div><el-button v-if="modelRoutes.some((route) => route.model === routeModel)" text type="danger" @click="clearModelRoute">清除专属路由</el-button><el-button type="primary" plain @click="saveModelRoute">保存此模型路由</el-button></div></div>
+                  <div class="route-editor-actions"><el-checkbox v-model="routeDraft.supports_reference_image">支持参考图</el-checkbox><el-checkbox v-model="routeDraft.stream_previews" :disabled="routeDraft.api_format !== 'openai' || (routeDraft.protocol ? routeDraft.protocol !== 'openai' : form.protocol !== 'openai')">生成中预览</el-checkbox><div><el-button v-if="modelRoutes.some((route) => route.model === routeModel)" text type="danger" @click="clearModelRoute">清除专属路由</el-button><el-button type="primary" plain @click="saveModelRoute">保存此模型路由</el-button></div></div>
                 </div>
               </details>
             </el-form>
@@ -1251,6 +1952,173 @@ onMounted(() => { void loadSummary() })
         </footer>
       </div>
     </el-drawer>
+
+    <el-dialog
+      v-model="ecomTemplateDialogVisible"
+      :title="ecomTemplateEditing ? '编辑电商模板' : '新增电商模板'"
+      width="min(920px, 94vw)"
+    >
+      <el-form label-position="top" class="ecom-admin-dialog-form">
+        <div class="ecom-admin-dialog-grid">
+          <el-form-item label="模板 ID">
+            <el-input v-model="ecomTemplateForm.id" :disabled="Boolean(ecomTemplateEditing)" maxlength="80" placeholder="例如 flat-lay-pro" />
+          </el-form-item>
+          <el-form-item label="模板名称">
+            <el-input v-model="ecomTemplateForm.name" maxlength="120" />
+          </el-form-item>
+          <el-form-item label="适用分组">
+            <el-select v-model="ecomTemplateForm.groups" multiple style="width: 100%">
+              <el-option v-for="item in ECOM_GROUP_OPTIONS" :key="item.value" :label="item.label" :value="item.value" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="参考图">
+            <el-switch v-model="ecomTemplateForm.supportsReference" active-text="支持" inactive-text="不支持" />
+          </el-form-item>
+          <el-form-item label="关键词">
+            <el-input v-model="ecomTemplateForm.keywordsText" placeholder="逗号或换行分隔" />
+          </el-form-item>
+          <el-form-item label="触发短语">
+            <el-input v-model="ecomTemplateForm.triggersText" type="textarea" :rows="2" placeholder="每行一条" />
+          </el-form-item>
+        </div>
+
+        <section class="ecom-admin-dialog-section">
+          <div class="ecom-admin-dialog-section-head">
+            <strong>提示词模板</strong>
+            <el-button size="small" :icon="Plus" @click="addEcomPromptField">添加字段</el-button>
+          </div>
+          <div class="ecom-prompt-field-list">
+            <div v-for="(field, index) in ecomTemplateForm.promptFields" :key="index" class="ecom-prompt-field-row">
+              <el-input v-model="field.key" maxlength="80" placeholder="字段名" />
+              <el-input v-model="field.value" type="textarea" :autosize="{ minRows: 2, maxRows: 6 }" placeholder="提示词内容" />
+              <el-button circle type="danger" plain :icon="Delete" aria-label="删除提示词字段" @click="removeEcomPromptField(index)" />
+            </div>
+          </div>
+        </section>
+
+        <div class="ecom-admin-dialog-grid">
+          <el-form-item label="风格变体（JSON）">
+            <el-input v-model="ecomTemplateForm.variantsJson" type="textarea" :rows="5" class="ecom-json-input" />
+          </el-form-item>
+          <el-form-item label="默认字段（JSON）">
+            <el-input v-model="ecomTemplateForm.defaultsJson" type="textarea" :rows="5" class="ecom-json-input" />
+          </el-form-item>
+          <el-form-item label="类目提示（JSON）">
+            <el-input v-model="ecomTemplateForm.categoryTipsJson" type="textarea" :rows="4" class="ecom-json-input" />
+          </el-form-item>
+          <el-form-item label="示例（每行一条）">
+            <el-input v-model="ecomTemplateForm.examplesText" type="textarea" :rows="4" />
+          </el-form-item>
+        </div>
+        <el-form-item label="通用注意事项">
+          <el-input v-model="ecomTemplateForm.antiAiTips" type="textarea" :rows="2" maxlength="4000" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="ecomTemplateDialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="ecomTemplateSaving" @click="saveEcomTemplate">保存模板</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog
+      v-model="ecomPackageDialogVisible"
+      :title="ecomPackageReadonly ? '查看套图方案' : ecomPackageEditing ? '编辑套图方案' : '新增套图方案'"
+      width="min(860px, 94vw)"
+    >
+      <el-form label-position="top" class="ecom-admin-dialog-form">
+        <div class="ecom-admin-dialog-grid">
+          <el-form-item label="方案 ID">
+            <el-input v-model="ecomPackageForm.key" :disabled="Boolean(ecomPackageEditing)" maxlength="64" placeholder="小写字母、数字、连字符" />
+          </el-form-item>
+          <el-form-item label="方案名称">
+            <el-input v-model="ecomPackageForm.name" :disabled="ecomPackageReadonly" maxlength="120" />
+          </el-form-item>
+        </div>
+        <el-form-item label="方案说明">
+          <el-input v-model="ecomPackageForm.description" :disabled="ecomPackageReadonly" maxlength="500" />
+        </el-form-item>
+        <section class="ecom-admin-dialog-section">
+          <div class="ecom-admin-dialog-section-head">
+            <strong>方案槽位</strong>
+            <el-button v-if="!ecomPackageReadonly" size="small" :icon="Plus" @click="addEcomPackageSlot">添加槽位</el-button>
+          </div>
+          <div class="ecom-package-slot-editor">
+            <div v-for="(slot, index) in ecomPackageForm.slots" :key="`${slot.slot_key}-${index}`" class="ecom-package-slot-row">
+              <el-select
+                v-model="slot.template_id"
+                :disabled="ecomPackageReadonly"
+                filterable
+                placeholder="选择模板"
+                @change="applyEcomPackageTemplate(slot)"
+              >
+                <el-option v-for="template in ecomPackageTemplateOptions" :key="template.id" :label="template.name" :value="template.id" />
+              </el-select>
+              <el-input v-model="slot.title" :disabled="ecomPackageReadonly" placeholder="槽位名称" />
+              <div class="ecom-package-slot-meta">
+                <el-select v-model="slot.section" :disabled="ecomPackageReadonly">
+                  <el-option v-for="item in ECOM_SECTION_OPTIONS" :key="item.value" :label="item.label" :value="item.value" />
+                </el-select>
+                <el-select v-model="slot.variant" :disabled="ecomPackageReadonly" clearable placeholder="默认风格">
+                  <el-option label="默认风格" value="" />
+                  <el-option
+                    v-for="(variant, variantKey) in ecomSettings.templates.find((item) => item.id === slot.template_id)?.variants || {}"
+                    :key="variantKey"
+                    :label="variant.description || String(variantKey)"
+                    :value="String(variantKey)"
+                  />
+                </el-select>
+                <el-select v-model="slot.size" :disabled="ecomPackageReadonly">
+                  <el-option v-for="size in ECOM_SIZE_OPTIONS" :key="size" :label="sizeLabel(size)" :value="size" />
+                </el-select>
+                <el-button v-if="!ecomPackageReadonly" circle type="danger" plain :icon="Delete" aria-label="删除槽位" @click="removeEcomPackageSlot(index)" />
+              </div>
+            </div>
+            <el-empty v-if="!ecomPackageForm.slots.length" :image-size="56" description="暂无槽位" />
+          </div>
+        </section>
+      </el-form>
+      <template #footer>
+        <el-button @click="ecomPackageDialogVisible = false">{{ ecomPackageReadonly ? '关闭' : '取消' }}</el-button>
+        <el-button v-if="!ecomPackageReadonly" type="primary" :loading="ecomPackageSaving" @click="saveEcomPackageDraft">保存方案</el-button>
+      </template>
+    </el-dialog>
+    <el-dialog v-model="platformZoneDialogVisible" :title="`${platformZoneTarget}固定像素预留`" width="900px" destroy-on-close>
+      <div class="platform-zone-dialog">
+        <div class="platform-zone-canvas">
+          <span>参考画布</span>
+          <el-input-number v-model="platformZoneDraft.reserved_canvas[0]" :min="100" :max="4096" :step="100" controls-position="right" />
+          <span>×</span>
+          <el-input-number v-model="platformZoneDraft.reserved_canvas[1]" :min="100" :max="4096" :step="100" controls-position="right" />
+          <el-button type="primary" plain :icon="Plus" @click="addPlatformZone">添加区域</el-button>
+        </div>
+        <div v-if="platformZoneDraft.reserved_zones.length" class="platform-zone-list">
+          <div v-for="(zone, index) in platformZoneDraft.reserved_zones" :key="zone.id" class="platform-zone-row">
+            <el-input v-model="zone.name" placeholder="名称" maxlength="40" />
+            <el-select v-model="zone.section">
+              <el-option label="全部" value="all" />
+              <el-option v-for="item in ECOM_GROUP_OPTIONS" :key="item.value" :label="item.label" :value="item.value" />
+            </el-select>
+            <el-select v-model="zone.position" @change="applyPlatformZonePosition(zone)">
+              <el-option v-for="item in ECOM_RESERVED_POSITIONS" :key="item.value" :label="item.label" :value="item.value" />
+            </el-select>
+            <el-select v-model="zone.kind">
+              <el-option label="界面 / 留白" value="ui" />
+              <el-option label="品牌 Logo" value="logo" />
+            </el-select>
+            <el-input-number v-model="zone.x" :min="0" :max="4095" controls-position="right" />
+            <el-input-number v-model="zone.y" :min="0" :max="4095" controls-position="right" />
+            <el-input-number v-model="zone.width" :min="8" :max="4096" controls-position="right" />
+            <el-input-number v-model="zone.height" :min="8" :max="4096" controls-position="right" />
+            <el-button circle plain type="danger" :icon="Delete" @click="removePlatformZone(index)" />
+          </div>
+        </div>
+        <el-button v-else type="primary" plain :icon="Plus" @click="addPlatformZone">添加固定预留区</el-button>
+      </div>
+      <template #footer>
+        <el-button @click="platformZoneDialogVisible = false">取消</el-button>
+        <el-button type="primary" @click="applyPlatformZones">应用</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -1405,6 +2273,50 @@ onMounted(() => { void loadSummary() })
 .points-ledger-card { padding: 0; overflow: hidden; }
 .points-ledger-card .admin-image-card-head { margin: 0; padding: 16px 20px; }
 .basic-settings-grid { grid-template-columns: minmax(0, 1.35fr) minmax(280px, .65fr); align-items: start; }
+.ecom-admin-config { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 16px; }
+.ecom-assistant-config { grid-column: 1 / -1; }
+.ecom-assistant-config .admin-image-card-head, .ecom-template-config .admin-image-card-head, .ecom-package-config .admin-image-card-head { margin-bottom: 12px; }
+.ecom-admin-head-actions { display: flex; align-items: center; gap: 8px; }
+.ecom-platform-config { grid-column: 1 / -1; }
+.ecom-platform-config .admin-image-card-head { margin-bottom: 12px; }
+.ecom-statistics-card { grid-column: 1 / -1; }
+.ecom-statistics-card .admin-image-card-head { margin-bottom: 12px; }
+.ecom-statistics-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 12px; }
+.ecom-issue-distribution { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+.ecom-issue-distribution span { padding: 4px 8px; color: var(--text-muted); background: var(--surface-subtle); border-radius: 6px; font-size: 10px; }
+.ecom-candidate-statistics { grid-column: 1 / -1; }
+.ecom-platform-rule-grid { display: grid; gap: 6px; }
+.ecom-platform-rule-head, .ecom-platform-rule-row { display: grid; grid-template-columns: minmax(90px, 1fr) minmax(120px, 1.2fr) minmax(120px, 1.2fr) minmax(104px, .8fr) minmax(104px, .8fr) 64px; align-items: center; gap: 10px; }
+.ecom-platform-rule-head { padding: 0 10px; color: var(--text-muted); font-size: 10px; }
+.ecom-platform-rule-row { padding: 7px 10px; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 7px; }
+.ecom-platform-rule-row strong { color: var(--text-strong); font-size: 12px; }
+.ecom-platform-rule-row :deep(.el-select), .ecom-platform-rule-row :deep(.el-input-number) { width: 100%; }
+.platform-zone-dialog { display: grid; gap: 12px; }
+.platform-zone-canvas { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.platform-zone-canvas > span { color: var(--text-muted); font-size: 12px; }
+.platform-zone-canvas :deep(.el-input-number) { width: 130px; }
+.platform-zone-list { display: grid; gap: 8px; max-height: 420px; overflow: auto; }
+.platform-zone-row { display: grid; grid-template-columns: minmax(100px, 1fr) 84px 100px 92px repeat(4, 88px) 34px; align-items: center; gap: 5px; padding: 8px; border: 1px solid var(--border); border-radius: 8px; }
+.platform-zone-row :deep(.el-input-number), .platform-zone-row :deep(.el-select) { width: 100%; }
+.ecom-template-admin-grid, .ecom-package-admin-list { max-height: 500px; display: grid; grid-template-columns: 1fr; align-content: start; gap: 6px; overflow-y: auto; padding-right: 3px; }
+.ecom-package-admin-list { max-height: 270px; }
+.ecom-template-admin-row, .ecom-package-admin-row { min-width: 0; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 8px 10px; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 7px; }
+.ecom-admin-row-main { min-width: 0; }
+.ecom-admin-row-main strong, .ecom-admin-row-main small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ecom-admin-row-main strong { color: var(--text-strong); font-size: 11px; }
+.ecom-admin-row-main small { margin-top: 2px; color: var(--text-muted); font-size: 9px; }
+.ecom-admin-row-actions { display: flex; align-items: center; gap: 4px; }
+.ecom-admin-row-actions .el-button { height: 24px; margin-left: 0; padding: 0 3px; font-size: 11px; }
+.ecom-admin-dialog-form { display: grid; gap: 10px; }
+.ecom-admin-dialog-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 14px; }
+.ecom-admin-dialog-section { display: grid; gap: 8px; margin-bottom: 14px; padding: 12px; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 9px; }
+.ecom-admin-dialog-section-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.ecom-admin-dialog-section-head strong { color: var(--text-strong); font-size: 12px; }
+.ecom-prompt-field-list, .ecom-package-slot-editor { display: grid; gap: 8px; max-height: 42vh; overflow-y: auto; }
+.ecom-prompt-field-row { display: grid; grid-template-columns: 150px minmax(0, 1fr) 32px; align-items: start; gap: 8px; }
+.ecom-package-slot-row { display: grid; grid-template-columns: minmax(160px, 1fr) minmax(160px, 1fr); gap: 7px; padding: 9px; background: #fff; border: 1px solid var(--border); border-radius: 8px; }
+.ecom-package-slot-meta { grid-column: 1 / -1; display: grid; grid-template-columns: 100px minmax(120px, 1fr) 110px 32px; gap: 6px; }
+.ecom-json-input :deep(textarea) { font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .image-basic-form { display: grid; gap: 2px; }
 .image-basic-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 14px; }
 .image-basic-form-grid .wide-field { grid-column: 1 / -1; }
@@ -1476,7 +2388,7 @@ onMounted(() => { void loadSummary() })
 .model-catalog-row code { overflow-wrap: anywhere; color: var(--text-strong); font-size: 11px; }
 .model-catalog-row span, .model-index { color: var(--text-muted); font-size: 10px; }
 @media (max-width: 850px) { .image-stat-grid { grid-template-columns: repeat(2, 1fr); }.admin-image-overview-grid { grid-template-columns: 1fr; }.admin-image-head { flex-direction: column; }.admin-image-head-actions { align-self: stretch; }.admin-image-filter { flex-wrap: wrap; }.admin-image-filter .el-input { width: 100%; } }
-@media (max-width: 900px) { .basic-settings-grid { grid-template-columns: 1fr; } }
-@media (max-width: 620px) { .channel-toolbar { grid-template-columns: 1fr; }.channel-form-grid, .channel-info-grid, .logical-config-grid, .image-basic-form-grid { grid-template-columns: 1fr; }.wide-field, .image-basic-form-grid .wide-field { grid-column: auto; }.channel-drawer-header, .channel-drawer-tabs, .logical-drawer-content { padding-right: 16px; padding-left: 16px; }.channel-drawer-footer { padding-right: 16px; padding-left: 16px; }.logical-binding-row { grid-template-columns: minmax(0, 1fr) 80px 80px 40px; gap: 5px; } }
+@media (max-width: 900px) { .basic-settings-grid, .ecom-admin-config, .ecom-admin-dialog-grid { grid-template-columns: 1fr; }.ecom-platform-rule-head { display: none; }.ecom-platform-rule-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }.ecom-platform-rule-row strong { grid-column: 1 / -1; } }
+@media (max-width: 620px) { .channel-toolbar { grid-template-columns: 1fr; }.channel-form-grid, .channel-info-grid, .logical-config-grid, .image-basic-form-grid, .ecom-template-admin-grid, .ecom-package-slot-row { grid-template-columns: 1fr; }.ecom-package-slot-meta { grid-template-columns: 1fr 1fr; }.ecom-prompt-field-row { grid-template-columns: 1fr; }.wide-field, .image-basic-form-grid .wide-field { grid-column: auto; }.channel-drawer-header, .channel-drawer-tabs, .logical-drawer-content { padding-right: 16px; padding-left: 16px; }.channel-drawer-footer { padding-right: 16px; padding-left: 16px; }.logical-binding-row { grid-template-columns: minmax(0, 1fr) 80px 80px 40px; gap: 5px; } }
 @media (max-width: 720px) { .protocol-center-grid, .channel-advanced-grid, .channel-route-grid { grid-template-columns: 1fr; }.route-editor-actions { align-items: flex-start; flex-direction: column; }.route-editor-actions > div { width: 100%; justify-content: flex-end; } }
 </style>

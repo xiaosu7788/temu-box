@@ -76,10 +76,11 @@ from app.database import (
     update_company_business_profile,
     get_activity_skc_rules,
 )
-from app.schemas import ActivitySkuRulesPayload, AdminUserBulkDeleteRequest, AdminUserBulkUpdateRequest, AdminUserUpdateRequest, CompanyBusinessProfileRequest, CompanyCreateRequest, CompanyUpdateRequest, HalfHeadcostCreateRequest, HalfHeadcostUpdateRequest, InventoryApplyRequest, InventoryItemCreateRequest, InventoryItemUpdateRequest, LoginRequest, RegionCreateRequest, RegionUpdateRequest, RegisterRequest, SettingsPayload, SkuQueryRequest, StoreKefuActionRequest, StoreKefuBatchRequest, StoreKefuQueryBatchRequest, StoreKefuQueryRequest, StoreLoginRequest, SystemSettingsPayload, PermissionGroupCreateRequest, PermissionGroupUpdateRequest, UserApproveRequest, WeightHeadcostCreateRequest, WeightHeadcostUpdateRequest
+from app.schemas import ActivitySkuRulesPayload, AdminUserBulkDeleteRequest, AdminUserBulkUpdateRequest, AdminUserUpdateRequest, CompanyBusinessProfileRequest, CompanyCreateRequest, CompanyUpdateRequest, HalfHeadcostCreateRequest, HalfHeadcostUpdateRequest, InventoryApplyRequest, InventoryItemCreateRequest, InventoryItemUpdateRequest, LoginRequest, PdfToolSettingsPayload, RegionCreateRequest, RegionUpdateRequest, RegisterRequest, SettingsPayload, SkuQueryRequest, StoreKefuActionRequest, StoreKefuBatchRequest, StoreKefuQueryBatchRequest, StoreKefuQueryRequest, StoreLoginRequest, SystemSettingsPayload, PermissionGroupCreateRequest, PermissionGroupUpdateRequest, UserApproveRequest, WeightHeadcostCreateRequest, WeightHeadcostUpdateRequest
 from app.services.auth import admin_access, admin_user, company_scope, current_user, hash_password, login_user, make_session, public_user, store_user, validate_username
 from app.services import audit, permissions, credential_cipher, product_create, product_templates, store_accounts, store_goods, store_kefu, store_kefu_actions, store_kefu_batch, store_kefu_retry, store_session, system, updater
-from app.services import image_studio
+from app.services import image_brand_assets, image_ecom, image_studio
+from app.services import pdf_tools
 from app.services import pricing as pricing_service
 from app.services import tools as tool_service
 from app.tool_catalog import TOOLS as TOOL_CATALOG, tool_module_key
@@ -229,6 +230,7 @@ def bootstrap_admin() -> None:
     # 管理员建好之后再回填一次：init_database 阶段还没有 admin 账号，
     # 这一步保证它也归属默认公司（幂等，只补 company_id 为空的）
     ensure_default_company()
+    pdf_tools.apply_settings(system.get())
     cleanup_scheduler.start()
     # 线程只能 start 一次：多个 TestClient / 多次 startup 时保持幂等
     if not store_kefu_retry.scheduler.is_alive():
@@ -2792,6 +2794,7 @@ def admin_update_system_settings(payload: SystemSettingsPayload, request: Reques
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     task_manager.apply_pool_settings(settings)
     activity_task_manager.apply_pool_settings(settings)
+    pdf_tools.apply_settings(settings)
     audit.record(_admin, "system_settings.update", "settings", "system", "更新系统运行参数", request)
     return {
         "settings": settings,
@@ -2807,6 +2810,64 @@ def admin_update_system_settings(payload: SystemSettingsPayload, request: Reques
 # 没保存过就回退到默认参数，所以开箱即用。
 
 
+async def _read_pdf_tool_upload(upload: UploadFile, allowed_extensions: set[str], settings: dict) -> tuple[str, bytes]:
+    try:
+        filename = (upload.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+        extension = Path(filename).suffix.lower()
+        if extension not in allowed_extensions:
+            allowed = "、".join(sorted(allowed_extensions))
+            raise HTTPException(status_code=400, detail=f"文件格式不支持，请选择 {allowed} 文件。")
+        content = await upload.read(settings["upload_limit_bytes"] + 1)
+    finally:
+        await upload.close()
+
+    if not content:
+        raise HTTPException(status_code=400, detail="上传文件为空。")
+    if len(content) > settings["upload_limit_bytes"]:
+        limit_mb = settings["upload_limit_bytes"] // (1024 * 1024)
+        raise HTTPException(status_code=413, detail=f"文件不能超过 {limit_mb} MB。")
+    return filename, content
+
+
+async def _read_pdf_tool_images(uploads: list[UploadFile], settings: dict) -> list[tuple[str, bytes]]:
+    if not uploads:
+        raise HTTPException(status_code=400, detail="请至少选择一张图片。")
+    if len(uploads) > settings["max_images"]:
+        raise HTTPException(status_code=413, detail=f"一次最多合并 {settings['max_images']} 张图片。")
+
+    items: list[tuple[str, bytes]] = []
+    total_bytes = 0
+    try:
+        for upload in uploads:
+            filename = (upload.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+            extension = Path(filename).suffix.lower()
+            if extension not in {".jpg", ".jpeg", ".png", ".webp"}:
+                raise HTTPException(status_code=400, detail="仅支持 JPG、PNG 和 WebP 图片。")
+            content = await upload.read(settings["upload_limit_bytes"] - total_bytes + 1)
+            total_bytes += len(content)
+            if total_bytes > settings["upload_limit_bytes"]:
+                limit_mb = settings["upload_limit_bytes"] // (1024 * 1024)
+                raise HTTPException(status_code=413, detail=f"图片总大小不能超过 {limit_mb} MB。")
+            if not content:
+                raise HTTPException(status_code=400, detail=f"{filename} 是空文件。")
+            items.append((filename, content))
+    finally:
+        for upload in uploads:
+            await upload.close()
+    return items
+
+
+def _pdf_tool_download(content: bytes, filename: str, media_type: str) -> Response:
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": pdf_tools.content_disposition(filename),
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
 @app.get("/api/tools")
 def tools_index(_user: dict = Depends(current_user), company: Optional[int] = Depends(company_scope)):
     """工具卡片墙用：目录 + 该公司是否自定义过参数。"""
@@ -2820,6 +2881,11 @@ def tool_detail(tool_code: str, _user: dict = Depends(current_user), company: Op
         raise HTTPException(status_code=404, detail="工具不存在")
     config, meta = tool_service.resolve_config(tool_code, company)
     return {"tool": tool, "config": config, "meta": meta}
+
+
+@app.get("/api/tools/pdf-tools/settings")
+def pdf_tool_settings(_user: dict = Depends(current_user)):
+    return pdf_tools.public_settings()
 
 
 @app.get("/api/tools/{tool_code}/calc")
@@ -2840,9 +2906,79 @@ def tool_calc(
     }
 
 
+@app.post("/api/tools/pdf-tools/pdf-to-word")
+async def tool_pdf_to_word(file: UploadFile = File(...), _user: dict = Depends(current_user)):
+    settings = pdf_tools.runtime_settings()
+    filename, content = await _read_pdf_tool_upload(file, {".pdf"}, settings)
+    try:
+        converted = await run_in_threadpool(pdf_tools.pdf_to_word, content, settings)
+    except pdf_tools.PdfToolError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    return _pdf_tool_download(
+        converted,
+        pdf_tools.output_filename(filename, "docx"),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    )
+
+
+@app.post("/api/tools/pdf-tools/word-to-pdf")
+async def tool_word_to_pdf(file: UploadFile = File(...), _user: dict = Depends(current_user)):
+    settings = pdf_tools.runtime_settings()
+    filename, content = await _read_pdf_tool_upload(file, {".doc", ".docx"}, settings)
+    try:
+        converted = await run_in_threadpool(pdf_tools.word_to_pdf, content, filename, settings)
+    except pdf_tools.PdfToolError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    return _pdf_tool_download(
+        converted,
+        pdf_tools.output_filename(filename, "pdf"),
+        "application/pdf",
+    )
+
+
+@app.post("/api/tools/pdf-tools/images-to-pdf")
+async def tool_images_to_pdf(files: list[UploadFile] = File(...), _user: dict = Depends(current_user)):
+    settings = pdf_tools.runtime_settings()
+    uploads = await _read_pdf_tool_images(files, settings)
+    try:
+        converted = await run_in_threadpool(pdf_tools.images_to_pdf, uploads, settings)
+    except pdf_tools.PdfToolError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    filename = pdf_tools.output_filename(uploads[0][0], "pdf") if len(uploads) == 1 else "图片合集.pdf"
+    return _pdf_tool_download(converted, filename, "application/pdf")
+
+
 @app.get("/api/admin/tools")
 def admin_tools(_admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     return {"categories": tool_service.CATEGORIES, "items": tool_service.list_tools(company)}
+
+
+@app.get("/api/admin/tools/pdf-tools/settings")
+def admin_pdf_tool_settings(_admin: dict = Depends(admin_access)):
+    return pdf_tools.public_settings()
+
+
+@app.put("/api/admin/tools/pdf-tools/settings")
+def admin_update_pdf_tool_settings(
+    payload: PdfToolSettingsPayload,
+    request: Request,
+    _admin: dict = Depends(admin_access),
+):
+    try:
+        settings = system.update(payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    pdf_tools.apply_settings(settings)
+    saved = pdf_tools.public_settings()
+    audit.record(
+        _admin,
+        "pdf_tool_settings.update",
+        "settings",
+        "system",
+        f"更新 PDF 工具全局限制（转换并发 {saved['pdf_conversion_workers']}）",
+        request,
+    )
+    return saved
 
 
 @app.get("/api/admin/tools/{tool_code}")
@@ -2921,7 +3057,18 @@ _PRIVATE_IMAGE_CACHE_CONTROL = "private, max-age=31536000, immutable"
 
 
 def _image_error(exc: image_studio.ImageStudioError) -> HTTPException:
-    status_code = 429 if exc.code in {"IMAGE_DAILY_LIMIT", "IMAGE_CONCURRENCY_LIMIT", "IMAGE_STORAGE_QUOTA", "IMAGE_MATERIAL_LIMIT", "IMAGE_POINTS_INSUFFICIENT"} else 409
+    if exc.code in {
+        "IMAGE_ECOM_PROJECT_NOT_FOUND",
+        "IMAGE_ECOM_SLOT_NOT_FOUND",
+        "IMAGE_ECOM_STYLE_PRESET_NOT_FOUND",
+        "IMAGE_ECOM_PRODUCT_ARCHIVE_NOT_FOUND",
+    }:
+        return HTTPException(status_code=404, detail={"code": exc.code, "message": str(exc)})
+    if exc.code == "IMAGE_ECOM_AI_TIMEOUT":
+        return HTTPException(status_code=504, detail={"code": exc.code, "message": str(exc)})
+    if exc.code in {"IMAGE_ECOM_AI_UPSTREAM_FAILED", "IMAGE_ECOM_AI_INVALID_RESPONSE"}:
+        return HTTPException(status_code=502, detail={"code": exc.code, "message": str(exc)})
+    status_code = 429 if exc.code in {"IMAGE_CONCURRENCY_LIMIT", "IMAGE_STORAGE_QUOTA", "IMAGE_MATERIAL_LIMIT", "IMAGE_POINTS_INSUFFICIENT"} else 409
     return HTTPException(status_code=status_code, detail={"code": exc.code, "message": str(exc)})
 
 
@@ -3081,6 +3228,200 @@ def image_jobs(
         raise _image_error(exc) from exc
 
 
+@app.get("/api/image/ecom/catalog")
+def image_ecom_catalog(_user: dict = Depends(current_user)):
+    return image_ecom.catalog()
+
+
+@app.get("/api/image/ecom/libraries")
+def image_ecom_libraries(user: dict = Depends(current_user)):
+    return image_ecom.list_libraries(user["id"])
+
+
+@app.get("/api/image/brand-assets")
+def image_brand_asset_list(
+    kind: str = Query("", max_length=16),
+    user: dict = Depends(current_user),
+):
+    try:
+        return {"items": image_brand_assets.list_assets(user["id"], kind)}
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+
+
+@app.post("/api/image/brand-assets", status_code=201)
+async def image_brand_asset_upload(
+    kind: str = Form(...),
+    name: str = Form(""),
+    file: UploadFile = File(...),
+    user: dict = Depends(current_user),
+):
+    limit = image_brand_assets.FONT_MAX_BYTES if kind == "font" else image_brand_assets.IMAGE_MAX_BYTES
+    content = await file.read(limit + 1)
+    filename = file.filename or "asset"
+    await file.close()
+    if len(content) > limit:
+        raise HTTPException(status_code=413, detail="品牌资产文件过大")
+    try:
+        return {"asset": image_brand_assets.upload_asset(user["id"], kind, name, filename, content)}
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+
+
+@app.put("/api/image/brand-assets/{asset_id}")
+def image_brand_asset_rename(asset_id: str, payload: dict, user: dict = Depends(current_user)):
+    try:
+        return {"asset": image_brand_assets.rename_asset(user["id"], asset_id, str(payload.get("name") or ""))}
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+
+
+@app.delete("/api/image/brand-assets/{asset_id}")
+def image_brand_asset_delete(asset_id: str, user: dict = Depends(current_user)):
+    try:
+        image_brand_assets.delete_asset(user["id"], asset_id)
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    return {"message": "品牌资产已删除", "id": asset_id}
+
+
+@app.get("/api/image/brand-assets/{asset_id}/file")
+def image_brand_asset_file(asset_id: str, user: dict = Depends(current_user)):
+    try:
+        asset, content = image_brand_assets.read_asset(user["id"], asset_id)
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    return Response(
+        content=content,
+        media_type=asset["mime"],
+        headers={
+            "Cache-Control": "private, max-age=86400",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@app.post("/api/image/ecom/style-presets", status_code=201)
+def create_image_ecom_style_preset(payload: dict, user: dict = Depends(current_user)):
+    try:
+        return {"preset": image_ecom.save_style_preset(user["id"], payload)}
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+
+
+@app.put("/api/image/ecom/style-presets/{preset_id}")
+def update_image_ecom_style_preset(preset_id: str, payload: dict, user: dict = Depends(current_user)):
+    try:
+        return {"preset": image_ecom.save_style_preset(user["id"], payload, preset_id=preset_id)}
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+
+
+@app.delete("/api/image/ecom/style-presets/{preset_id}")
+def delete_image_ecom_style_preset(preset_id: str, user: dict = Depends(current_user)):
+    if not image_ecom.delete_style_preset(user["id"], preset_id):
+        raise HTTPException(status_code=404, detail="品牌风格预设不存在")
+    return {"message": "品牌风格预设已删除", "id": preset_id}
+
+
+@app.post("/api/image/ecom/product-archives", status_code=201)
+def create_image_ecom_product_archive(payload: dict, user: dict = Depends(current_user)):
+    try:
+        return {"archive": image_ecom.save_product_archive(user["id"], payload)}
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+
+
+@app.put("/api/image/ecom/product-archives/{archive_id}")
+def update_image_ecom_product_archive(archive_id: str, payload: dict, user: dict = Depends(current_user)):
+    try:
+        return {"archive": image_ecom.save_product_archive(user["id"], payload, archive_id=archive_id)}
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+
+
+@app.delete("/api/image/ecom/product-archives/{archive_id}")
+def delete_image_ecom_product_archive(archive_id: str, user: dict = Depends(current_user)):
+    if not image_ecom.delete_product_archive(user["id"], archive_id):
+        raise HTTPException(status_code=404, detail="商品档案不存在")
+    return {"message": "商品档案已删除", "id": archive_id}
+
+
+@app.post("/api/image/ecom/plan/preview")
+def image_ecom_plan_preview(payload: dict, user: dict = Depends(current_user)):
+    try:
+        return {"plan": image_ecom.preview_project(payload, user["id"])}
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+
+
+@app.post("/api/image/ecom/assist")
+def image_ecom_assist(payload: dict, user: dict = Depends(current_user)):
+    try:
+        return {"suggestion": image_ecom.assist_project(user["id"], payload)}
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+
+
+@app.get("/api/image/ecom/projects")
+def image_ecom_projects(limit: int = Query(30, ge=1, le=100), user: dict = Depends(current_user)):
+    return {"items": image_ecom.list_projects(user["id"], limit)}
+
+
+@app.post("/api/image/ecom/projects", status_code=202)
+def create_image_ecom_project(request: Request, payload: dict, user: dict = Depends(current_user)):
+    try:
+        project = image_ecom.create_project(user["id"], payload, request.headers.get("Idempotency-Key", "")[:160])
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    return {"project": project}
+
+
+@app.get("/api/image/ecom/projects/{project_id}")
+def image_ecom_project_detail(project_id: str, user: dict = Depends(current_user)):
+    project = image_ecom.get_project(project_id, user["id"])
+    if not project:
+        raise HTTPException(status_code=404, detail="电商套图项目不存在")
+    return {"project": project}
+
+
+@app.post("/api/image/ecom/projects/{project_id}/slots/{slot_id}/retry")
+def retry_image_ecom_slot(project_id: str, slot_id: str, user: dict = Depends(current_user)):
+    try:
+        project = image_ecom.retry_slot(project_id, slot_id, user["id"])
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    return {"project": project}
+
+
+@app.patch("/api/image/ecom/projects/{project_id}/slots/{slot_id}/select")
+def select_image_ecom_slot_asset(project_id: str, slot_id: str, payload: dict, user: dict = Depends(current_user)):
+    asset_id = str(payload.get("asset_id") or "").strip()
+    if not asset_id:
+        raise HTTPException(status_code=400, detail="请选择候选图片")
+    try:
+        project = image_ecom.select_asset(project_id, slot_id, asset_id, user["id"])
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    return {"project": project}
+
+
+@app.post("/api/image/ecom/projects/{project_id}/control")
+def control_image_ecom_project(project_id: str, payload: dict, user: dict = Depends(current_user)):
+    try:
+        project = image_ecom.control_project(project_id, user["id"], str(payload.get("action") or ""))
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    return {"project": project}
+
+
+@app.delete("/api/image/ecom/projects/{project_id}")
+def delete_image_ecom_project(project_id: str, user: dict = Depends(current_user)):
+    if not image_ecom.delete_project(project_id, user["id"]):
+        raise HTTPException(status_code=404, detail="电商套图项目不存在")
+    return {"message": "电商套图项目已删除", "id": project_id}
+
+
 @app.get("/api/image-batches")
 def image_batches(user: dict = Depends(current_user)):
     return {"batch": image_studio.get_batch(None, user["id"])}
@@ -3126,6 +3467,21 @@ def image_job_detail(job_id: str, user: dict = Depends(current_user)):
     if not result:
         raise HTTPException(status_code=404, detail="生图任务不存在")
     return {"job": result}
+
+
+@app.get("/api/image-jobs/{job_id}/previews/{request_index}")
+def image_job_preview(job_id: str, request_index: int, user: dict = Depends(current_user)):
+    if request_index < 0 or request_index >= image_studio.IMAGE_COUNT_MAX:
+        raise HTTPException(status_code=404, detail="生图预览不存在")
+    preview = image_studio.get_job_preview_content(job_id, request_index, user["id"])
+    if preview is None:
+        raise HTTPException(status_code=404, detail="生图预览不存在")
+    mime, content = preview
+    return Response(
+        content=content,
+        media_type=mime,
+        headers={"Cache-Control": "private, no-store", "Vary": "Cookie"},
+    )
 
 
 @app.post("/api/image-jobs/{job_id}/cancel")
@@ -3235,6 +3591,84 @@ def admin_image_basic_settings(_admin: dict = Depends(admin_access)):
     return image_studio.image_studio_settings()
 
 
+@app.get("/api/admin/image/ecom/settings")
+def admin_image_ecom_settings(_admin: dict = Depends(admin_access)):
+    return image_ecom.get_admin_settings()
+
+
+@app.get("/api/admin/image/ecom/statistics")
+def admin_image_ecom_statistics(_admin: dict = Depends(admin_access)):
+    return image_ecom.statistics()
+
+
+@app.put("/api/admin/image/ecom/settings")
+def admin_update_image_ecom_settings(payload: dict, request: Request, admin: dict = Depends(admin_access)):
+    try:
+        result = image_ecom.save_admin_settings(payload)
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    audit.record(
+        admin,
+        "image.ecom.settings.update",
+        "image_ecom_settings",
+        "1",
+        f"更新电商套图配置，默认方案 {result['default_package_key']}",
+        request,
+    )
+    return result
+
+
+@app.post("/api/admin/image/ecom/templates", status_code=201)
+def admin_create_image_ecom_template(payload: dict, request: Request, admin: dict = Depends(admin_access)):
+    try:
+        result = image_ecom.create_admin_template(payload)
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    audit.record(
+        admin,
+        "image.ecom.template.create",
+        "image_ecom_template",
+        str(payload.get("id") or ""),
+        f"新增电商场景模板：{payload.get('name') or payload.get('id') or ''}",
+        request,
+    )
+    return result
+
+
+@app.put("/api/admin/image/ecom/templates/{template_id}")
+def admin_update_image_ecom_template(template_id: str, payload: dict, request: Request, admin: dict = Depends(admin_access)):
+    try:
+        result = image_ecom.update_admin_template(template_id, payload)
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    audit.record(
+        admin,
+        "image.ecom.template.update",
+        "image_ecom_template",
+        template_id,
+        f"修改电商场景模板：{payload.get('name') or template_id}",
+        request,
+    )
+    return result
+
+
+@app.delete("/api/admin/image/ecom/templates/{template_id}")
+def admin_delete_image_ecom_template(template_id: str, request: Request, admin: dict = Depends(admin_access)):
+    try:
+        result = image_ecom.delete_admin_template(template_id)
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    audit.record(
+        admin,
+        "image.ecom.template.delete",
+        "image_ecom_template",
+        template_id,
+        "删除自定义电商模板或恢复内置模板默认配置",
+        request,
+    )
+    return result
+
+
 @app.put("/api/admin/image/basic-settings")
 def admin_update_image_basic_settings(payload: dict, request: Request, admin: dict = Depends(admin_access)):
     try:
@@ -3286,6 +3720,11 @@ def admin_grant_image_points(payload: dict, request: Request, admin: dict = Depe
 @app.get("/api/admin/image/logical-models")
 def admin_image_logical_models(_admin: dict = Depends(admin_access)):
     return {"items": image_studio.list_logical_models()}
+
+
+@app.get("/api/admin/image/capability-matrix")
+def admin_image_capability_matrix(_admin: dict = Depends(admin_access)):
+    return image_studio.channel_capability_matrix()
 
 
 @app.post("/api/admin/image/logical-models/sync")

@@ -1063,6 +1063,16 @@ export interface SystemSettings {
   kefu_action_retention_days: number
   /** 用户端顶栏是否显示账号所属公司（系统设置里的开关） */
   show_company_badge: boolean
+  pdf_upload_limit_mb: number
+  pdf_output_limit_mb: number
+  pdf_max_pages: number
+  pdf_max_images: number
+  pdf_max_image_pixels_millions: number
+  pdf_max_total_image_pixels_millions: number
+  pdf_max_docx_uncompressed_mb: number
+  pdf_word_timeout_seconds: number
+  pdf_image_dpi: number
+  pdf_conversion_workers: number
 }
 
 export interface TaskPoolStats {

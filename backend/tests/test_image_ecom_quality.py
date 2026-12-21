@@ -1,0 +1,346 @@
+import io
+import json
+import uuid
+
+from PIL import Image, ImageDraw
+
+from app.database import (
+    AppSetting,
+    ImageAsset,
+    ImageEcomProject,
+    ImageEcomSlot,
+    ImageJob,
+    SessionLocal,
+    SYSTEM_COMPANY_ID,
+    create_user,
+)
+from app.services import image_ecom, image_ecom_quality, image_storage, image_studio
+from app.services.auth import hash_password
+
+
+def _png(background: tuple[int, int, int], size: tuple[int, int] = (1024, 1024)) -> bytes:
+    image = Image.new("RGB", size, background)
+    draw = ImageDraw.Draw(image)
+    width, height = size
+    draw.rounded_rectangle(
+        (width * 3 // 10, height * 3 // 10, width * 7 // 10, height * 7 // 10),
+        radius=40,
+        fill=(120, 120, 120),
+        outline=(60, 60, 60),
+        width=6,
+    )
+    output = io.BytesIO()
+    image.save(output, format="PNG")
+    return output.getvalue()
+
+
+def _create_quality_job(content: bytes, size: str = "1:1", with_reference: bool = False) -> tuple[str, str]:
+    owner = create_user(
+        f"quality_{uuid.uuid4().hex[:8]}",
+        hash_password("QualityOwner12345"),
+        status="approved",
+    )
+    reference_ids: list[str] = []
+    if with_reference:
+        uploaded = image_studio.upload_reference(
+            owner["id"],
+            _png((240, 240, 240)),
+            "reference.png",
+            "image/png",
+        )
+        reference_ids.append(uploaded["id"])
+    project_id = uuid.uuid4().hex
+    slot_id = uuid.uuid4().hex
+    job_id = uuid.uuid4().hex
+    asset_id = uuid.uuid4().hex
+    moment = image_studio.now()
+    storage_key = image_storage.put_bytes(
+        image_storage.object_key("results", "png"),
+        content,
+        "image/png",
+    )
+    width, height = Image.open(io.BytesIO(content)).size
+    with SessionLocal.begin() as session:
+        session.add(ImageEcomProject(
+            id=project_id,
+            owner_id=owner["id"],
+            title="质检测试",
+            platform="Temu",
+            category="测试",
+            product_name="白色测试商品",
+            product_json=json.dumps({
+                "name": "白色测试商品",
+                "copy_language": "zh",
+                "text_render_mode": "ai",
+            }, ensure_ascii=False),
+            style_lock_json="{}",
+            style_lock_hash="qa",
+            package_key="custom",
+            params_json=json.dumps({
+                "conversion_driver": "visual",
+                "copy_language": "zh",
+                "text_render_mode": "ai",
+                "references": reference_ids,
+            }, ensure_ascii=False),
+            status="completed",
+            created_at=moment,
+            updated_at=moment,
+        ))
+        session.add(ImageEcomSlot(
+            id=slot_id,
+            project_id=project_id,
+            owner_id=owner["id"],
+            slot_key="hero-01",
+            section="hero",
+            order_index=0,
+            title="白底主图",
+            template_id="hero-image",
+            template_name="白底主图",
+            template_version="1",
+            variant="",
+            size=size,
+            candidate_count=1,
+            use_reference=bool(reference_ids),
+            compiled_prompt="Premium packshot on a seamless pure white #FFFFFF studio sweep.",
+            negative_prompt="",
+            render_json="{}",
+            job_id=job_id,
+            selected_asset_id=asset_id,
+            created_at=moment,
+            updated_at=moment,
+        ))
+        session.add(ImageJob(
+            id=job_id,
+            owner_id=owner["id"],
+            prompt="质检",
+            params_json=json.dumps({
+                "ecom_project_id": project_id,
+                "ecom_slot_id": slot_id,
+                "ecom_template_id": "hero-image",
+                "references": reference_ids,
+            }, ensure_ascii=False),
+            provider="fake",
+            model="qa-model",
+            requested_images=1,
+            status="succeeded",
+            started_at=moment,
+            finished_at=moment,
+            created_at=moment,
+            updated_at=moment,
+        ))
+        session.add(ImageAsset(
+            id=asset_id,
+            owner_id=owner["id"],
+            job_id=job_id,
+            storage_key=storage_key,
+            mime="image/png",
+            bytes=len(content),
+            width=width,
+            height=height,
+            sort_order=0,
+            created_at=moment,
+        ))
+    return job_id, storage_key
+
+
+def _cleanup_quality_job(job_id: str, storage_key: str) -> None:
+    with SessionLocal.begin() as session:
+        job = session.get(ImageJob, job_id)
+        if not job:
+            return
+        params = image_studio._json(job.params_json, {})
+        owner_id = job.owner_id
+        references = list(params.get("references") or [])
+        project_id = params.get("ecom_project_id")
+        slot_id = params.get("ecom_slot_id")
+        for asset in session.query(ImageAsset).filter(ImageAsset.job_id == job_id).all():
+            session.delete(asset)
+        session.delete(job)
+        slot = session.get(ImageEcomSlot, slot_id)
+        if slot:
+            session.delete(slot)
+        project = session.get(ImageEcomProject, project_id)
+        if project:
+            session.delete(project)
+    for reference in references:
+        image_studio.delete_upload(reference, owner_id)
+    try:
+        image_storage.delete(storage_key)
+    except OSError:
+        pass
+
+
+def _without_vision_model():
+    with SessionLocal.begin() as session:
+        row = session.get(AppSetting, (SYSTEM_COMPANY_ID, image_ecom.ECOM_SETTINGS_KEY))
+        previous = row.value if row else None
+        if row is None:
+            session.add(AppSetting(
+                company_id=SYSTEM_COMPANY_ID,
+                key=image_ecom.ECOM_SETTINGS_KEY,
+                value=json.dumps({"qa_enabled": False}, ensure_ascii=False),
+            ))
+        else:
+            row.value = json.dumps({"qa_enabled": False}, ensure_ascii=False)
+    return previous
+
+
+def _restore_settings(previous):
+    with SessionLocal.begin() as session:
+        row = session.get(AppSetting, (SYSTEM_COMPANY_ID, image_ecom.ECOM_SETTINGS_KEY))
+        if previous is None:
+            if row:
+                session.delete(row)
+        elif row:
+            row.value = previous
+        else:
+            session.add(AppSetting(
+                company_id=SYSTEM_COMPANY_ID,
+                key=image_ecom.ECOM_SETTINGS_KEY,
+                value=previous,
+            ))
+
+
+def test_quality_check_passes_clean_white_packshot_and_persists_report():
+    previous = _without_vision_model()
+    job_id, storage_key = _create_quality_job(_png((255, 255, 255)))
+    try:
+        report = image_ecom_quality.run_job_now(job_id)
+        assert report is not None
+        assert report["status"] == "passed"
+        assert report["mode"] == "local"
+        assert report["score"] >= 80
+        with SessionLocal() as session:
+            owner_id = session.get(ImageJob, job_id).owner_id
+        project = image_ecom.list_projects(owner_id)
+        assert project
+        detail = image_ecom.get_project(project[0]["id"], project[0]["owner_id"])
+        assert detail["slots"][0]["quality"]["status"] == "passed"
+    finally:
+        _cleanup_quality_job(job_id, storage_key)
+        _restore_settings(previous)
+
+
+def test_quality_check_flags_dark_white_packshot_and_wrong_ratio():
+    previous = _without_vision_model()
+    job_id, storage_key = _create_quality_job(_png((35, 35, 35), (1024, 768)))
+    try:
+        report = image_ecom_quality.run_job_now(job_id)
+        assert report is not None
+        assert report["status"] == "failed"
+        codes = {issue["code"] for issue in report["issues"]}
+        assert "ASPECT_RATIO_MISMATCH" in codes
+        assert "WHITE_BACKGROUND_NOT_CLEAN" in codes
+    finally:
+        _cleanup_quality_job(job_id, storage_key)
+        _restore_settings(previous)
+
+
+def test_quality_check_combines_optional_vision_model_findings(monkeypatch):
+    channel = image_studio.save_channel({
+        "name": "视觉质检测试",
+        "provider": "openai-compatible",
+        "protocol": "openai",
+        "base_url": "https://vision.example.test/v1",
+        "auth_mode": "none",
+        "model": "qa-vision",
+        "priority": 5,
+    })
+    with SessionLocal.begin() as session:
+        row = session.get(AppSetting, (SYSTEM_COMPANY_ID, image_ecom.ECOM_SETTINGS_KEY))
+        previous = row.value if row else None
+        config = {
+            "analysis_channel_id": channel["id"],
+            "analysis_model": "qa-vision",
+            "qa_enabled": True,
+        }
+        if row is None:
+            session.add(AppSetting(
+                company_id=SYSTEM_COMPANY_ID,
+                key=image_ecom.ECOM_SETTINGS_KEY,
+                value=json.dumps(config, ensure_ascii=False),
+            ))
+        else:
+            row.value = json.dumps(config, ensure_ascii=False)
+
+    def fake_chat(_channel, _settings, _messages):
+        return json.dumps({
+            "passed": False,
+            "score": 45,
+            "summary": "商品外观与参考身份不一致",
+            "issues": [{
+                "code": "PRODUCT_IDENTITY_MISMATCH",
+                "severity": "error",
+                "message": "车架结构发生变化",
+            }],
+        }, ensure_ascii=False)
+
+    monkeypatch.setattr(image_ecom, "_assistant_chat", fake_chat)
+    job_id, storage_key = _create_quality_job(_png((255, 255, 255)))
+    try:
+        report = image_ecom_quality.run_job_now(job_id)
+        assert report is not None
+        assert report["mode"] == "local+vision"
+        assert report["status"] == "failed"
+        assert report["score"] == 45
+        assert any(issue["code"] == "PRODUCT_IDENTITY_MISMATCH" for issue in report["issues"])
+    finally:
+        _cleanup_quality_job(job_id, storage_key)
+        image_studio.delete_channel(channel["id"])
+        _restore_settings(previous)
+
+
+def test_independent_identity_check_runs_alongside_template_quality(monkeypatch):
+    channel = image_studio.save_channel({
+        "name": "独立身份检测",
+        "provider": "openai-compatible",
+        "protocol": "openai",
+        "base_url": "https://identity.example.test/v1",
+        "auth_mode": "none",
+        "model": "identity-vision",
+        "priority": 5,
+    })
+    previous = _without_vision_model()
+    with SessionLocal.begin() as session:
+        row = session.get(AppSetting, (SYSTEM_COMPANY_ID, image_ecom.ECOM_SETTINGS_KEY))
+        row.value = json.dumps({
+            "analysis_channel_id": channel["id"],
+            "analysis_model": "identity-vision",
+            "qa_enabled": True,
+        }, ensure_ascii=False)
+
+    calls = {"identity": 0, "general": 0}
+
+    def fake_chat(_channel, _settings, messages):
+        text = json.dumps(messages, ensure_ascii=False)
+        if "独立的商品身份核验器" in text:
+            calls["identity"] += 1
+            return json.dumps({
+                "verdict": "different",
+                "confidence": 92,
+                "summary": "成图商品的车架结构与参考商品不同",
+                "differences": ["车架连接方式改变"],
+            }, ensure_ascii=False)
+        calls["general"] += 1
+        return json.dumps({
+            "passed": True,
+            "score": 96,
+            "summary": "模板与文字符合要求",
+            "issues": [],
+        }, ensure_ascii=False)
+
+    monkeypatch.setattr(image_ecom, "_assistant_chat", fake_chat)
+    job_id, storage_key = _create_quality_job(_png((255, 255, 255)), with_reference=True)
+    try:
+        report = image_ecom_quality.run_job_now(job_id)
+        assert report is not None
+        assert calls == {"identity": 1, "general": 1}
+        assert report["mode"] == "local+vision+identity"
+        assert report["status"] == "failed"
+        assert report["identity_status"] == "failed"
+        assert report["assets"][0]["identity"]["verdict"] == "different"
+        assert any(issue["code"] == "PRODUCT_IDENTITY_MISMATCH" for issue in report["issues"])
+    finally:
+        _cleanup_quality_job(job_id, storage_key)
+        image_studio.delete_channel(channel["id"])
+        _restore_settings(previous)

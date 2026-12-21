@@ -1,0 +1,62 @@
+{
+  "id": "hero-image",
+  "name": "白底主图（纯白 #FFFFFF）",
+  "keywords": ["白底图", "主图", "hero image", "白背景", "纯白背景", "packshot", "产品主图", "电商主图"],
+  "trigger_phrases": ["产品主图", "白底图", "白背景产品", "hero image", "电商主图", "纯白背景"],
+  "prompt_template": {
+    "type": "premium e-commerce hero packshot",
+    "subject": "{product_description}",
+    "background": "seamless pure white #FFFFFF studio sweep, not gray, not beige, no gradient, no scenery",
+    "lighting": "soft diffused daylight from the upper left, subtle natural contact shadow",
+    "composition": "eye-level slight 3/4 front view showing the full product, centered, product occupies 38% of the frame, at least 45% clean whitespace",
+    "quality": "photorealistic high-end product photography, crisp edges, accurate product geometry"
+  },
+  "defaults": {
+    "background": "seamless pure white #FFFFFF studio sweep",
+    "lighting": "soft diffused daylight from the upper left, subtle natural contact shadow",
+    "composition": "eye-level slight 3/4 front view, product occupies 38% of the frame"
+  },
+  "variants": {
+    "fresh": {
+      "description": "清新浅色背景",
+      "overrides": {
+        "background": "clean light pastel studio background, subtle tonal gradient",
+        "lighting": "bright diffused natural studio light"
+      }
+    },
+    "tech": {
+      "description": "深色科技背景",
+      "overrides": {
+        "background": "dark minimalist studio background",
+        "lighting": "controlled dramatic side lighting with subtle rim light"
+      }
+    },
+    "luxury": {
+      "description": "高端奢华风格",
+      "overrides": {
+        "background": "restrained dark-to-light premium studio gradient",
+        "lighting": "soft Rembrandt lighting with subtle rim light"
+      }
+    },
+    "color": {
+      "description": "品牌彩色背景",
+      "overrides": {
+        "background": "{color} clean studio background with a subtle tonal gradient"
+      }
+    }
+  },
+  "category_tips": {
+    "beauty": "emphasize texture and glow, show formula details",
+    "electronics": "highlight metallic finish, screen details, port precision",
+    "food": "vibrant colors, fresh appearance, show texture",
+    "fashion": "show fabric texture, drape quality, stitching details",
+    "home": "show material quality, craftsmanship, lifestyle appeal",
+    "jewelry": "macro detail, sparkle and cut quality, luxurious lighting"
+  },
+  "examples": [
+    "{product}, professional product photography on seamless pure white #FFFFFF background, soft diffused studio lighting, centered, 3/4 angle, 38% product scale, 45% whitespace",
+    "{product} on pure white #FFFFFF seamless background, bright commercial studio lighting, centered slightly 3/4 view, exact reference geometry, marketplace ready"
+  ],
+  "anti_ai_tips": "",
+  "supports_image_reference": true
+}

@@ -5,11 +5,10 @@ from app.services import image_studio
 from app.services.auth import hash_password
 
 
-def test_daily_and_active_limits_include_reserved_batch_prompts(monkeypatch):
+def test_active_limit_and_batch_scheduling_work_without_daily_job_cap(monkeypatch):
     user = create_user("image_quota_user", hash_password("ImageQuotaUser12345"), status="approved")
     channel = image_studio.save_channel({"name": "额度 Fake 渠道", "provider": "fake", "model": "quota-model", "priority": 0})
     monkeypatch.setattr(image_studio, "_spawn", lambda _job_id: None)
-    monkeypatch.setattr(image_studio, "IMAGE_DAILY_JOB_LIMIT", 3)
     monkeypatch.setattr(image_studio, "IMAGE_ACTIVE_JOB_LIMIT", 1)
     batch_id = None
     job_ids = []
@@ -26,7 +25,8 @@ def test_daily_and_active_limits_include_reserved_batch_prompts(monkeypatch):
         assert batch["created_jobs"] == 0
         assert batch["next_index"] == 0
         current_usage = image_studio.usage(user["id"])
-        assert current_usage["daily_used"] == 3
+        assert current_usage["daily_used"] == 1
+        assert current_usage["daily_limit"] is None
         assert current_usage["active_jobs"] == 1
 
         cancelled = image_studio.cancel_job(first_job["id"], user["id"])
@@ -36,9 +36,21 @@ def test_daily_and_active_limits_include_reserved_batch_prompts(monkeypatch):
         assert resumed["next_index"] == 1
         job_ids.extend(job["id"] for job in resumed["jobs"])
 
-        with pytest.raises(image_studio.ImageStudioError) as reserved_error:
-            image_studio.create_job(user["id"], {"prompt": "占用已保留的批次额度"})
-        assert reserved_error.value.code == "IMAGE_DAILY_LIMIT"
+        with pytest.raises(image_studio.ImageStudioError) as active_error:
+            image_studio.create_job(user["id"], {"prompt": "仍受并发上限限制"})
+        assert active_error.value.code == "IMAGE_CONCURRENCY_LIMIT"
+
+        cancelled_batch = image_studio.control_batch(batch_id, user["id"], "cancel")
+        assert cancelled_batch["status"] == "cancelled"
+
+        # 超过旧规则的 20 个单日任务也应继续允许提交。
+        for index in range(21):
+            job = image_studio.create_job(user["id"], {"prompt": f"无限额验证 {index}"})
+            job_ids.append(job["id"])
+            image_studio.cancel_job(job["id"], user["id"])
+        final_usage = image_studio.usage(user["id"])
+        assert final_usage["daily_used"] == 23
+        assert final_usage["daily_limit"] is None
     finally:
         if batch_id:
             image_studio.control_batch(batch_id, user["id"], "cancel")

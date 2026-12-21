@@ -20,6 +20,17 @@ DEFAULTS = {
     # 用户端顶栏是否显示「所属公司」标签（多公司部署时用户常被问「我在哪家公司」，
     # 单公司部署又嫌多余，交给管理员决定）
     "show_company_badge": True,
+    # PDF 工具限制由后端全局共享，不随管理员切换公司而改变。
+    "pdf_upload_limit_mb": 50,
+    "pdf_output_limit_mb": 100,
+    "pdf_max_pages": 100,
+    "pdf_max_images": 30,
+    "pdf_max_image_pixels_millions": 40,
+    "pdf_max_total_image_pixels_millions": 80,
+    "pdf_max_docx_uncompressed_mb": 300,
+    "pdf_word_timeout_seconds": 120,
+    "pdf_image_dpi": 150,
+    "pdf_conversion_workers": 2,
 }
 
 BOOL_KEYS = {"cleanup_enabled", "kefu_writes_enabled", "kefu_auto_retry_enabled", "show_company_badge"}
@@ -33,6 +44,16 @@ LIMITS = {
     "activity_queue_limit": (1, 1000),
     "cleanup_retention_days": (1, 3650),
     "audit_retention_days": (7, 3650),
+    "pdf_upload_limit_mb": (1, 200),
+    "pdf_output_limit_mb": (1, 400),
+    "pdf_max_pages": (1, 1000),
+    "pdf_max_images": (1, 100),
+    "pdf_max_image_pixels_millions": (1, 200),
+    "pdf_max_total_image_pixels_millions": (1, 500),
+    "pdf_max_docx_uncompressed_mb": (1, 2000),
+    "pdf_word_timeout_seconds": (10, 600),
+    "pdf_image_dpi": (72, 600),
+    "pdf_conversion_workers": (1, 4),
 }
 
 

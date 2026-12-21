@@ -16,10 +16,20 @@ TOOLS = [
         "has_config": True,
         "keywords": "泛欧 欧盟 定价 差价 运费 DHL 半托管 自营 本土店",
     },
+    {
+        "code": "pdf-tools",
+        "name": "PDF 工具",
+        "desc": "PDF 转 Word、Word 转 PDF，或将多张图片合并为 PDF",
+        "category": "文件处理",
+        "icon": "Document",
+        "has_config": False,
+        "has_runtime_settings": True,
+        "keywords": "PDF Word DOC DOCX 图片 合并 文档 格式转换",
+    },
 ]
 
 # 分类顺序即界面 Tab 顺序
-CATEGORIES = ["定价", "计算", "其他"]
+CATEGORIES = ["定价", "计算", "文件处理", "其他"]
 
 
 def tool_module_key(tool_code: str) -> str:

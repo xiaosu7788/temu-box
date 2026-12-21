@@ -9,8 +9,8 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ArrowLeft, Delete, Plus, Refresh, Select } from '@element-plus/icons-vue'
-import { getAdminTool, previewAdminTool, resetAdminTool, updateAdminTool } from '../api'
-import type { EuPricingResult, ToolCard } from '../api'
+import { getAdminPdfToolSettings, getAdminTool, previewAdminTool, resetAdminTool, saveAdminPdfToolSettings, updateAdminTool } from '../api'
+import type { EuPricingResult, PdfToolSettings, ToolCard } from '../api'
 import { confirmAction, notifyError, notifySuccess } from '../feedback'
 import AdminPageHeader from '../components/AdminPageHeader.vue'
 
@@ -58,7 +58,9 @@ const saving = ref(false)
 const tool = ref<ToolCard | null>(null)
 const meta = ref<{ version: number; customized: boolean; updated_at: string | null } | null>(null)
 const draft = ref<EuConfig | null>(null)
+const systemSettings = ref<PdfToolSettings | null>(null)
 const baseline = ref('')
+const systemBaseline = ref('')
 const notesText = ref('')
 
 const previewWeight = ref(4)
@@ -71,8 +73,23 @@ const COLOR_OPTIONS: Array<{ value: Color; label: string }> = [
   { value: 'red', label: '禁发' },
 ]
 
+const PDF_DEFAULTS = {
+  pdf_upload_limit_mb: 50,
+  pdf_output_limit_mb: 100,
+  pdf_max_pages: 100,
+  pdf_max_images: 30,
+  pdf_max_image_pixels_millions: 40,
+  pdf_max_total_image_pixels_millions: 80,
+  pdf_max_docx_uncompressed_mb: 300,
+  pdf_word_timeout_seconds: 120,
+  pdf_image_dpi: 150,
+  pdf_conversion_workers: 2,
+}
+
 const code = computed(() => String(route.params.code || ''))
-const dirty = computed(() => !!draft.value && JSON.stringify(draft.value) !== baseline.value)
+const dirty = computed(() => code.value === 'pdf-tools'
+  ? !!systemSettings.value && JSON.stringify(systemSettings.value) !== systemBaseline.value
+  : !!draft.value && JSON.stringify(draft.value) !== baseline.value)
 
 function setDraft(config: EuConfig) {
   draft.value = JSON.parse(JSON.stringify(config))
@@ -87,7 +104,14 @@ async function load() {
     const data = await getAdminTool(code.value)
     tool.value = data.tool
     meta.value = data.meta
-    setDraft(data.config as unknown as EuConfig)
+    if (code.value === 'pdf-tools') {
+      draft.value = null
+      systemSettings.value = await getAdminPdfToolSettings()
+      systemBaseline.value = JSON.stringify(systemSettings.value)
+    } else {
+      systemSettings.value = null
+      setDraft(data.config as unknown as EuConfig)
+    }
   } catch (error) {
     notifyError(error)
   } finally {
@@ -101,6 +125,19 @@ function currentConfig(): EuConfig | null {
 }
 
 async function save() {
+  if (code.value === 'pdf-tools' && systemSettings.value) {
+    saving.value = true
+    try {
+      systemSettings.value = await saveAdminPdfToolSettings({ ...systemSettings.value })
+      systemBaseline.value = JSON.stringify(systemSettings.value)
+      notifySuccess('PDF 工具全局运行限制已保存并实时生效')
+    } catch (error) {
+      notifyError(error)
+    } finally {
+      saving.value = false
+    }
+    return
+  }
   const config = currentConfig()
   if (!config) return
   saving.value = true
@@ -116,6 +153,20 @@ async function save() {
 }
 
 async function revert() {
+  if (code.value === 'pdf-tools' && systemSettings.value) {
+    if (!await confirmAction('恢复 PDF 工具默认限制？该设置对所有公司立即生效。', '恢复默认限制')) return
+    saving.value = true
+    try {
+      systemSettings.value = await saveAdminPdfToolSettings({ ...systemSettings.value, ...PDF_DEFAULTS })
+      systemBaseline.value = JSON.stringify(systemSettings.value)
+      notifySuccess('PDF 工具已恢复默认限制')
+    } catch (error) {
+      notifyError(error)
+    } finally {
+      saving.value = false
+    }
+    return
+  }
   if (!await confirmAction('恢复默认参数会丢弃当前所有自定义设置，确定吗？', '恢复默认参数')) return
   saving.value = true
   try {
@@ -171,20 +222,84 @@ onMounted(load)
 <template>
   <div class="admin-page">
     <AdminPageHeader
-      :title="tool?.name ? `${tool.name} · 参数` : '工具参数'"
-      description="按公司隔离：切到哪家公司，这里改的就是那家公司的参数。"
+      :title="tool?.name ? `${tool.name} · ${code === 'pdf-tools' ? '运行限制' : '参数'}` : '工具参数'"
+      :description="code === 'pdf-tools' ? '全局运行限制，所有公司共用，保存后立即生效。' : '按公司隔离：切到哪家公司，这里改的就是那家公司的参数。'"
     >
       <template #actions>
-        <el-tag v-if="meta" size="small" :type="meta.customized ? 'warning' : 'info'" effect="plain">
+        <el-tag v-if="tool?.has_config && meta" size="small" :type="meta.customized ? 'warning' : 'info'" effect="plain">
           {{ meta.customized ? `自定义 v${meta.version}` : '默认参数' }}
         </el-tag>
         <el-button :icon="ArrowLeft" @click="router.push('/admin/tools')">返回工具列表</el-button>
-        <el-button :icon="Refresh" :loading="saving" @click="revert">恢复默认</el-button>
+        <el-button v-if="tool?.has_config || code === 'pdf-tools'" :icon="Refresh" :loading="saving" @click="revert">恢复默认</el-button>
         <el-button type="primary" :icon="Select" :loading="saving" :disabled="!dirty" @click="save">保存参数</el-button>
       </template>
     </AdminPageHeader>
 
-    <div v-if="draft" v-loading="loading" class="tool-config">
+    <div v-if="systemSettings && code === 'pdf-tools'" v-loading="loading" class="tool-config">
+      <el-alert
+        type="info"
+        :closable="false"
+        show-icon
+        title="并发数是每个后端进程的上限。增加并发会提高转换期间的内存占用。"
+      />
+
+      <section class="config-block">
+        <h3>文件转换限制</h3>
+        <div class="config-grid">
+          <label class="config-field">
+            <span>单文件上传上限（MB）</span>
+            <el-input-number v-model="systemSettings.pdf_upload_limit_mb" :min="1" :max="200" />
+            <small>也用于所有图片合计的上传大小限制</small>
+          </label>
+          <label class="config-field">
+            <span>输出文件上限（MB）</span>
+            <el-input-number v-model="systemSettings.pdf_output_limit_mb" :min="1" :max="400" />
+          </label>
+          <label class="config-field">
+            <span>PDF 转 Word 页数上限</span>
+            <el-input-number v-model="systemSettings.pdf_max_pages" :min="1" :max="1000" />
+          </label>
+          <label class="config-field">
+            <span>图片数量上限</span>
+            <el-input-number v-model="systemSettings.pdf_max_images" :min="1" :max="100" />
+          </label>
+          <label class="config-field">
+            <span>单张图片像素上限（百万像素）</span>
+            <el-input-number v-model="systemSettings.pdf_max_image_pixels_millions" :min="1" :max="200" />
+          </label>
+          <label class="config-field">
+            <span>图片总像素上限（百万像素）</span>
+            <el-input-number v-model="systemSettings.pdf_max_total_image_pixels_millions" :min="1" :max="500" />
+          </label>
+          <label class="config-field">
+            <span>Word 文档解压后上限（MB）</span>
+            <el-input-number v-model="systemSettings.pdf_max_docx_uncompressed_mb" :min="1" :max="2000" />
+          </label>
+          <label class="config-field">
+            <span>Word 转 PDF 超时（秒）</span>
+            <el-input-number v-model="systemSettings.pdf_word_timeout_seconds" :min="10" :max="600" />
+          </label>
+        </div>
+      </section>
+
+      <section class="config-block">
+        <h3>图片 PDF 与并发</h3>
+        <div class="config-grid">
+          <label class="config-field">
+            <span>图片 PDF 页面 DPI</span>
+            <el-input-number v-model="systemSettings.pdf_image_dpi" :min="72" :max="600" />
+            <small>保留原图像素，DPI 会影响打印尺寸，不会生成原图没有的细节</small>
+          </label>
+          <label class="config-field">
+            <span>同时转换任务数</span>
+            <el-input-number v-model="systemSettings.pdf_conversion_workers" :min="1" :max="4" />
+            <small>当前进程上限为 4。多进程部署时各进程分别执行此上限</small>
+          </label>
+        </div>
+      </section>
+    </div>
+
+    <div v-else-if="draft" v-loading="loading" class="tool-config">
       <el-alert v-if="tool && !tool.has_config" type="info" :closable="false" show-icon title="该工具没有可调整的参数" />
 
       <template v-else>

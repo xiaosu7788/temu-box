@@ -24,6 +24,7 @@ const AdminMonitoring = () => import('./views/AdminMonitoring.vue')
 const NoAccess = () => import('./views/NoAccess.vue')
 const Tools = () => import('./views/Tools.vue')
 const ImageStudio = () => import('./views/ImageStudio.vue')
+const EcommerceImageStudio = () => import('./views/EcommerceImageStudio.vue')
 const ToolDetail = () => import('./views/ToolDetail.vue')
 const AdminTools = () => import('./views/AdminTools.vue')
 const AdminToolConfig = () => import('./views/AdminToolConfig.vue')
@@ -56,6 +57,7 @@ export const router = createRouter({
     { path: '/tasks', component: TaskHistory, meta: { title: '任务记录' } },
     { path: '/tools', component: Tools, meta: { title: '工具箱' } },
     { path: '/image', component: ImageStudio, meta: { title: '生图工作台' } },
+    { path: '/image/ecom', component: EcommerceImageStudio, meta: { title: '电商套图' } },
     { path: '/tools/:code', component: ToolDetail, meta: { title: '工具' } },
     { path: '/admin', redirect: '/admin/monitoring' },
     { path: '/admin/companies', component: AdminCompanies, meta: { title: '公司管理' } },

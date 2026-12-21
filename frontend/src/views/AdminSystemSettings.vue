@@ -26,6 +26,16 @@ const form = reactive<SystemSettings>({
   store_login_log_retention_days: 90,
   kefu_action_retention_days: 180,
   show_company_badge: true,
+  pdf_upload_limit_mb: 50,
+  pdf_output_limit_mb: 100,
+  pdf_max_pages: 100,
+  pdf_max_images: 30,
+  pdf_max_image_pixels_millions: 40,
+  pdf_max_total_image_pixels_millions: 80,
+  pdf_max_docx_uncompressed_mb: 300,
+  pdf_word_timeout_seconds: 120,
+  pdf_image_dpi: 150,
+  pdf_conversion_workers: 2,
 })
 
 /** 设置分组：通用（任务/清理）与店铺（写操作/日志审计） */

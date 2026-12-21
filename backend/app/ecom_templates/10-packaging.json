@@ -1,0 +1,50 @@
+{
+  "id": "packaging",
+  "name": "包装设计展示",
+  "keywords": ["包装", "packaging", "礼盒", "gift box", "包装设计", "unboxing", "开箱", "产品包装"],
+  "trigger_phrases": ["包装设计", "包装展示", "礼盒图", "packaging design", "开箱图", "gift box"],
+  "prompt_template": {
+    "type": "packaging design showcase photography",
+    "subject": "{product_description}",
+    "packaging_set": "the exact product placed beside its own custom-fit packaging box or gift box, with a matching insert, clean simple wrapping and a restrained ribbon when appropriate; the packaging must clearly belong to this product and match its dimensions and design",
+    "composition": "product and packaging presented together as one coherent set, product occupies 40% of the frame, 3/4 product view, packaging clearly visible beside it, generous whitespace, no product macro crop",
+    "background": "clean light neutral #F7F4EF studio sweep, soft natural contact shadow",
+    "lighting": "soft diffused studio lighting, neutral-warm, no harsh reflections",
+    "quality": "photorealistic packaging product photography"
+  },
+  "defaults": {
+    "background": "clean light neutral #F7F4EF studio sweep"
+  },
+  "variants": {
+    "minimal-eco": {
+      "description": "极简环保包装",
+      "overrides": {
+        "packaging_set": "the exact product beside its own clean kraft paper box with a fitted paper insert, simple twine ribbon and restrained minimal presentation; packaging clearly belongs to this product"
+      }
+    },
+    "luxury-gift": {
+      "description": "高端礼盒",
+      "overrides": {
+        "packaging_set": "the exact product beside an elegant rigid gift box with a fitted insert and restrained satin ribbon; premium presentation with no unrelated luxury props"
+      }
+    },
+    "unboxing": {
+      "description": "开箱展示",
+      "overrides": {
+        "packaging_set": "the opened packaging box with the exact product nestled inside a fitted insert, lid and clean tissue placed beside it, clear unboxing presentation"
+      }
+    }
+  },
+  "category_tips": {
+    "beauty": "fitted inner tray, clean label area, restrained tissue",
+    "food": "sealed inner pouch and clean outer box, no invented certifications",
+    "fashion": "clean garment box, matching tissue and simple tag",
+    "electronics": "fitted insert, clean cable compartment and simple outer box"
+  },
+  "examples": [
+    "Packaging showcase. The exact product from the reference image placed beside its own kraft gift box with a fitted insert and simple ribbon, on #F7F4EF background, soft studio lighting, product occupies 40%, photorealistic",
+    "Premium packaging presentation. The exact product beside a custom-fit box and matching insert, coherent packaging set, clean studio sweep, generous whitespace, no unrelated props"
+  ],
+  "anti_ai_tips": "Show real packaging around the product, never a macro-only product crop. Avoid unrelated luxury props and invented certification marks.",
+  "supports_image_reference": true
+}
