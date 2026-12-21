@@ -2783,27 +2783,8 @@ export async function getPdfToolJob(jobId: string) {
   return data
 }
 
-export async function getPdfToolJobResult(jobId: string): Promise<PdfToolDownload> {
-  const path = `/tools/pdf-tools/jobs/${encodeURIComponent(jobId)}/result`
-  try {
-    const response = await uploadHttp.get<Blob>(path, { responseType: 'blob' })
-    return {
-      blob: response.data,
-      filename: filenameFromDisposition(response.headers['content-disposition'], 'converted.pdf'),
-    }
-  } catch (error) {
-    if (axios.isAxiosError(error) && error.response?.data instanceof Blob) {
-      const text = await error.response.data.text()
-      let detail: unknown
-      try {
-        detail = (JSON.parse(text) as { detail?: unknown }).detail
-      } catch {
-        detail = text
-      }
-      if (typeof detail === 'string') throw new Error(detail)
-    }
-    throw error
-  }
+export function getPdfToolJobResultUrl(jobId: string) {
+  return `/api/tools/pdf-tools/jobs/${encodeURIComponent(jobId)}/result`
 }
 
 export type PdfToolSettings = Pick<

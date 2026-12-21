@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { Delete, Document, Download, Picture, Refresh, UploadFilled } from '@element-plus/icons-vue'
-import { convertImagesToPdf, convertPdfToWord, convertWordToPdf, getPdfToolJob, getPdfToolJobResult, getPdfToolSettings } from '../../api'
+import { convertImagesToPdf, convertPdfToWord, convertWordToPdf, getPdfToolJob, getPdfToolJobResultUrl, getPdfToolSettings } from '../../api'
 import type { PdfToolJob, PdfToolSettings } from '../../api'
 import { notifyError, notifySuccess, notifyWarning } from '../../feedback'
 
@@ -158,6 +158,18 @@ function downloadFile(blob: Blob, filename: string) {
   }, 1000)
 }
 
+function downloadJobResult(job: PdfToolJob) {
+  const anchor = document.createElement('a')
+  anchor.href = getPdfToolJobResultUrl(job.id)
+  anchor.download = job.filename || 'converted.pdf'
+  anchor.rel = 'noopener'
+  document.body.appendChild(anchor)
+  anchor.click()
+  anchor.remove()
+  sessionStorage.removeItem(ACTIVE_JOB_STORAGE_KEY)
+  notifySuccess('转换完成，文件已开始下载。')
+}
+
 async function waitForPdfJob(initial: PdfToolJob) {
   let job = initial
   let pollFailures = 0
@@ -177,25 +189,13 @@ async function waitForPdfJob(initial: PdfToolJob) {
     sessionStorage.removeItem(ACTIVE_JOB_STORAGE_KEY)
     throw new Error(job.error || job.message || '转换失败，请稍后重试')
   }
-  return getPdfToolJobResult(job.id)
-}
-
-async function downloadJobResult(job: PdfToolJob) {
-  try {
-    const result = await getPdfToolJobResult(job.id)
-    if (disposed) return
-    downloadFile(result.blob, result.filename)
-    sessionStorage.removeItem(ACTIVE_JOB_STORAGE_KEY)
-    notifySuccess('转换完成，文件已开始下载。')
-  } catch (error) {
-    notifyError(error)
-  }
+  return job
 }
 
 async function resumeJob(job: PdfToolJob) {
   if (polling.value) return
   if (job.status === 'completed') {
-    await downloadJobResult(job)
+    downloadJobResult(job)
     return
   }
   if (job.status === 'failed') {
@@ -207,12 +207,10 @@ async function resumeJob(job: PdfToolJob) {
   polling.value = true
   activeJob.value = job
   try {
-    const result = await waitForPdfJob(job)
-    if (!result || disposed) return
-    activeJob.value = { ...activeJob.value!, status: 'completed', download_ready: true }
-    downloadFile(result.blob, result.filename)
-    sessionStorage.removeItem(ACTIVE_JOB_STORAGE_KEY)
-    notifySuccess('转换完成，文件已开始下载。')
+    const completedJob = await waitForPdfJob(job)
+    if (disposed || !completedJob) return
+    activeJob.value = completedJob
+    downloadJobResult(completedJob)
   } catch (error) {
     if (!disposed) notifyError(error)
   } finally {
