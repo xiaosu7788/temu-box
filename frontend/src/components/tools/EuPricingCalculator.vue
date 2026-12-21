@@ -6,7 +6,7 @@
  * 这样参数改动、算法修正都只有一处，也方便写单测。
  */
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { CopyDocument, InfoFilled, Refresh, Search } from '@element-plus/icons-vue'
+import { ArrowDown, CopyDocument, InfoFilled, Refresh, Search } from '@element-plus/icons-vue'
 import { calcEuPricing } from '../../api'
 import type { EuPricingResult } from '../../api'
 import { notifyError, notifySuccess } from '../../feedback'
@@ -14,6 +14,10 @@ import { notifyError, notifySuccess } from '../../feedback'
 const weight = ref<number>(4)
 const germanPrice = ref<number | undefined>()
 const copyColor = ref('black')
+const pricePasteDialogVisible = ref(false)
+const pricePasteText = ref('')
+const pastedPriceHeaders = ref<string[]>([])
+const pastedPriceRows = ref<string[][]>([])
 const countrySearch = ref('')
 const priceStrip = ref<HTMLElement | null>(null)
 const countryCardRefs = new Map<string, HTMLElement>()
@@ -177,21 +181,118 @@ const PRICE_COPY_COLUMNS = [
   { header: '卢森堡站价格', country: '卢森堡' }
 ] as const
 
-async function copyPriceRow() {
+function normalizePriceHeader(value: string) {
+  return value
+    .replace(/^\uFEFF/, '')
+    .replace(/[\s\u3000]+/g, '')
+    .replace(/^["']|["']$/g, '')
+    .replace(/[（(](?:RMB|CNY|元)[）)]$/i, '')
+    .replace(/(?:RMB|CNY|元)$/i, '')
+}
+
+function countryForPriceHeader(header: string) {
+  const normalized = normalizePriceHeader(header)
+  const bare = normalized.replace(/站?价格$/, '')
+  const country = bare === '捷克' ? '捷克共和国' : bare
+  return PRICE_COPY_COLUMNS.find((column) => column.country === country)?.country ?? ''
+}
+
+function parsePriceCell(value: string) {
+  const cleaned = value
+    .trim()
+    .replace(/[,，]/g, '')
+    .replace(/(?:RMB|CNY|元|¥|￥)/gi, '')
+    .trim()
+  if (!cleaned) return null
+  const number = Number(cleaned)
+  return Number.isFinite(number) ? Math.round(number * 100) / 100 : null
+}
+
+function parsePastedPriceGrid(text: string) {
+  const lines = text
+    .replace(/^\uFEFF/, '')
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .filter((line) => line.trim() !== '')
+  if (!lines.length) throw new Error('请先粘贴价格表内容')
+  const firstRow = lines[0].split('\t').map((cell) => cell.trim())
+  const hasHeader = firstRow.some((cell) => normalizePriceHeader(cell) === '颜色' || Boolean(countryForPriceHeader(cell)))
+  const headers = hasHeader
+    ? firstRow
+    : ['颜色', ...PRICE_COPY_COLUMNS.map((column) => column.header)]
+  const dataLines = hasHeader ? lines.slice(1) : lines
+  if (!dataLines.length) throw new Error('粘贴内容需要包含价格数据行')
+  const rows = dataLines.map((line) => {
+    const cells = line.split('\t').map((cell) => cell.trim())
+    return Array.from({ length: headers.length }, (_, index) => cells[index] ?? '')
+  })
+  if (!headers.some((header) => countryForPriceHeader(header))) {
+    throw new Error('未识别到国家价格列，请保留表头名称')
+  }
+  return { headers, rows }
+}
+
+function filledPriceGrid() {
+  const headers = pastedPriceHeaders.value.length
+    ? [...pastedPriceHeaders.value]
+    : ['颜色', ...PRICE_COPY_COLUMNS.map((column) => column.header)]
+  const rows = pastedPriceRows.value.length
+    ? pastedPriceRows.value.map((row) => [...row])
+    : [[copyColor.value.trim() || 'black', ...PRICE_COPY_COLUMNS.map(() => '')]]
   const priceByCountry = new Map(priceTableRows.value.map((row) => [row.country, row.price]))
-  // TSV 两行：表头 + 数据行。颜色从复制按钮旁输入；其余价格为纯数字 RMB。
-  const headers = ['颜色', ...PRICE_COPY_COLUMNS.map((column) => column.header)]
-  const values = [
-    copyColor.value.trim(),
-    ...PRICE_COPY_COLUMNS.map(({ country }) => {
-      const value = priceByCountry.get(country)
-      return value === undefined || value === null ? '' : Number(value).toFixed(2)
-    }),
-  ]
-  const text = `${headers.join('\t')}\r\n${values.join('\t')}`
+  return {
+    headers,
+    rows: rows.map((row) => headers.map((header, index) => {
+      const country = countryForPriceHeader(header)
+      if (!country) return row[index] ?? ''
+      const raw = (row[index] ?? '').trim()
+      if (raw) {
+        const parsed = parsePriceCell(raw)
+        return parsed === null ? raw : parsed.toFixed(2)
+      }
+      const price = priceByCountry.get(country)
+      return price === undefined || price === null ? '' : Number(price).toFixed(2)
+    })),
+  }
+}
+
+function importPastedPriceTable() {
+  try {
+    const parsed = parsePastedPriceGrid(pricePasteText.value)
+    pastedPriceHeaders.value = parsed.headers
+    pastedPriceRows.value = parsed.rows
+    const colorIndex = parsed.headers.findIndex((header) => normalizePriceHeader(header) === '颜色')
+    const importedColor = colorIndex >= 0 ? parsed.rows[0][colorIndex]?.trim() : ''
+    if (importedColor) copyColor.value = importedColor
+    // 单行已填价格时同步到卡片；空单元格继续按当前计算价补齐。
+    if (parsed.rows.length === 1) {
+      parsed.headers.forEach((header, index) => {
+        const country = countryForPriceHeader(header)
+        const parsedPrice = country ? parsePriceCell(parsed.rows[0][index] ?? '') : null
+        if (country && parsedPrice !== null) setCountryPrice(country, parsedPrice)
+      })
+    }
+    pricePasteDialogVisible.value = false
+    notifySuccess(`已导入 ${parsed.rows.length} 行价格`)
+  } catch (error) {
+    notifyError(error)
+  }
+}
+
+function clearImportedPriceGrid() {
+  pricePasteText.value = ''
+  pastedPriceHeaders.value = []
+  pastedPriceRows.value = []
+  copyColor.value = 'black'
+}
+
+async function copyPriceRow() {
+  const grid = filledPriceGrid()
+  const text = [grid.headers, ...grid.rows].map((row) => row.join('\t')).join('\r\n')
   try {
     await navigator.clipboard.writeText(text)
-    notifySuccess('价格行已复制，可直接粘贴到 Excel')
+    clearImportedPriceGrid()
+    notifySuccess(`已复制 ${grid.rows.length} 行价格`)
   } catch {
     const textarea = document.createElement('textarea')
     textarea.value = text
@@ -201,9 +302,19 @@ async function copyPriceRow() {
     textarea.select()
     const copied = document.execCommand('copy')
     textarea.remove()
-    if (copied) notifySuccess('价格行已复制，可直接粘贴到 Excel')
-    else notifyError('复制失败，请检查浏览器剪贴板权限')
+    if (copied) {
+      clearImportedPriceGrid()
+      notifySuccess(`已复制 ${grid.rows.length} 行价格`)
+    } else notifyError('复制失败，请检查浏览器剪贴板权限')
   }
+}
+
+function handlePriceQuickCommand(command: string) {
+  if (command === 'import') {
+    pricePasteDialogVisible.value = true
+    return
+  }
+  void copyPriceRow()
 }
 
 watch([germanPrice, result], syncCountryPrices, { flush: 'post' })
@@ -326,9 +437,19 @@ onMounted(load)
             <span v-if="countrySearchMessage" class="eu-country-search__message">{{ countrySearchMessage }}</span>
           </div>
           <div class="eu-price-sheet__actions">
-            <el-input v-model="copyColor" class="eu-copy-color" size="small" placeholder="颜色" aria-label="复制行颜色" />
             <span v-if="germanPrice !== undefined && germanPrice !== null" class="eu-price-sheet__base">德国站 {{ fmt(germanPrice) }} RMB</span>
-            <el-button size="small" :icon="CopyDocument" @click="copyPriceRow">复制价格行</el-button>
+            <el-dropdown trigger="click" @command="handlePriceQuickCommand">
+              <el-button size="small" :icon="CopyDocument">
+                Excel快速编辑
+                <el-icon class="el-icon--right"><ArrowDown /></el-icon>
+              </el-button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item command="import">第一步：粘贴导入</el-dropdown-item>
+                  <el-dropdown-item command="copy">第二步：复制</el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
           </div>
         </div>
         <div ref="priceStrip" class="eu-price-strip" aria-label="各国价格，可横向滚动">
@@ -434,6 +555,21 @@ onMounted(load)
         参数版本：{{ result.config_version ? `自定义 v${result.config_version}` : '默认值' }}
       </p>
     </div>
+
+    <el-dialog v-model="pricePasteDialogVisible" title="第一步：粘贴导入" width="min(900px, 94vw)" destroy-on-close>
+      <el-input
+        v-model="pricePasteText"
+        class="eu-price-paste-input"
+        type="textarea"
+        :rows="10"
+        resize="vertical"
+        placeholder="从 Excel 复制表头和价格行后粘贴到这里"
+      />
+      <template #footer>
+        <el-button @click="pricePasteDialogVisible = false">取消</el-button>
+        <el-button type="primary" @click="importPastedPriceTable">导入</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -455,7 +591,7 @@ onMounted(load)
 .eu-price-sheet__head p { margin: 4px 0 0; color: var(--text-muted); font-size: 12px; line-height: 1.55; }
 .eu-price-sheet__base { flex: 0 0 auto; padding: 4px 8px; color: var(--primary); background: #f2f7ff; border-radius: 6px; font-size: 12px; font-weight: 600; }
 .eu-price-sheet__actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
-.eu-copy-color { width: 112px; }
+.eu-price-paste-input :deep(.el-textarea__inner) { font-family: Consolas, 'Courier New', monospace; line-height: 1.6; white-space: pre; }
 .eu-price-strip { display: flex; gap: 8px; overflow-x: auto; overflow-y: hidden; padding: 2px 1px 10px; scroll-snap-type: x proximity; overscroll-behavior-inline: contain; }
 .eu-price-strip, .eu-table-wrap { scrollbar-width: thin; -ms-overflow-style: auto; scrollbar-color: #aeb7c5 #eef1f5; }
 .eu-price-strip::-webkit-scrollbar, .eu-table-wrap::-webkit-scrollbar { display: block; width: 8px; height: 8px; }

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { ArrowLeft, ArrowRight, Check, Close, Delete, DocumentCopy, Download, Edit, EditPen, FolderAdd, MagicStick, Picture, Refresh, Search, Setting, Timer, UploadFilled, VideoPlay } from '@element-plus/icons-vue'
+import { ArrowLeft, ArrowRight, Check, Close, Delete, DocumentCopy, Download, Edit, EditPen, FolderAdd, Loading, MagicStick, Picture, Refresh, Search, Setting, Timer, UploadFilled, VideoPlay } from '@element-plus/icons-vue'
 import ImageGalleryDialog from '../components/ImageGalleryDialog.vue'
 import ImageLightbox from '../components/ImageLightbox.vue'
 import ImageMaskEditor from '../components/ImageMaskEditor.vue'
@@ -9,7 +9,7 @@ import ImageQuickMenu from '../components/ImageQuickMenu.vue'
 import { consumeImageStudioEditHandoff } from '../imageStudioHandoff'
 import { createImageGalleryZip, downloadBlob } from '../imageGalleryArchive'
 import { DEFAULT_IMAGE_SIZES, imageSizeLabel } from '../imageStudioOptions'
-import { bulkDeleteImageJobs, cancelImageJob, controlImageBatch, createImageBatch, createImageJob, createImagePreset, deleteImageJob, deleteImageMaterials, deleteImagePreset, getImageAvailability, getImageBatch, getImageJob, getImageJobs, getImageMaterials, getImagePresets, getImageUsage, markImageMaterialsUsed, retryImageJob, saveImageAssetsAsMaterials, updateImagePreset, uploadImageMaterial, uploadImageReference } from '../api'
+import { bulkDeleteImageJobs, cancelImageJob, controlImageBatch, createImageBatch, createImageJob, createImagePreset, deleteImageJob, deleteImageMaterials, deleteImagePreset, deleteImageUpload, getImageAvailability, getImageBatch, getImageJob, getImageJobs, getImageMaterials, getImagePresets, getImageUsage, markImageMaterialsUsed, retryImageJob, saveImageAssetsAsMaterials, updateImagePreset, uploadImageMaterial, uploadImageReference } from '../api'
 import type { ImageBatch, ImageJob, ImageMaterial, ImagePreset, ImagePresetPayload, ImageUsage } from '../api'
 import { confirmAction, notifyError, notifySuccess } from '../feedback'
 
@@ -67,7 +67,16 @@ const renameDialogVisible = ref(false)
 const renamePresetId = ref('')
 const renamePresetName = ref('')
 const renamePresetLoading = ref(false)
-const references = ref<Array<{ id: string; url: string; filename: string; mime: string }>>([])
+type StudioReference = {
+  id: string
+  url: string
+  filename: string
+  mime: string
+  uploading?: boolean
+  localUrl?: string
+}
+const REFERENCE_WEBP_QUALITY = 0.9
+const references = ref<StudioReference[]>([])
 const mask = ref<{ id: string; url: string; filename: string; mime: string } | null>(null)
 const draggingReferenceId = ref<string | null>(null)
 const mobileSection = ref<'creator' | 'results'>('creator')
@@ -102,6 +111,8 @@ let selectionScrollFrame: number | null = null
 let timer: number | undefined
 let batchTimer: number | undefined
 let searchTimer: number | undefined
+let referenceUploadDisposed = false
+let referenceSequence = 0
 const batchDraftKey = 'temu-box:image-studio:batch-draft'
 
 const configured = computed(() => availability.value?.configured === true)
@@ -132,6 +143,7 @@ const presetEditorFormats = computed(() => presetEditorModel.value?.capabilities
 const presetEditorMaxCount = computed(() => Math.min(Number(policy.value.max_images_per_job || 4), Number(presetEditorModel.value?.capabilities?.max_images_per_job || 4)))
 const canUseReferences = computed(() => selectedModelCapabilities.value.supports_reference_image !== false)
 const canUseMask = computed(() => selectedModelCapabilities.value.supports_mask !== false)
+const pendingReferenceUploads = computed(() => references.value.some((item) => item.uploading))
 const pointsRule = computed(() => availability.value?.points || { enabled: false, default_base_points: 0, quality_multipliers: {} })
 const estimatedPoints = computed(() => {
   if (!pointsRule.value.enabled) return 0
@@ -421,12 +433,93 @@ watch([nextCursor, loadingMore], (_value, _previous, onCleanup) => {
   onCleanup(() => observer.disconnect())
 }, { flush: 'post' })
 
-async function uploadReference(file: File) {
-  if (references.value.length >= Number(policy.value.reference_max_count || 8)) return notifyError(new Error('参考图数量已达到上限'))
+async function referenceToWebp(file: File) {
+  let image: ImageBitmap | HTMLImageElement
+  if (typeof createImageBitmap === 'function') {
+    image = await createImageBitmap(file)
+  } else {
+    const sourceUrl = URL.createObjectURL(file)
+    try {
+      const element = new Image()
+      element.src = sourceUrl
+      await element.decode()
+      image = element
+    } finally {
+      URL.revokeObjectURL(sourceUrl)
+    }
+  }
+  const width = image instanceof HTMLImageElement ? image.naturalWidth : image.width
+  const height = image instanceof HTMLImageElement ? image.naturalHeight : image.height
   try {
-    const data = await uploadImageReference(file)
-    references.value.push({ id: data.id, url: data.url, filename: data.filename, mime: data.mime })
-  } catch (error) { notifyError(error) }
+    if (!width || !height) throw new Error('图片尺寸无效')
+    const canvas = document.createElement('canvas')
+    canvas.width = width
+    canvas.height = height
+    const context = canvas.getContext('2d')
+    if (!context) throw new Error('浏览器无法处理该图片')
+    context.drawImage(image, 0, 0, width, height)
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/webp', REFERENCE_WEBP_QUALITY))
+    if (!blob || blob.type !== 'image/webp') throw new Error('当前浏览器不支持 WebP 图片处理')
+    const stem = (file.name || 'reference').replace(/\.[^.]+$/, '').slice(0, 220) || 'reference'
+    return new File([blob], `${stem}.webp`, { type: 'image/webp', lastModified: Date.now() })
+  } finally {
+    if ('close' in image) image.close()
+  }
+}
+
+function removeReference(id: string) {
+  const index = references.value.findIndex((item) => item.id === id)
+  if (index < 0) return
+  const [removed] = references.value.splice(index, 1)
+  if (removed.localUrl) URL.revokeObjectURL(removed.localUrl)
+}
+
+function uploadReference(file: File) {
+  if (references.value.length >= Number(policy.value.reference_max_count || 8)) {
+    notifyError(new Error('参考图数量已达到上限'))
+    return
+  }
+  if (!file.type.startsWith('image/') || file.size > 20 * 1024 * 1024) {
+    notifyError(new Error('参考图仅支持 20 MB 以内的 PNG、JPEG 或 WebP 图片'))
+    return
+  }
+  const localUrl = URL.createObjectURL(file)
+  const temporaryId = `local-${++referenceSequence}-${Date.now()}`
+  references.value.push({
+    id: temporaryId,
+    url: localUrl,
+    filename: file.name || 'reference.webp',
+    mime: 'image/webp',
+    uploading: true,
+    localUrl,
+  })
+  void (async () => {
+    let uploadedId = ''
+    try {
+      const converted = await referenceToWebp(file)
+      if (referenceUploadDisposed || !references.value.some((item) => item.id === temporaryId)) return
+      const data = await uploadImageReference(converted)
+      uploadedId = data.id
+      const index = references.value.findIndex((item) => item.id === temporaryId)
+      URL.revokeObjectURL(localUrl)
+      if (referenceUploadDisposed || index < 0) {
+        await deleteImageUpload(uploadedId).catch(() => undefined)
+        return
+      }
+      references.value[index] = {
+        id: data.id,
+        url: data.url,
+        filename: data.filename,
+        mime: data.mime,
+      }
+    } catch (error) {
+      const index = references.value.findIndex((item) => item.id === temporaryId)
+      URL.revokeObjectURL(localUrl)
+      if (index >= 0) references.value.splice(index, 1)
+      if (uploadedId) void deleteImageUpload(uploadedId).catch(() => undefined)
+      if (!referenceUploadDisposed) notifyError(error)
+    }
+  })()
 }
 
 async function addAssetAsReference(asset: ImageJob['assets'][number]) {
@@ -1102,6 +1195,7 @@ async function submit() {
   if (!prompts.length || prompts.some((item) => !item)) return notifyError(new Error('请输入提示词'))
   if (prompts.length > 10) return notifyError(new Error('批量提示词最多 10 条'))
   if (!usable.value) return notifyError(new Error(availability.value?.reason || '当前生图渠道暂不可用'))
+  if (pendingReferenceUploads.value) return notifyError(new Error('参考图仍在处理中，请稍候'))
   if (batchMode.value && batch.value && ['active', 'paused', 'failed'].includes(batch.value.status)) return notifyError(new Error('当前还有未完成的批次，请先恢复、取消或等待完成'))
   submitting.value = true
   try {
@@ -1115,7 +1209,7 @@ async function submit() {
         quality: quality.value,
         output_format: outputFormat.value,
         count: count.value,
-        references: references.value.map((reference) => reference.id),
+        references: references.value.filter((reference) => !reference.uploading).map((reference) => reference.id),
         mask_upload_id: mask.value?.id || null,
       }, crypto.randomUUID())
       mergeBatchJobs(batch.value)
@@ -1130,7 +1224,7 @@ async function submit() {
         quality: quality.value,
         output_format: outputFormat.value,
         count: count.value,
-        references: references.value.map((reference) => reference.id),
+        references: references.value.filter((reference) => !reference.uploading).map((reference) => reference.id),
         mask_upload_id: mask.value?.id || null,
       }, crypto.randomUUID())
       jobs.value.unshift(job)
@@ -1521,6 +1615,10 @@ onMounted(async () => {
   startPolling()
 })
 onBeforeUnmount(() => {
+  referenceUploadDisposed = true
+  for (const reference of references.value) {
+    if (reference.localUrl) URL.revokeObjectURL(reference.localUrl)
+  }
   if (timer) window.clearInterval(timer)
   if (batchTimer) window.clearInterval(batchTimer)
   if (searchTimer) window.clearTimeout(searchTimer)
@@ -1567,7 +1665,8 @@ onBeforeUnmount(() => {
           <div class="reference-grid" @dragover.prevent>
             <div v-for="reference in references" :key="reference.id" class="reference-card" draggable="true" @dragstart="onReferenceDragStart(reference.id, $event)" @dragend="draggingReferenceId = null" @dragover.prevent @drop.stop="onReferenceDrop(reference.id, $event)">
               <el-image :src="reference.url" :alt="reference.filename" :preview-src-list="references.map((item) => item.url)" :initial-index="references.findIndex((item) => item.id === reference.id)" fit="cover" preview-teleported />
-              <button type="button" :aria-label="`移除参考图 ${reference.filename}`" @click="references = references.filter((item) => item.id !== reference.id)"><el-icon><Close /></el-icon></button>
+              <span v-if="reference.uploading" class="reference-uploading" aria-label="正在上传"><el-icon class="is-loading"><Loading /></el-icon></span>
+              <button type="button" :aria-label="`移除参考图 ${reference.filename}`" @click="removeReference(reference.id)"><el-icon><Close /></el-icon></button>
             </div>
             <button v-if="references.length < (policy.reference_max_count || 8)" type="button" class="reference-add" aria-label="上传参考图" :disabled="!usable || !canUseReferences" @click="fileInput?.click()"><el-icon><UploadFilled /></el-icon></button>
             <el-button v-if="references.length < (policy.reference_max_count || 8)" class="material-library-trigger" :icon="Picture" :disabled="!usable || !canUseReferences" @click="openMaterialLibrary">素材库</el-button>
@@ -1622,7 +1721,7 @@ onBeforeUnmount(() => {
             <p v-if="batch.last_error" class="batch-error">{{ batch.last_error }}</p>
           </div>
           <div v-if="pointsRule.enabled" class="image-point-summary"><span>预计扣除 {{ estimatedPoints }} 分</span><span>当前余额 {{ usage?.points_balance || 0 }} 分</span><strong v-if="insufficientPoints">积分不足，请联系管理员充值</strong></div>
-          <el-button class="studio-submit" type="primary" size="large" :loading="submitting" :disabled="!usable || insufficientPoints" :icon="VideoPlay" @click="submit">{{ batchMode ? `合并为 1 个任务生成 · ${batchPrompts.length || 0} 条` : '开始生图' }}</el-button>
+          <el-button class="studio-submit" type="primary" size="large" :loading="submitting" :disabled="!usable || insufficientPoints || pendingReferenceUploads" :icon="VideoPlay" @click="submit">{{ batchMode ? `合并为 1 个任务生成 · ${batchPrompts.length || 0} 条` : '开始生图' }}</el-button>
           <div v-if="batchDraft && batchDraft.prompt !== prompt" class="batch-draft-restore"><span>{{ batchDraftStorageAvailable ? '发现未提交的批量草稿' : '暂存功能当前不可用' }}</span><el-button size="small" text type="primary" @click="applyBatchDraft">恢复草稿</el-button></div>
         </div>
       </aside>
@@ -1949,6 +2048,7 @@ onBeforeUnmount(() => {
 .reference-card:active { cursor: grabbing; }
 .reference-card img { width: 100%; height: 100%; object-fit: cover; }
 .reference-card button { position: absolute; top: 4px; right: 4px; width: 22px; height: 22px; color: #fff; background: rgba(0,0,0,.6); border: 0; border-radius: 50%; cursor: pointer; }
+.reference-uploading { position: absolute; bottom: 5px; left: 5px; display: grid; width: 22px; height: 22px; place-items: center; color: #fff; background: rgba(17,24,39,.72); border-radius: 50%; font-size: 12px; pointer-events: none; }
 .reference-add { display: grid; place-items: center; gap: 4px; color: var(--text-muted); background: var(--surface-subtle); cursor: pointer; font-size: 11px; }
 .mask-upload-row { display: flex; align-items: center; gap: 8px; margin-top: 10px; color: var(--text-regular); font-size: 12px; }
 .studio-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
