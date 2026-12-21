@@ -5,15 +5,16 @@ import { Check, Close, Collection, CopyDocument, Delete, Download, EditPen, Fold
 import { createImageGalleryZip, downloadBlob } from '../imageGalleryArchive'
 import { storeImageStudioEditHandoff } from '../imageStudioHandoff'
 import {
-  assistEcommerceProject,
   controlEcommerceProject,
   createEcommerceProject,
+  createEcommerceAssistTask,
   deleteEcommerceProductArchive,
   deleteEcommerceProject,
   deleteEcommerceStylePreset,
   deleteImageBrandAsset,
   deleteImageUpload,
   getEcommerceCatalog,
+  getEcommerceAssistTask,
   getEcommerceLibraries,
   getEcommerceProject,
   getEcommerceProjects,
@@ -31,7 +32,7 @@ import {
   uploadImageReference,
   uploadImageBrandAsset,
 } from '../api'
-import type { EcomAssistSuggestion, EcomCatalog, EcomLibraries, EcomPackageSlot, EcomPlatformRule, EcomProject, EcomProjectSlot, EcomSlotCopy, EcomTemplate, ImageBrandAsset, ImageJobAsset, ImageMaterial, ImageUsage } from '../api'
+import type { EcomAssistSuggestion, EcomAssistTask, EcomCatalog, EcomLibraries, EcomPackageSlot, EcomPlatformRule, EcomProject, EcomProjectSlot, EcomSlotCopy, EcomTemplate, ImageBrandAsset, ImageJobAsset, ImageMaterial, ImageUsage } from '../api'
 import { confirmAction, notifyError, notifySuccess, notifyWarning } from '../feedback'
 
 const DEFAULT_STYLE = {
@@ -654,6 +655,29 @@ function applyAssistantStyle(style: EcomAssistSuggestion['style_lock']) {
   if (style.negative) form.negative = style.negative
 }
 
+async function waitForAssistantTask(initial: EcomAssistTask) {
+  let task = initial
+  let pollFailures = 0
+  const deadline = Date.now() + 150 * 1000
+  while (task.status === 'queued' || task.status === 'running') {
+    if (Date.now() > deadline) {
+      throw new Error('AI 处理超时，请稍后重试')
+    }
+    await new Promise((resolve) => window.setTimeout(resolve, pollFailures ? 1500 : 800))
+    try {
+      task = await getEcommerceAssistTask(task.id)
+      pollFailures = 0
+    } catch (error) {
+      pollFailures += 1
+      if (pollFailures >= 3) throw error
+    }
+  }
+  if (task.status !== 'succeeded' || !task.result) {
+    throw new Error(task.error_message || 'AI 处理失败，请稍后重试')
+  }
+  return task.result
+}
+
 async function runAssistant(mode: 'analyze' | 'plan') {
   if (!assistantConfigured.value || assistantBusy.value) return
   if (mode === 'analyze' && !references.value.length) {
@@ -666,11 +690,12 @@ async function runAssistant(mode: 'analyze' | 'plan') {
   }
   assistantBusy.value = mode
   try {
-    const suggestion = await assistEcommerceProject({
+    const task = await createEcommerceAssistTask({
       ...projectPayload(),
       mode,
       brief: form.description.trim(),
     })
+    const suggestion = await waitForAssistantTask(task)
     applyAssistantProduct(suggestion.product)
     applyAssistantStyle(suggestion.style_lock)
     if (form.conversionDriver === 'auto' && suggestion.conversion_driver) {
@@ -1292,7 +1317,7 @@ onBeforeUnmount(() => {
                 :disabled="!assistantConfigured || !references.length || Boolean(assistantBusy)"
                 :title="references.length ? '识别已上传的商品图并填入资料' : '请先上传商品参考图'"
                 @click="runAssistant('analyze')"
-              >AI商品识别</el-button>
+              >{{ assistantBusy === 'analyze' ? '识别中…' : 'AI商品识别' }}</el-button>
               <el-button
                 size="small"
                 type="primary"
@@ -1301,7 +1326,7 @@ onBeforeUnmount(() => {
                 :disabled="!assistantConfigured || !form.productName.trim() || Boolean(assistantBusy)"
                 title="按当前商品资料推荐套图方案与统一风格"
                 @click="runAssistant('plan')"
-              >AI套图策划</el-button>
+              >{{ assistantBusy === 'plan' ? '策划中…' : 'AI套图策划' }}</el-button>
             </div>
           </div>
           <div class="ecom-library-bar">

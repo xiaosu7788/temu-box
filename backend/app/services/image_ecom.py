@@ -8,6 +8,8 @@ import json
 import logging
 import re
 import socket
+import threading
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -17,12 +19,13 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 
 from app.database import (
     AppSetting,
     ImageAsset,
     ImageChannel,
+    ImageEcomAssistTask,
     ImageEcomProductArchive,
     ImageEcomProject,
     ImageEcomSlot,
@@ -59,10 +62,17 @@ ECOM_SETTINGS_DEFAULTS = {
     },
 }
 ECOM_AI_TIMEOUT_SECONDS = 90
+ECOM_AI_TOTAL_TIMEOUT_SECONDS = 120
 ECOM_AI_RESPONSE_MAX_BYTES = 2 * 1024 * 1024
-ECOM_AI_IMAGE_MAX_SIDE = 1280
-ECOM_AI_IMAGE_QUALITY = 82
+ECOM_AI_IMAGE_MAX_SIDE = 1024
+ECOM_AI_IMAGE_QUALITY = 80
 ECOM_AI_IMAGE_MAX_COUNT = image_studio.IMAGE_REFERENCE_MAX
+ECOM_AI_DEFAULT_MAX_TOKENS = 1600
+ECOM_AI_ANALYZE_MAX_TOKENS = 2400
+ECOM_AI_PLAN_MAX_TOKENS = 3000
+ECOM_ASSIST_TASK_RETENTION = timedelta(hours=1)
+ECOM_ASSIST_TASK_CONCURRENCY = 4
+_ASSIST_TASK_SEMAPHORE = threading.BoundedSemaphore(ECOM_ASSIST_TASK_CONCURRENCY)
 QUALITY_LEARNING_MIN_RUNS = 3
 MODULE_LABELS = {"hero": "主图", "detail": "详情页", "marketing": "营销图"}
 TEMPLATE_GROUPS = {
@@ -3771,10 +3781,32 @@ def _assistant_http_error(exc: urllib.error.HTTPError, api_key: str) -> str:
     return detail or f"HTTP {exc.code}"
 
 
+def _read_limited_response(response, max_bytes: int, deadline: float) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        if time.monotonic() > deadline:
+            raise socket.timeout("AI upstream total deadline exceeded")
+        chunk = response.read(min(64 * 1024, max_bytes - total + 1))
+        if not chunk:
+            return b"".join(chunks)
+        total += len(chunk)
+        if total > max_bytes:
+            raise image_studio.ImageStudioError(
+                "策划模型响应超过大小限制。",
+                "IMAGE_ECOM_AI_INVALID_RESPONSE",
+            )
+        chunks.append(chunk)
+        if time.monotonic() > deadline:
+            raise socket.timeout("AI upstream total deadline exceeded")
+
+
 def _assistant_chat(
     channel_payload: dict,
     settings: dict,
     messages: list[dict],
+    *,
+    max_tokens: int = ECOM_AI_DEFAULT_MAX_TOKENS,
 ) -> str:
     base_url = _text(channel_payload.get("base_url"), 1024)
     endpoint = image_studio._channel_endpoint(
@@ -3808,18 +3840,15 @@ def _assistant_chat(
         "model": settings["analysis_model"],
         "messages": messages,
         "temperature": 0.2,
-        "max_tokens": 4000,
+        "max_tokens": max_tokens,
+        "stream": False,
     }, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
+    deadline = time.monotonic() + ECOM_AI_TOTAL_TIMEOUT_SECONDS
     try:
         opener = urllib.request.build_opener(image_studio._NoRedirectHandler())
         with opener.open(request, timeout=ECOM_AI_TIMEOUT_SECONDS) as response:
-            content = response.read(ECOM_AI_RESPONSE_MAX_BYTES + 1)
-        if len(content) > ECOM_AI_RESPONSE_MAX_BYTES:
-            raise image_studio.ImageStudioError(
-                "策划模型响应超过大小限制。",
-                "IMAGE_ECOM_AI_INVALID_RESPONSE",
-            )
+            content = _read_limited_response(response, ECOM_AI_RESPONSE_MAX_BYTES, deadline)
         payload = json.loads(content.decode("utf-8"))
     except urllib.error.HTTPError as exc:
         detail = _assistant_http_error(exc, api_key)
@@ -4193,7 +4222,7 @@ def assist_project(owner_id: int, payload: dict) -> dict:
                 "content": (
                     "你是资深电商视觉策划。只输出一个可解析的 JSON 对象，不要输出 Markdown 或解释文字。"
                     "根据参考图识别真实可见的信息；无法确认的规格、材质、认证、数据或价格必须留空，绝不编造。"
-                    "颜色使用 #RRGGBB 十六进制。"
+                    "颜色使用 #RRGGBB 十六进制。输出保持精炼，避免重复描述和空泛长句。"
                 ),
             },
             {
@@ -4232,7 +4261,12 @@ def assist_project(owner_id: int, payload: dict) -> dict:
         if channel_payload["provider"] == "fake":
             raw = _fake_assistant_result(mode, payload, settings)
         else:
-            raw = _extract_json_object(_assistant_chat(channel_payload, settings, messages))
+            raw = _extract_json_object(_assistant_chat(
+                channel_payload,
+                settings,
+                messages,
+                max_tokens=ECOM_AI_ANALYZE_MAX_TOKENS,
+            ))
         final_style = _normalize_style_lock(
             _merge_style_input(payload, raw.get("style_lock")),
             brand_colors,
@@ -4296,6 +4330,7 @@ def assist_project(owner_id: int, payload: dict) -> dict:
                 "你是资深电商套图策划。只输出一个可解析的 JSON 对象，不要输出 Markdown 或解释文字。"
                 "只能使用给出的套餐、槽位和变体，不得创造不存在的 ID。"
                 "不得编造商品规格、认证、价格或性能数据。文案简洁、可信、可直接用于商业图片。"
+                "输出保持精炼，避免重复已有文案和空泛解释。"
             ),
         },
         {
@@ -4344,7 +4379,12 @@ def assist_project(owner_id: int, payload: dict) -> dict:
     if channel_payload["provider"] == "fake":
         raw = _fake_assistant_result(mode, payload, settings)
     else:
-        raw = _extract_json_object(_assistant_chat(channel_payload, settings, messages))
+        raw = _extract_json_object(_assistant_chat(
+            channel_payload,
+            settings,
+            messages,
+            max_tokens=ECOM_AI_PLAN_MAX_TOKENS,
+        ))
     plan = _normalize_assistant_plan(
         payload,
         raw,
@@ -4352,6 +4392,143 @@ def assist_project(owner_id: int, payload: dict) -> dict:
         enabled_template_ids,
     )
     return {"mode": "plan", **plan}
+
+
+def _assist_task_dict(row: ImageEcomAssistTask) -> dict:
+    result = _json(row.result_json, {}) if row.status == "succeeded" else None
+    return {
+        "id": row.id,
+        "action": row.action,
+        "status": row.status,
+        "result": result or None,
+        "error_code": row.error_code or "",
+        "error_message": row.error_message or "",
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+        "finished_at": row.finished_at.isoformat() if row.finished_at else None,
+    }
+
+
+def _prune_assist_tasks(session) -> None:
+    cutoff = image_studio.now() - ECOM_ASSIST_TASK_RETENTION
+    session.execute(delete(ImageEcomAssistTask).where(
+        ImageEcomAssistTask.status.in_(("succeeded", "failed")),
+        ImageEcomAssistTask.created_at < cutoff,
+    ))
+
+
+def _run_assist_task(task_id: str, owner_id: int, payload: dict) -> None:
+    with _ASSIST_TASK_SEMAPHORE:
+        with SessionLocal.begin() as session:
+            row = session.get(ImageEcomAssistTask, task_id)
+            if row is None or row.status != "queued":
+                return
+            row.status = "running"
+            row.updated_at = image_studio.now()
+        try:
+            result = assist_project(owner_id, payload)
+        except image_studio.ImageStudioError as exc:
+            error_code, error_message = exc.code, str(exc)
+        except Exception as exc:  # noqa: BLE001 - 后台任务必须落失败状态
+            logger.warning("电商 AI 后台任务异常：%s (%s)", task_id, type(exc).__name__)
+            error_code, error_message = "IMAGE_ECOM_AI_INTERNAL", "AI 处理失败，请稍后重试。"
+        else:
+            error_code, error_message = "", ""
+        with SessionLocal.begin() as session:
+            row = session.get(ImageEcomAssistTask, task_id)
+            if row is None:
+                return
+            moment = image_studio.now()
+            row.updated_at = moment
+            row.finished_at = moment
+            if error_code:
+                row.status = "failed"
+                row.error_code = error_code[:80]
+                row.error_message = error_message[:500]
+            else:
+                row.status = "succeeded"
+                row.result_json = json.dumps(result, ensure_ascii=False)
+
+
+def create_assist_task(owner_id: int, payload: dict) -> dict:
+    if not isinstance(payload, dict):
+        raise image_studio.ImageStudioError("AI 策划参数无效。", "IMAGE_ECOM_AI_INVALID")
+    mode = _text(payload.get("mode"), 24) or "analyze"
+    if mode not in {"analyze", "plan"}:
+        raise image_studio.ImageStudioError("AI 策划操作无效。", "IMAGE_ECOM_AI_ACTION_INVALID")
+    references = _text_list(payload.get("references"), image_studio.IMAGE_REFERENCE_MAX, 120)
+    if mode == "analyze" and not references:
+        raise image_studio.ImageStudioError("请先上传至少一张商品参考图。", "IMAGE_ECOM_REFERENCE_REQUIRED")
+    product_raw = payload.get("product") if isinstance(payload.get("product"), dict) else {}
+    if mode == "plan" and not _text(payload.get("product_name") or product_raw.get("name"), 160):
+        raise image_studio.ImageStudioError("请先填写商品名称。", "IMAGE_ECOM_AI_PRODUCT_REQUIRED")
+    moment = image_studio.now()
+    with SessionLocal.begin() as session:
+        _prune_assist_tasks(session)
+        active_since = moment - timedelta(minutes=5)
+        active = session.scalar(select(ImageEcomAssistTask).where(
+            ImageEcomAssistTask.owner_id == int(owner_id),
+            ImageEcomAssistTask.action == mode,
+            ImageEcomAssistTask.status.in_(("queued", "running")),
+            ImageEcomAssistTask.updated_at >= active_since,
+        ).order_by(ImageEcomAssistTask.created_at.desc()))
+        if active is not None:
+            return _assist_task_dict(active)
+        row = ImageEcomAssistTask(
+            id=uuid.uuid4().hex,
+            owner_id=int(owner_id),
+            action=mode,
+            status="queued",
+            payload_json=json.dumps(payload, ensure_ascii=False),
+            result_json="",
+            error_code="",
+            error_message="",
+            created_at=moment,
+            updated_at=moment,
+        )
+        session.add(row)
+        session.flush()
+        result = _assist_task_dict(row)
+    threading.Thread(
+        target=_run_assist_task,
+        args=(result["id"], int(owner_id), deepcopy(payload)),
+        daemon=True,
+        name=f"ecom-assist-{result['id'][:8]}",
+    ).start()
+    return result
+
+
+def get_assist_task(owner_id: int, task_id: str) -> Optional[dict]:
+    with SessionLocal.begin() as session:
+        row = session.scalar(select(ImageEcomAssistTask).where(
+            ImageEcomAssistTask.id == task_id,
+            ImageEcomAssistTask.owner_id == int(owner_id),
+        ))
+        if row is None:
+            return None
+        moment = image_studio.now()
+        updated = image_studio._as_utc(row.updated_at) if row.updated_at else moment
+        if row.status in {"queued", "running"} and (moment - updated).total_seconds() > 600:
+            row.status = "failed"
+            row.error_code = "IMAGE_ECOM_AI_TIMEOUT"
+            row.error_message = "AI 处理超时，请重新发起。"
+            row.updated_at = moment
+            row.finished_at = moment
+        return _assist_task_dict(row)
+
+
+def recover_interrupted_assist_tasks() -> None:
+    with SessionLocal.begin() as session:
+        rows = session.scalars(select(ImageEcomAssistTask).where(
+            ImageEcomAssistTask.status.in_(("queued", "running")),
+        )).all()
+        moment = image_studio.now()
+        for row in rows:
+            row.status = "failed"
+            row.error_code = "IMAGE_ECOM_AI_INTERRUPTED"
+            row.error_message = "服务重启导致 AI 请求中断，请重新发起。"
+            row.updated_at = moment
+            row.finished_at = moment
 
 
 def catalog() -> dict:

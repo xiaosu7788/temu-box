@@ -16,6 +16,7 @@ IMAGE_DIR = DATA_DIR / "images"
 IMAGE_RESULTS_DIR = IMAGE_DIR / "results"
 IMAGE_UPLOADS_DIR = IMAGE_DIR / "uploads"
 IMAGE_THUMBNAILS_DIR = IMAGE_DIR / "thumbnails"
+PDF_JOBS_DIR = DATA_DIR / "pdf_jobs"
 # 按公司分目录存放业务文件：companies/<company_id>/{inventories,caches,...}
 # 旧版本的文件留在 DATA_DIR 根下，启动时迁移到默认公司目录（幂等）
 COMPANIES_DIR = DATA_DIR / "companies"
@@ -100,5 +101,5 @@ STORE_SESSION_HOURS = max(1, int(os.environ.get("STORE_SESSION_HOURS", "22")))
 
 
 def ensure_directories() -> None:
-    for path in (DATA_DIR, INVENTORY_DIR, TASKS_DIR, LOGS_DIR, ACTIVITY_DIR, IMAGE_DIR, IMAGE_RESULTS_DIR, IMAGE_UPLOADS_DIR, IMAGE_THUMBNAILS_DIR):
+    for path in (DATA_DIR, INVENTORY_DIR, TASKS_DIR, LOGS_DIR, ACTIVITY_DIR, IMAGE_DIR, IMAGE_RESULTS_DIR, IMAGE_UPLOADS_DIR, IMAGE_THUMBNAILS_DIR, PDF_JOBS_DIR):
         path.mkdir(parents=True, exist_ok=True)

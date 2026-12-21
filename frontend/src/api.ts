@@ -585,6 +585,18 @@ export interface EcomAssistSuggestion {
   slots?: EcomPackageSlot[]
 }
 
+export interface EcomAssistTask {
+  id: string
+  action: 'analyze' | 'plan'
+  status: 'queued' | 'running' | 'succeeded' | 'failed'
+  result: EcomAssistSuggestion | null
+  error_code: string
+  error_message: string
+  created_at: string | null
+  updated_at: string | null
+  finished_at: string | null
+}
+
 export interface EcomAdminTemplate {
   id: string
   name: string
@@ -894,6 +906,16 @@ export async function previewEcommerceProject(payload: Record<string, unknown>) 
 export async function assistEcommerceProject(payload: Record<string, unknown>) {
   const { data } = await http.post<{ suggestion: EcomAssistSuggestion }>('/image/ecom/assist', payload, { timeout: 120 * 1000 })
   return data.suggestion
+}
+
+export async function createEcommerceAssistTask(payload: Record<string, unknown>) {
+  const { data } = await http.post<{ task: EcomAssistTask }>('/image/ecom/assist/tasks', payload, { timeout: 15 * 1000 })
+  return data.task
+}
+
+export async function getEcommerceAssistTask(taskId: string) {
+  const { data } = await http.get<{ task: EcomAssistTask }>(`/image/ecom/assist/tasks/${encodeURIComponent(taskId)}`, { timeout: 15 * 1000 })
+  return data.task
 }
 
 export async function getEcommerceProjects(limit = 30) {
@@ -2706,22 +2728,82 @@ async function postPdfToolForm(path: string, form: FormData, fallbackFilename: s
   }
 }
 
+async function postPdfToolJob(
+  mode: PdfToolJob['mode'],
+  form: FormData,
+): Promise<PdfToolJob> {
+  try {
+    const { data } = await uploadHttp.post<PdfToolJob>(
+      `/tools/pdf-tools/jobs/${mode}`,
+      form,
+    )
+    return data
+  } catch (error) {
+    if (axios.isAxiosError(error) && error.response?.data && typeof error.response.data === 'object') {
+      const detail = (error.response.data as { detail?: unknown }).detail
+      if (typeof detail === 'string') throw new Error(detail)
+    }
+    throw error
+  }
+}
+
 export function convertPdfToWord(file: File) {
   const form = new FormData()
   form.append('file', file)
-  return postPdfToolForm('/tools/pdf-tools/pdf-to-word', form, 'converted.docx')
+  return postPdfToolJob('pdf-to-word', form)
 }
 
 export function convertWordToPdf(file: File) {
   const form = new FormData()
   form.append('file', file)
-  return postPdfToolForm('/tools/pdf-tools/word-to-pdf', form, 'converted.pdf')
+  return postPdfToolJob('word-to-pdf', form)
 }
 
 export function convertImagesToPdf(files: File[]) {
   const form = new FormData()
   files.forEach((file) => form.append('files', file))
-  return postPdfToolForm('/tools/pdf-tools/images-to-pdf', form, 'images.pdf')
+  return postPdfToolJob('images-to-pdf', form)
+}
+
+export interface PdfToolJob {
+  id: string
+  mode: 'pdf-to-word' | 'word-to-pdf' | 'images-to-pdf'
+  status: 'queued' | 'running' | 'completed' | 'failed'
+  message: string
+  created_at: string
+  started_at: string | null
+  finished_at: string | null
+  filename: string | null
+  error: string | null
+  download_ready: boolean
+}
+
+export async function getPdfToolJob(jobId: string) {
+  const { data } = await http.get<PdfToolJob>(`/tools/pdf-tools/jobs/${encodeURIComponent(jobId)}`)
+  return data
+}
+
+export async function getPdfToolJobResult(jobId: string): Promise<PdfToolDownload> {
+  const path = `/tools/pdf-tools/jobs/${encodeURIComponent(jobId)}/result`
+  try {
+    const response = await uploadHttp.get<Blob>(path, { responseType: 'blob' })
+    return {
+      blob: response.data,
+      filename: filenameFromDisposition(response.headers['content-disposition'], 'converted.pdf'),
+    }
+  } catch (error) {
+    if (axios.isAxiosError(error) && error.response?.data instanceof Blob) {
+      const text = await error.response.data.text()
+      let detail: unknown
+      try {
+        detail = (JSON.parse(text) as { detail?: unknown }).detail
+      } catch {
+        detail = text
+      }
+      if (typeof detail === 'string') throw new Error(detail)
+    }
+    throw error
+  }
 }
 
 export type PdfToolSettings = Pick<

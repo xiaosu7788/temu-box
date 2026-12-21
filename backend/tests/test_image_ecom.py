@@ -1,11 +1,14 @@
 import io
 import json
+import socket
+import time
 import uuid
 from datetime import timedelta
 
+import pytest
 from PIL import Image, ImageDraw
 
-from app.database import AppSetting, ImageAsset, ImageEcomProject, ImageEcomSlot, ImageJob, SessionLocal, SYSTEM_COMPANY_ID, create_user
+from app.database import AppSetting, ImageAsset, ImageEcomAssistTask, ImageEcomProject, ImageEcomSlot, ImageJob, SessionLocal, SYSTEM_COMPANY_ID, create_user
 from app.services import image_ecom, image_ecom_overlay, image_studio
 from app.services.auth import hash_password
 
@@ -1220,7 +1223,7 @@ def test_ecom_analyze_returns_chinese_product_and_cross_border_generation_locali
         })
         captured = {}
 
-        def fake_chat(_channel, _settings, messages):
+        def fake_chat(_channel, _settings, messages, **_kwargs):
             captured["messages"] = messages
             return json.dumps({
                 "product": {
@@ -1324,6 +1327,88 @@ def test_ecom_assistant_fake_analyzes_image_and_recommends_plan():
             image_studio.delete_upload(upload["id"], user["id"])
         _clear_ecom_settings()
         image_studio.delete_channel(channel["id"])
+
+
+def test_ecom_assist_task_runs_in_background_and_is_owner_scoped():
+    _clear_ecom_settings()
+    channel = image_studio.save_channel({
+        "name": "后台识别测试",
+        "provider": "fake",
+        "model": "fake-vision",
+        "priority": 2,
+    })
+    user = create_user(f"assist_task_{uuid.uuid4().hex[:8]}", hash_password("AssistOwner12345"), status="approved")
+    other = create_user(f"assist_other_{uuid.uuid4().hex[:8]}", hash_password("AssistOwner12345"), status="approved")
+    upload = None
+    task_id = ""
+    try:
+        image_ecom.save_admin_settings({
+            "analysis_channel_id": channel["id"],
+            "analysis_model": "fake-vision",
+        })
+        upload = image_studio.upload_reference(
+            user["id"],
+            image_studio._fake_png(96, 96, "后台识别", 0),
+            "product.png",
+            "image/png",
+        )
+        created = image_ecom.create_assist_task(user["id"], {
+            "mode": "analyze",
+            "platform": "Temu",
+            "references": [upload["id"]],
+            "product_name": "黑色婴儿推车",
+            "product": {"description": "可折叠婴儿推车"},
+        })
+        task_id = created["id"]
+        assert created["action"] == "analyze"
+        deadline = time.monotonic() + 5
+        task = created
+        while task["status"] in {"queued", "running"} and time.monotonic() < deadline:
+            time.sleep(0.05)
+            task = image_ecom.get_assist_task(user["id"], task_id)
+        assert task["status"] == "succeeded"
+        assert task["result"]["mode"] == "analyze"
+        assert task["result"]["product"]["name"]
+        assert image_ecom.get_assist_task(other["id"], task_id) is None
+    finally:
+        with SessionLocal.begin() as session:
+            row = session.get(ImageEcomAssistTask, task_id) if task_id else None
+            if row:
+                session.delete(row)
+        if upload:
+            image_studio.delete_upload(upload["id"], user["id"])
+        _clear_ecom_settings()
+        image_studio.delete_channel(channel["id"])
+
+
+def test_ecom_assist_tasks_are_recovered_as_failed_after_restart():
+    owner = create_user(f"assist_restart_{uuid.uuid4().hex[:8]}", hash_password("AssistOwner12345"), status="approved")
+    task_id = uuid.uuid4().hex
+    moment = image_studio.now()
+    with SessionLocal.begin() as session:
+        session.add(ImageEcomAssistTask(
+            id=task_id,
+            owner_id=owner["id"],
+            action="analyze",
+            status="running",
+            payload_json="{}",
+            result_json="",
+            error_code="",
+            error_message="",
+            created_at=moment,
+            updated_at=moment,
+        ))
+    try:
+        image_ecom.recover_interrupted_assist_tasks()
+        task = image_ecom.get_assist_task(owner["id"], task_id)
+        assert task["status"] == "failed"
+        assert task["error_code"] == "IMAGE_ECOM_AI_INTERRUPTED"
+        assert "重新发起" in task["error_message"]
+    finally:
+        with SessionLocal.begin() as session:
+            row = session.get(ImageEcomAssistTask, task_id)
+            if row:
+                session.delete(row)
 
 
 def test_ecom_assistant_plan_keeps_per_slot_copy():
@@ -1508,6 +1593,9 @@ def test_ecom_assistant_chat_uses_channel_auth_and_chat_endpoint(monkeypatch):
     api_key = "unit" + "-token"
 
     class FakeResponse:
+        def __init__(self):
+            self.calls = 0
+
         def __enter__(self):
             return self
 
@@ -1515,6 +1603,9 @@ def test_ecom_assistant_chat_uses_channel_auth_and_chat_endpoint(monkeypatch):
             return False
 
         def read(self, _limit):
+            if self.calls:
+                return b""
+            self.calls += 1
             return json.dumps({
                 "choices": [{"message": {"content": "{\"ok\":true}"}}],
             }).encode("utf-8")
@@ -1555,8 +1646,20 @@ def test_ecom_assistant_chat_uses_channel_auth_and_chat_endpoint(monkeypatch):
     assert captured["accept_language"] == image_studio.UPSTREAM_ACCEPT_LANGUAGE
     assert captured["content_type"] == "application/json"
     assert captured["body"]["model"] == "vision-model"
-    assert captured["body"]["max_tokens"] == 4000
+    assert captured["body"]["max_tokens"] == image_ecom.ECOM_AI_DEFAULT_MAX_TOKENS
+    assert captured["body"]["stream"] is False
     assert captured["timeout"] == image_ecom.ECOM_AI_TIMEOUT_SECONDS
+
+
+def test_ecom_assistant_chat_enforces_total_response_deadline(monkeypatch):
+    class SlowResponse:
+        def read(self, _limit):
+            return b"x"
+
+    ticks = iter([0.0, 0.0, 11.0])
+    monkeypatch.setattr(image_ecom.time, "monotonic", lambda: next(ticks))
+    with pytest.raises(socket.timeout):
+        image_ecom._read_limited_response(SlowResponse(), 1024, deadline=10.0)
 
 
 def test_conversion_driver_diagnosis_manual_override_and_prompt_rules():

@@ -22,6 +22,7 @@ from app.database import (
 )
 from app.services import image_studio, system
 from app.services.activity_tasks import activity_task_manager
+from app.services.pdf_jobs import pdf_job_manager
 from app.services.tasks import task_manager
 
 logger = logging.getLogger("temubox.cleanup")
@@ -126,9 +127,15 @@ def _cleanup_image_assets() -> dict:
 
 def run_once() -> dict:
     image_result = _cleanup_image_assets()
+    removed_pdf_jobs = pdf_job_manager.cleanup_expired()
     settings = system.get()
     if not settings["cleanup_enabled"]:
-        return {"skipped": True, "reason": "cleanup_disabled", "image_assets": image_result}
+        return {
+            "skipped": True,
+            "reason": "cleanup_disabled",
+            "image_assets": image_result,
+            "removed_pdf_jobs": removed_pdf_jobs,
+        }
     now = datetime.now()
     cutoff = now - timedelta(days=settings["cleanup_retention_days"])
     cutoff_utc = datetime.now(timezone.utc) - timedelta(days=settings["cleanup_retention_days"])
@@ -144,6 +151,7 @@ def run_once() -> dict:
             utc_now - timedelta(days=settings.get("kefu_action_retention_days", 180))
         ),
         "image_assets": image_result,
+        "removed_pdf_jobs": removed_pdf_jobs,
         "retention_days": settings["cleanup_retention_days"],
     }
     cleaned = (

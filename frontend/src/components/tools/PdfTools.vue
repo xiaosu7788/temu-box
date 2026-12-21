@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref } from 'vue'
-import { Delete, Document, Download, Picture, UploadFilled } from '@element-plus/icons-vue'
-import { convertImagesToPdf, convertPdfToWord, convertWordToPdf, getPdfToolSettings } from '../../api'
-import type { PdfToolSettings } from '../../api'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { Delete, Document, Download, Picture, Refresh, UploadFilled } from '@element-plus/icons-vue'
+import { convertImagesToPdf, convertPdfToWord, convertWordToPdf, getPdfToolJob, getPdfToolJobResult, getPdfToolSettings } from '../../api'
+import type { PdfToolJob, PdfToolSettings } from '../../api'
 import { notifyError, notifySuccess, notifyWarning } from '../../feedback'
 
 type PdfMode = 'pdf-to-word' | 'word-to-pdf' | 'images-to-pdf'
@@ -63,8 +63,12 @@ const selectedFiles = ref<File[]>([])
 const fileInput = ref<HTMLInputElement | null>(null)
 const dragging = ref(false)
 const converting = ref(false)
+const activeJob = ref<PdfToolJob | null>(null)
+const polling = ref(false)
+const ACTIVE_JOB_STORAGE_KEY = 'temubox:pdf-tool-job'
 const activeInfo = computed(() => modes.find((mode) => mode.key === activeMode.value)!)
 let pendingDownloadUrl = ''
+let disposed = false
 const activeHint = computed(() => {
   const uploadLimit = settings.value.pdf_upload_limit_mb
   if (activeMode.value === 'pdf-to-word') {
@@ -154,21 +158,97 @@ function downloadFile(blob: Blob, filename: string) {
   }, 1000)
 }
 
+async function waitForPdfJob(initial: PdfToolJob) {
+  let job = initial
+  let pollFailures = 0
+  while (job.status === 'queued' || job.status === 'running') {
+    await new Promise((resolve) => window.setTimeout(resolve, pollFailures ? 1500 : 800))
+    if (disposed) return null
+    try {
+      job = await getPdfToolJob(job.id)
+      activeJob.value = job
+      pollFailures = 0
+    } catch (error) {
+      pollFailures += 1
+      if (pollFailures >= 5) throw error
+    }
+  }
+  if (job.status !== 'completed' || !job.download_ready) {
+    sessionStorage.removeItem(ACTIVE_JOB_STORAGE_KEY)
+    throw new Error(job.error || job.message || '转换失败，请稍后重试')
+  }
+  return getPdfToolJobResult(job.id)
+}
+
+async function downloadJobResult(job: PdfToolJob) {
+  try {
+    const result = await getPdfToolJobResult(job.id)
+    if (disposed) return
+    downloadFile(result.blob, result.filename)
+    sessionStorage.removeItem(ACTIVE_JOB_STORAGE_KEY)
+    notifySuccess('转换完成，文件已开始下载。')
+  } catch (error) {
+    notifyError(error)
+  }
+}
+
+async function resumeJob(job: PdfToolJob) {
+  if (polling.value) return
+  if (job.status === 'completed') {
+    await downloadJobResult(job)
+    return
+  }
+  if (job.status === 'failed') {
+    sessionStorage.removeItem(ACTIVE_JOB_STORAGE_KEY)
+    notifyError(job.error || job.message)
+    return
+  }
+
+  polling.value = true
+  activeJob.value = job
+  try {
+    const result = await waitForPdfJob(job)
+    if (!result || disposed) return
+    activeJob.value = { ...activeJob.value!, status: 'completed', download_ready: true }
+    downloadFile(result.blob, result.filename)
+    sessionStorage.removeItem(ACTIVE_JOB_STORAGE_KEY)
+    notifySuccess('转换完成，文件已开始下载。')
+  } catch (error) {
+    if (!disposed) notifyError(error)
+  } finally {
+    polling.value = false
+  }
+}
+
 async function convert() {
   if (converting.value || !selectedFiles.value.length) return
   converting.value = true
+  activeJob.value = null
   try {
-    const result = activeMode.value === 'pdf-to-word'
+    const job = activeMode.value === 'pdf-to-word'
       ? await convertPdfToWord(selectedFiles.value[0])
       : activeMode.value === 'word-to-pdf'
         ? await convertWordToPdf(selectedFiles.value[0])
         : await convertImagesToPdf(selectedFiles.value)
-    downloadFile(result.blob, result.filename)
-    notifySuccess('转换完成，文件已开始下载。')
+    activeJob.value = job
+    sessionStorage.setItem(ACTIVE_JOB_STORAGE_KEY, job.id)
+    await resumeJob(job)
   } catch (error) {
     notifyError(error)
   } finally {
     converting.value = false
+  }
+}
+
+async function restoreJob() {
+  const jobId = sessionStorage.getItem(ACTIVE_JOB_STORAGE_KEY)
+  if (!jobId) return
+  try {
+    const job = await getPdfToolJob(jobId)
+    activeJob.value = job
+    if (job.status === 'queued' || job.status === 'running') void resumeJob(job)
+  } catch {
+    sessionStorage.removeItem(ACTIVE_JOB_STORAGE_KEY)
   }
 }
 
@@ -180,9 +260,13 @@ async function loadSettings() {
   }
 }
 
-void loadSettings()
+onMounted(() => {
+  void loadSettings()
+  void restoreJob()
+})
 
 onUnmounted(() => {
+  disposed = true
   if (pendingDownloadUrl) URL.revokeObjectURL(pendingDownloadUrl)
 })
 </script>
@@ -266,6 +350,34 @@ onUnmounted(() => {
         </div>
       </div>
 
+      <div v-if="activeJob" class="pdf-tool__job" role="status">
+        <div class="pdf-tool__job-copy">
+          <strong>{{ activeJob.message }}</strong>
+          <small v-if="activeJob.status === 'queued'">任务已提交，正在等待转换。</small>
+          <small v-else-if="activeJob.status === 'running'">转换在服务器后台继续运行。</small>
+          <small v-else-if="activeJob.status === 'completed'">转换已完成，可以下载结果。</small>
+          <small v-else>{{ activeJob.error || '转换失败。' }}</small>
+        </div>
+        <el-button
+          v-if="activeJob.status === 'completed'"
+          size="small"
+          :icon="Download"
+          @click="downloadJobResult(activeJob)"
+        >
+          下载结果
+        </el-button>
+        <el-button
+          v-else-if="activeJob.status === 'queued' || activeJob.status === 'running'"
+          size="small"
+          :icon="Refresh"
+          :loading="polling"
+          :disabled="polling"
+          @click="resumeJob(activeJob)"
+        >
+          继续查询
+        </el-button>
+      </div>
+
       <div class="pdf-tool__footer">
         <span>{{ selectedFiles.length ? `已选 ${selectedFiles.length} 个文件` : '文件仅用于本次转换' }}</span>
         <el-button
@@ -323,6 +435,13 @@ onUnmounted(() => {
 .pdf-tool__file-info { display: flex; flex: 1; min-width: 0; flex-direction: column; gap: 3px; }
 .pdf-tool__file-info strong { overflow: hidden; color: var(--text-strong); font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
 .pdf-tool__file-info span { color: var(--text-muted); font-size: 12px; }
+.pdf-tool__job {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 12px; background: #f7faff; border: 1px solid #d7e4fb; border-radius: 9px;
+}
+.pdf-tool__job-copy { display: flex; min-width: 0; flex-direction: column; gap: 4px; }
+.pdf-tool__job-copy strong { color: var(--text-strong); font-size: 13px; }
+.pdf-tool__job-copy small { color: var(--text-muted); font-size: 12px; }
 .pdf-tool__footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .pdf-tool__footer > span { color: var(--text-muted); font-size: 12px; }
 

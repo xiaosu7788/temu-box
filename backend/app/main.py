@@ -81,6 +81,7 @@ from app.services.auth import admin_access, admin_user, company_scope, current_u
 from app.services import audit, permissions, credential_cipher, product_create, product_templates, store_accounts, store_goods, store_kefu, store_kefu_actions, store_kefu_batch, store_kefu_retry, store_session, system, updater
 from app.services import image_brand_assets, image_ecom, image_studio
 from app.services import pdf_tools
+from app.services.pdf_jobs import pdf_job_manager
 from app.services import pricing as pricing_service
 from app.services import tools as tool_service
 from app.tool_catalog import TOOLS as TOOL_CATALOG, tool_module_key
@@ -231,11 +232,13 @@ def bootstrap_admin() -> None:
     # 这一步保证它也归属默认公司（幂等，只补 company_id 为空的）
     ensure_default_company()
     pdf_tools.apply_settings(system.get())
+    pdf_job_manager.apply_settings(system.get())
     cleanup_scheduler.start()
     # 线程只能 start 一次：多个 TestClient / 多次 startup 时保持幂等
     if not store_kefu_retry.scheduler.is_alive():
         store_kefu_retry.scheduler.start()
     image_studio.resume_queued_jobs()
+    image_ecom.recover_interrupted_assist_tasks()
 
 
 def validate_excel(upload: UploadFile) -> None:
@@ -2795,6 +2798,7 @@ def admin_update_system_settings(payload: SystemSettingsPayload, request: Reques
     task_manager.apply_pool_settings(settings)
     activity_task_manager.apply_pool_settings(settings)
     pdf_tools.apply_settings(settings)
+    pdf_job_manager.apply_settings(settings)
     audit.record(_admin, "system_settings.update", "settings", "system", "更新系统运行参数", request)
     return {
         "settings": settings,
@@ -2946,6 +2950,63 @@ async def tool_images_to_pdf(files: list[UploadFile] = File(...), _user: dict = 
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     filename = pdf_tools.output_filename(uploads[0][0], "pdf") if len(uploads) == 1 else "图片合集.pdf"
     return _pdf_tool_download(converted, filename, "application/pdf")
+
+
+@app.post("/api/tools/pdf-tools/jobs/{mode}", status_code=202)
+async def create_pdf_tool_job(
+    mode: str,
+    file: Optional[UploadFile] = File(None),
+    files: list[UploadFile] = File(default=[]),
+    user: dict = Depends(current_user),
+):
+    settings = pdf_tools.runtime_settings()
+    if mode == "images-to-pdf":
+        uploads = await _read_pdf_tool_images(files, settings)
+    elif mode in {"pdf-to-word", "word-to-pdf"}:
+        if file is None:
+            raise HTTPException(status_code=400, detail="请选择要转换的文件。")
+        extensions = {".pdf"} if mode == "pdf-to-word" else {".doc", ".docx"}
+        uploads = [await _read_pdf_tool_upload(file, extensions, settings)]
+    else:
+        for upload in files:
+            await upload.close()
+        if file is not None:
+            await file.close()
+        raise HTTPException(status_code=404, detail="PDF 转换类型不存在。")
+
+    try:
+        return await run_in_threadpool(pdf_job_manager.submit, mode, user["id"], uploads, settings)
+    except QueueFullError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/tools/pdf-tools/jobs/{job_id}")
+def get_pdf_tool_job(job_id: str, user: dict = Depends(current_user)):
+    job = pdf_job_manager.get(job_id, user["id"])
+    if not job:
+        raise HTTPException(status_code=404, detail="PDF 转换任务不存在或已过期。")
+    return job
+
+
+@app.get("/api/tools/pdf-tools/jobs/{job_id}/result")
+def download_pdf_tool_job(job_id: str, user: dict = Depends(current_user)):
+    result = pdf_job_manager.result_path(job_id, user["id"])
+    if not result:
+        raise HTTPException(status_code=404, detail="PDF 转换结果尚未就绪或已过期。")
+    path, filename = result
+    media_type = (
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        if filename.lower().endswith(".docx")
+        else "application/pdf"
+    )
+    return FileResponse(
+        path,
+        media_type=media_type,
+        filename=filename,
+        headers={"Cache-Control": "private, no-store"},
+    )
 
 
 @app.get("/api/admin/tools")
@@ -3361,6 +3422,22 @@ def image_ecom_assist(payload: dict, user: dict = Depends(current_user)):
         return {"suggestion": image_ecom.assist_project(user["id"], payload)}
     except image_studio.ImageStudioError as exc:
         raise _image_error(exc) from exc
+
+
+@app.post("/api/image/ecom/assist/tasks", status_code=202)
+def create_image_ecom_assist_task(payload: dict, user: dict = Depends(current_user)):
+    try:
+        return {"task": image_ecom.create_assist_task(user["id"], payload)}
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+
+
+@app.get("/api/image/ecom/assist/tasks/{task_id}")
+def get_image_ecom_assist_task(task_id: str, user: dict = Depends(current_user)):
+    task = image_ecom.get_assist_task(user["id"], task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="AI 任务不存在或已过期")
+    return {"task": task}
 
 
 @app.get("/api/image/ecom/projects")

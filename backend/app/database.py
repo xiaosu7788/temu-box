@@ -605,6 +605,24 @@ class ImageBrandAsset(Base):
     deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class ImageEcomAssistTask(Base):
+    """电商 AI 商品识别 / 套图策划后台任务。"""
+
+    __tablename__ = "image_ecom_assist_tasks"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    action: Mapped[str] = mapped_column(String(16), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default="queued", server_default="queued", index=True)
+    payload_json: Mapped[str] = mapped_column(Text, default="{}", server_default="{}")
+    result_json: Mapped[str] = mapped_column(Text, default="", server_default="")
+    error_code: Mapped[str] = mapped_column(String(80), default="", server_default="")
+    error_message: Mapped[str] = mapped_column(Text, default="", server_default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class PermissionGroup(Base):
     """全局共享的权限组快照；套用时复制到用户，不建立实时绑定。"""
 

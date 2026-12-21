@@ -157,4 +157,7 @@ def test_pdf_tool_routes_use_its_tool_permission():
     assert "/api/tools/pdf-tools/pdf-to-word" in routes
     assert "/api/tools/pdf-tools/word-to-pdf" in routes
     assert "/api/tools/pdf-tools/images-to-pdf" in routes
+    assert "/api/tools/pdf-tools/jobs/{mode}" in routes
+    assert "/api/tools/pdf-tools/jobs/{job_id}" in routes
+    assert "/api/tools/pdf-tools/jobs/{job_id}/result" in routes
     assert "/api/admin/tools/pdf-tools/settings" in routes

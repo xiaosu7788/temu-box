@@ -306,7 +306,12 @@ def word_to_pdf(content: bytes, filename: str, settings: dict | None = None) -> 
             return output
 
 
-def images_to_pdf(files: Sequence[tuple[str, bytes]], settings: dict | None = None) -> bytes:
+def images_to_pdf(
+    files: Sequence[tuple[str, bytes]],
+    settings: dict | None = None,
+    *,
+    wait_for_slot: bool = False,
+) -> bytes:
     settings = settings or runtime_settings()
     if not files:
         raise PdfToolError("请至少选择一张图片。")
@@ -317,7 +322,7 @@ def images_to_pdf(files: Sequence[tuple[str, bytes]], settings: dict | None = No
     total_pixels = 0
     pages: list[Image.Image] = []
     try:
-        with _conversion_slot(wait=False):
+        with _conversion_slot(wait=wait_for_slot):
             for filename, content in files:
                 if not content:
                     raise PdfToolError(f"{filename} 是空文件。")
