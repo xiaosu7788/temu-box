@@ -8,8 +8,8 @@ from datetime import timedelta
 import pytest
 from PIL import Image, ImageDraw
 
-from app.database import AppSetting, ImageAsset, ImageEcomAssistTask, ImageEcomProject, ImageEcomSlot, ImageJob, SessionLocal, SYSTEM_COMPANY_ID, create_user
-from app.services import image_ecom, image_ecom_overlay, image_studio
+from app.database import AppSetting, ImageAsset, ImageEcomAssistTask, ImageEcomProject, ImageEcomSlot, ImageJob, ImageJobBatch, SessionLocal, SYSTEM_COMPANY_ID, create_user
+from app.services import image_ecom, image_ecom_overlay, image_ecom_quality, image_studio
 from app.services.auth import hash_password
 
 
@@ -180,7 +180,7 @@ def test_cross_border_platform_uses_english_copy_and_locks_product_identity():
     referenced = dict(payload, references=["upload-reference-one"])
     referenced_plan = image_ecom.preview_project(referenced)
     assert all(slot["use_reference"] for slot in referenced_plan["slots"])
-    assert all("All attached reference images depict the same exact SKU" in slot["compiled_prompt"] for slot in referenced_plan["slots"])
+    assert all("Attached references are identity evidence for the same exact SKU" in slot["compiled_prompt"] for slot in referenced_plan["slots"])
 
     no_text = dict(payload, copy_language="none")
     no_text_plan = image_ecom.preview_project(no_text)
@@ -271,6 +271,406 @@ def test_ecom_shot_sequence_avoids_repeated_front_angles():
     assert len(set(directions)) >= 3
 
 
+def test_ecom_visual_plan_controls_reference_state_and_reference_subset():
+    payload = _payload("custom")
+    payload["product"]["description"] = "Black stroller shown in unfolded and folded states."
+    payload["references"] = ["ref-unfolded", "ref-folded"]
+    payload["allow_text_only"] = False
+    payload["reference_states"] = [
+        {"key": "unfolded", "label": "展开形态", "reference_indexes": [1]},
+        {"key": "folded", "label": "折叠形态", "reference_indexes": [2]},
+    ]
+    payload["slots"] = [
+        {
+            "slot_key": "hero-01",
+            "section": "hero",
+            "title": "白底主图",
+            "template_id": "hero-image",
+            "variant": "",
+            "size": "1:1",
+            "candidate_count": 1,
+            "use_reference": True,
+            "visual_plan": {
+                "subject_state": "unfolded",
+                "instances": 1,
+                "scene": "minimal white studio",
+                "pose": "one unfolded stroller at a slight three-quarter angle",
+                "camera_angle": "front",
+                "framing": "full",
+                "composition": "single centered unfolded stroller",
+                "focus": "complete unfolded frame and canopy",
+                "reference_indexes": [1],
+            },
+        },
+        {
+            "slot_key": "hero-02",
+            "section": "hero",
+            "title": "折叠细节",
+            "template_id": "detail-macro",
+            "variant": "",
+            "size": "1:1",
+            "candidate_count": 1,
+            "use_reference": True,
+            "visual_plan": {
+                "subject_state": "folded",
+                "instances": 1,
+                "scene": "clean macro studio",
+                "pose": "compact folded stroller side profile",
+                "camera_angle": "macro",
+                "framing": "macro",
+                "composition": "tight crop of the folded hinge and compact silhouette",
+                "focus": "real folding joint and frame finish",
+                "reference_indexes": [2],
+            },
+        },
+    ]
+    plan = image_ecom.preview_project(payload)
+    first, second = plan["slots"]
+    assert [state["key"] for state in plan["reference_states"]] == ["unfolded", "folded"]
+    assert first["visual_plan"]["subject_state"] == "unfolded"
+    assert second["visual_plan"]["subject_state"] == "folded"
+    assert first["reference_ids"] == ["ref-unfolded"]
+    assert second["reference_ids"] == ["ref-folded"]
+    assert "Slot visual plan" in first["compiled_prompt"]
+    assert "State control: depict only the 展开形态 version" in first["compiled_prompt"]
+    assert "State control: depict only the 折叠形态 version" in second["compiled_prompt"]
+    assert "omit every other state" in first["compiled_prompt"]
+    assert "All attached reference images depict the same exact SKU" not in first["compiled_prompt"]
+    assert first["compiled_prompt"] != second["compiled_prompt"]
+
+
+def test_ecom_variant_direction_applies_to_builtin_profile_slots():
+    def compile_for(variant: str) -> str:
+        payload = _payload("custom")
+        payload["references"] = []
+        payload["allow_text_only"] = True
+        payload["slots"] = [{
+            "slot_key": "hero-05",
+            "section": "hero",
+            "title": "促销转化",
+            "template_id": "poster-banner",
+            "variant": variant,
+            "size": "1:1",
+            "candidate_count": 1,
+        }]
+        return image_ecom.preview_project(payload)["slots"][0]["compiled_prompt"]
+
+    festive = compile_for("festive")
+    minimal = compile_for("minimal")
+    assert "Variant direction (节日主题风格)" in festive
+    assert "festive themed gradient" in festive
+    assert "Variant direction (极简现代风格)" in minimal
+    assert "minimalist modern typography" in minimal
+    assert festive != minimal
+
+
+def test_ecom_full_prompt_is_compact_and_inlines_required_exclusions():
+    payload = _payload("full")
+    payload["references"] = ["ref-product"]
+    plan = image_ecom.preview_project(payload)
+    categories = plan["shot_sequence"]["categories"]
+    assert "top" in categories
+    assert "low" in categories
+    lengths = [len(slot["compiled_prompt"]) for slot in plan["slots"]]
+    assert sum(lengths) / len(lengths) < 3800
+    assert all("Required exclusions inside the image:" in slot["compiled_prompt"] for slot in plan["slots"])
+    assert all("Shop Now" not in slot["compiled_prompt"] for slot in plan["slots"])
+    assert all("redesigned" in slot["negative_prompt"] for slot in plan["slots"])
+
+
+def test_ecom_assistant_plan_keeps_visual_plan_and_reference_states():
+    payload = _payload("hero")
+    payload["references"] = ["ref-product-one", "ref-product-two"]
+    payload["reference_states"] = [
+        {"key": "unfolded", "label": "展开形态", "reference_indexes": [1]},
+        {"key": "folded", "label": "折叠形态", "reference_indexes": [2]},
+    ]
+    with SessionLocal() as session:
+        settings = image_ecom._read_ecom_settings(session)
+    raw = {
+        "package_key": "hero",
+        "product": payload["product"],
+        "style_lock": payload["style_lock"],
+        "slots": [{
+            "slot_key": "hero-01",
+            "variant": "",
+            "candidate_count": 1,
+            "enabled": True,
+            "use_reference": True,
+            "visual_plan": {
+                "subject_state": "folded",
+                "instances": 1,
+                "scene": "compact folded product studio",
+                "camera_angle": "side",
+                "framing": "full",
+                "composition": "single folded product centered",
+                "reference_indexes": [2],
+            },
+        }],
+    }
+    planned = image_ecom._normalize_assistant_plan(
+        payload,
+        raw,
+        settings,
+        set(image_ecom._templates()),
+    )
+    assert [state["key"] for state in planned["reference_states"]] == ["unfolded", "folded"]
+    visual_plan = planned["slots"][0]["visual_plan"]
+    assert visual_plan["subject_state"] == "folded"
+    assert visual_plan["reference_indexes"] == [2]
+    assert visual_plan["origin"] == "ai"
+
+
+def test_ecom_assistant_plan_can_replace_templates_and_add_planned_slots():
+    payload = _payload("hero")
+    payload["references"] = ["ref-product"]
+    payload["allow_text_only"] = False
+    payload["reference_states"] = [
+        {"key": "unfolded", "label": "展开形态", "reference_indexes": [1]},
+        {"key": "folded", "label": "折叠形态", "reference_indexes": [1]},
+    ]
+    with SessionLocal() as session:
+        settings = image_ecom._read_ecom_settings(session)
+    raw = {
+        "package_key": "hero",
+        "title": "黑色婴儿推车 · 电商套图",
+        "product": payload["product"],
+        "style_lock": payload["style_lock"],
+        "slots": [
+            {
+                "slot_key": "hero-01",
+                "template_id": "flat-lay",
+                "title": "平铺主图",
+                "section": "hero",
+                "size": "1:1",
+                "variant": "minimal",
+                "candidate_count": 1,
+                "enabled": True,
+                "use_reference": True,
+                "copy": {"headline": "城市出行装备"},
+                "visual_plan": {
+                    "subject_state": "unfolded",
+                    "instances": 1,
+                    "scene": "minimal editorial flat lay on warm stone",
+                    "pose": "unfolded stroller viewed directly from above",
+                    "camera_angle": "top",
+                    "framing": "full",
+                    "composition": "diagonal product placement with restrained travel accessories",
+                    "background": "warm stone surface",
+                    "background_hex": "#F3F1EF",
+                    "lighting": "soft overhead daylight",
+                    "props": "one folded blanket and a small travel bag",
+                    "focus": "compact unfolded frame and storage basket",
+                    "copy_space": "clean upper-left corner",
+                    "reference_indexes": [1],
+                },
+            },
+            {
+                "slot_key": "detail-fold-size",
+                "template_id": "size-spec",
+                "title": "折叠尺寸",
+                "section": "detail",
+                "size": "3:4",
+                "variant": "",
+                "candidate_count": 1,
+                "enabled": True,
+                "use_reference": True,
+                "copy": {
+                    "headline": "折叠后更省空间",
+                    "selling_points": ["Compact Fold"],
+                },
+                "visual_plan": {
+                    "subject_state": "folded",
+                    "instances": 1,
+                    "scene": "clean dimension infographic studio",
+                    "pose": "folded stroller side profile with measurement guides",
+                    "camera_angle": "side",
+                    "framing": "full",
+                    "composition": "folded product centered with dimension callouts and calm upper copy zone",
+                    "background": "clean light neutral studio",
+                    "background_hex": "#F7F4EF",
+                    "lighting": "even soft studio light",
+                    "props": "none",
+                    "focus": "folded footprint and height measurements",
+                    "copy_space": "top 18 percent",
+                    "reference_indexes": [1],
+                },
+            },
+        ],
+    }
+    planned = image_ecom._normalize_assistant_plan(
+        payload,
+        raw,
+        settings,
+        set(image_ecom._templates()),
+    )
+    assert [slot["template_id"] for slot in planned["slots"]] == ["flat-lay", "size-spec"]
+    assert planned["slots"][0]["title"] == "平铺主图"
+    assert planned["slots"][1]["slot_key"] == "detail-fold-size"
+    assert planned["slots"][1]["size"] == "3:4"
+    assert planned["slots"][0]["visual_plan"]["copy_space"] == "clean upper-left corner"
+
+    preview = image_ecom.preview_project({
+        **payload,
+        "package_key": planned["package_key"],
+        "product": planned["product"],
+        "style_lock": planned["style_lock"],
+        "slots": planned["slots"],
+    })
+    assert [slot["template_id"] for slot in preview["slots"]] == ["flat-lay", "size-spec"]
+    flat_lay = preview["slots"][0]
+    folded_size = preview["slots"][1]
+    assert flat_lay["slot_key"] == "hero-01"
+    assert flat_lay["template_name"] == "平铺图"
+    assert "Slot visual plan" in flat_lay["compiled_prompt"]
+    assert "editorial flat lay on warm stone" in flat_lay["compiled_prompt"]
+    assert "Premium e-commerce hero packshot" not in flat_lay["compiled_prompt"]
+    assert "seamless pure white #FFFFFF studio sweep" not in flat_lay["compiled_prompt"]
+    assert "State control: depict only the 展开形态 version" in flat_lay["compiled_prompt"]
+    assert "copy space clean upper-left corner" in flat_lay["compiled_prompt"]
+    assert folded_size["slot_key"] == "detail-fold-size"
+    assert folded_size["template_name"] == "尺寸规格图"
+    assert "folded stroller side profile" in folded_size["compiled_prompt"]
+    assert "dimension lines" in folded_size["compiled_prompt"].lower()
+
+
+def test_ecom_two_stage_plan_loads_selected_template_before_writing_prompt(monkeypatch):
+    _clear_ecom_settings()
+    user = create_user("ecom_two_stage_owner", hash_password("TwoStageOwner12345"), status="approved")
+    channel = image_studio.save_channel({
+        "name": "两阶段套图策划测试",
+        "provider": "openai-compatible",
+        "protocol": "openai",
+        "base_url": "https://planner.example.test/v1",
+        "auth_mode": "none",
+        "model": "planner-model",
+        "priority": 2,
+    })
+    calls = []
+
+    def fake_chat(_channel, _settings, messages, **_kwargs):
+        calls.append(messages)
+        if len(calls) == 1:
+            return json.dumps({
+                "package_key": "hero",
+                "slots": [
+                    {
+                        "slot_key": "hero-01",
+                        "template_id": "flat-lay",
+                        "title": "平铺主图",
+                        "section": "hero",
+                        "size": "1:1",
+                        "variant": "minimal",
+                        "candidate_count": 1,
+                        "enabled": True,
+                        "use_reference": False,
+                        "purpose": "俯拍展示整套出行装备",
+                    },
+                    {
+                        "slot_key": "detail-fold-size",
+                        "template_id": "size-spec",
+                        "title": "折叠尺寸",
+                        "section": "detail",
+                        "size": "3:4",
+                        "variant": "",
+                        "candidate_count": 1,
+                        "enabled": True,
+                        "use_reference": False,
+                        "purpose": "标明折叠后的体积",
+                    },
+                ],
+                "reason": "根据商品特点选择平铺主图和折叠尺寸图",
+            }, ensure_ascii=False)
+        return json.dumps({
+            "title": "黑色婴儿推车 · 电商套图",
+            "reason": "用平铺和尺寸图说明便携性",
+            "slots": [
+                {
+                    "slot_key": "hero-01",
+                    "copy": {"headline": "折叠随行"},
+                    "visual_plan": {
+                        "subject_state": "unfolded",
+                        "instances": 1,
+                        "scene": "minimal editorial flat lay on warm stone",
+                        "pose": "unfolded stroller viewed directly from above",
+                        "camera_angle": "top",
+                        "framing": "full",
+                        "composition": "diagonal placement with restrained travel accessories",
+                        "background": "warm stone surface",
+                        "background_hex": "#F3F1EF",
+                        "lighting": "soft overhead daylight",
+                        "props": "one folded blanket",
+                        "focus": "compact unfolded frame and storage basket",
+                        "copy_space": "clean upper-left corner",
+                        "reference_indexes": [],
+                    },
+                },
+                {
+                    "slot_key": "detail-fold-size",
+                    "copy": {"headline": "折叠后更省空间"},
+                    "visual_plan": {
+                        "subject_state": "folded",
+                        "instances": 1,
+                        "scene": "clean dimension infographic studio",
+                        "pose": "folded stroller side profile with measurement guides",
+                        "camera_angle": "side",
+                        "framing": "full",
+                        "composition": "folded product centered with dimension callouts",
+                        "background": "clean light neutral studio",
+                        "background_hex": "#F7F4EF",
+                        "lighting": "even soft studio light",
+                        "props": "none",
+                        "focus": "folded footprint and height measurements",
+                        "copy_space": "top 18 percent",
+                        "reference_indexes": [],
+                    },
+                },
+            ],
+        }, ensure_ascii=False)
+
+    monkeypatch.setattr(image_ecom, "_assistant_chat", fake_chat)
+    try:
+        image_ecom.save_admin_settings({
+            "default_package_key": "hero",
+            "analysis_channel_id": channel["id"],
+            "analysis_model": "planner-model",
+        })
+        suggestion = image_ecom.assist_project(user["id"], {
+            "mode": "plan",
+            "platform": "Temu",
+            "product_name": "黑色婴儿推车",
+            "product": {
+                "description": "可折叠轻便婴儿推车",
+                "selling_points": ["一键折叠", "避震车轮"],
+                "brand_colors": ["#171717", "#F3F1EF"],
+            },
+            "copy_language": "zh",
+            "text_render_mode": "ai",
+            "references": [],
+            "allow_text_only": True,
+            "package_key": "hero",
+        })
+        assert len(calls) == 2
+        first_call = json.dumps(calls[0], ensure_ascii=False)
+        assert "preferred_package" in first_call
+        assert "用户当前选择的起始方案" in first_call
+        second_call = json.dumps(calls[1], ensure_ascii=False)
+        assert "prompt_template" in second_call
+        assert "measurement_layout" in second_call
+        assert "anti_ai_tips" in second_call
+        assert "detail-fold-size" in second_call
+        assert "allowed_camera_angles" in second_call
+        assert "default_framing" in second_call
+        assert [slot["template_id"] for slot in suggestion["slots"]] == ["flat-lay", "size-spec"]
+        assert suggestion["slots"][0]["visual_plan"]["origin"] == "ai"
+        assert suggestion["slots"][0]["visual_plan"]["scene"] == "minimal editorial flat lay on warm stone"
+        assert suggestion["slots"][1]["copy"]["headline"] == "折叠后更省空间"
+        assert suggestion["slots"][0]["purpose"] == "俯拍展示整套出行装备"
+    finally:
+        _clear_ecom_settings()
+        image_studio.delete_channel(channel["id"])
+
+
 def _minimal_full_payload():
     payload = _payload("full")
     payload["product_name"] = "保温杯"
@@ -297,7 +697,7 @@ def test_builtin_slot_profiles_keep_distinct_backgrounds_and_never_invent_copy()
     hero_01 = slots["hero-01"]
     assert "seamless pure white #FFFFFF studio sweep" in hero_01["compiled_prompt"]
     assert "sunny kitchen countertop" not in hero_01["compiled_prompt"]
-    assert "kitchen" not in hero_01["compiled_prompt"].lower()
+    assert "environment direction: sunny kitchen countertop" not in hero_01["compiled_prompt"].lower()
     assert hero_01["render_spec"] == {}
 
     assert "Photorealistic lifestyle scene" in slots["hero-03"]["compiled_prompt"]
@@ -950,6 +1350,70 @@ def test_ecom_project_runs_through_existing_worker_and_selects_slot_asset(monkey
                     if slot.get("job_id"):
                         image_studio.delete_job(slot["job_id"], user["id"])
             image_ecom.delete_project(project_id, user["id"])
+        image_studio.delete_channel(channel["id"])
+
+
+def test_ecom_batch_job_uses_slot_reference_subset(monkeypatch):
+    user = create_user("ecom_reference_subset", hash_password("EcomRefSubset12345"), status="approved")
+    channel = image_studio.save_channel({
+        "name": "电商参考图子集测试",
+        "provider": "fake",
+        "model": "ecom-model",
+        "priority": 1,
+    })
+    first_upload = image_studio.upload_reference(
+        user["id"],
+        image_studio._fake_png(96, 96, "展开形态", 0),
+        "unfolded.png",
+        "image/png",
+    )
+    second_upload = image_studio.upload_reference(
+        user["id"],
+        image_studio._fake_png(96, 96, "折叠形态", 1),
+        "folded.png",
+        "image/png",
+    )
+    monkeypatch.setattr(image_studio, "_spawn", lambda _job_id: None)
+    project_id = ""
+    try:
+        payload = _payload("custom")
+        payload["allow_text_only"] = False
+        payload["references"] = [first_upload["id"], second_upload["id"]]
+        payload["slots"] = [{
+            "slot_key": "hero-01",
+            "section": "hero",
+            "title": "折叠形态主图",
+            "template_id": "hero-image",
+            "variant": "",
+            "size": "1:1",
+            "candidate_count": 1,
+            "use_reference": True,
+            "visual_plan": {
+                "subject_state": "folded",
+                "camera_angle": "front",
+                "framing": "full",
+                "reference_indexes": [2],
+                "scene": "single folded stroller studio",
+            },
+        }]
+        project = image_ecom.create_project(user["id"], payload, "ecom-reference-subset")
+        project_id = project["id"]
+        batch = image_studio.get_batch(project["batch_id"], user["id"])
+        assert batch and batch["jobs"]
+        with SessionLocal() as session:
+            job = session.get(ImageJob, batch["jobs"][0]["id"])
+            job_params = json.loads(job.params_json)
+        assert job_params["references"] == [second_upload["id"]]
+    finally:
+        if project_id:
+            detail = image_ecom.get_project(project_id, user["id"])
+            if detail:
+                for slot in detail["slots"]:
+                    if slot.get("job_id"):
+                        image_studio.delete_job(slot["job_id"], user["id"])
+            image_ecom.delete_project(project_id, user["id"])
+        image_studio.delete_upload(first_upload["id"], user["id"])
+        image_studio.delete_upload(second_upload["id"], user["id"])
         image_studio.delete_channel(channel["id"])
 
 
@@ -1885,3 +2349,391 @@ def test_quality_learning_scores_are_smoothed_and_require_samples():
     image_ecom._apply_quality_learning(unhealthy, "template")
     assert unhealthy["learning_status"] == "watch"
     assert unhealthy["quality_score"] < 70
+
+
+def _adaptive_payload(mode: str):
+    payload = _payload("custom")
+    payload.pop("references", None)
+    payload.update({
+        "references": [],
+        "allow_text_only": True,
+        "workflow_mode": mode,
+        "slots": [
+            {
+                "slot_key": "hero-main",
+                "section": "hero",
+                "title": "首张主图",
+                "template_id": "flat-lay",
+                "variant": "",
+                "size": "1:1",
+                "candidate_count": 3,
+            },
+            {
+                "slot_key": "detail-info",
+                "section": "detail",
+                "title": "详情信息图",
+                "template_id": "infographic",
+                "variant": "",
+                "size": "3:4",
+                "candidate_count": 2,
+            },
+        ],
+    })
+    return payload
+
+
+def _passed_quality_report():
+    return {
+        "status": "passed",
+        "score": 94,
+        "mode": "local",
+        "summary": "本地检查通过",
+        "issues": [],
+        "assets": [],
+        "checked_at": image_studio.now().isoformat(),
+    }
+
+
+def _cleanup_adaptive_project(project: dict, owner_id: int, channel_ids: list[str]):
+    if project:
+        detail = image_ecom.get_project(project["id"], owner_id)
+        job_ids = {slot["job_id"] for slot in (detail or {}).get("slots", []) if slot.get("job_id")}
+        batch = image_studio.get_batch(project["batch_id"], owner_id) if project.get("batch_id") else None
+        if batch:
+            job_ids.update(job["id"] for job in batch.get("jobs", []))
+        for job_id in job_ids:
+            image_studio.delete_job(job_id, owner_id)
+        image_ecom.delete_project(project["id"], owner_id)
+        if project.get("batch_id"):
+            with SessionLocal.begin() as session:
+                row = session.get(ImageJobBatch, project["batch_id"])
+                if row:
+                    session.delete(row)
+    for channel_id in channel_ids:
+        image_studio.delete_channel(channel_id)
+    _clear_ecom_settings()
+
+
+def _adaptive_channels(owner_id: int):
+    generation = image_studio.save_channel({
+        "name": "逐张流程生成渠道",
+        "provider": "fake",
+        "model": "ecom-model",
+        "priority": 1,
+    })
+    planner = image_studio.save_channel({
+        "name": "逐张流程审片渠道",
+        "provider": "openai-compatible",
+        "protocol": "openai",
+        "base_url": "https://planner.example.test/v1",
+        "auth_mode": "none",
+        "model": "director-model",
+        "priority": 2,
+    })
+    _clear_ecom_settings()
+    image_ecom.save_admin_settings({
+        "default_package_key": "full",
+        "analysis_channel_id": planner["id"],
+        "analysis_model": "director-model",
+        "qa_enabled": True,
+    })
+    return generation, planner
+
+
+def test_ecom_step_workflow_confirms_retries_and_applies_next_direction(monkeypatch):
+    user = create_user("ecom_step_workflow", hash_password("EcomStepWorkflow12345"), status="approved")
+    generation, planner = _adaptive_channels(user["id"])
+    monkeypatch.setattr(image_studio, "_spawn", lambda _job_id: None)
+    monkeypatch.setattr(image_studio, "_enqueue_ecom_quality_check", lambda _job_id, _params: None)
+    review_calls = []
+
+    def fake_review_chat(_channel, _settings, messages, **kwargs):
+        review_calls.append({"messages": messages, "max_tokens": kwargs.get("max_tokens")})
+        return json.dumps({
+            "decision": "accept",
+            "summary": "首张主图商品完整，可以进入详情页。",
+            "issues": [],
+            "retry_instruction": "",
+            "next_instruction": "Use softer side lighting and show the unfolded stroller from a lower angle.",
+        }, ensure_ascii=False)
+
+    monkeypatch.setattr(image_ecom, "_assistant_chat", fake_review_chat)
+    project = None
+    try:
+        project = image_ecom.create_project(user["id"], _adaptive_payload("step"), "ecom-step-flow")
+        assert project["workflow"]["mode"] == "step"
+        assert project["workflow"]["state"] == "generating"
+        assert project["workflow"]["current_order_index"] == 0
+        assert [slot["candidate_count"] for slot in project["slots"]] == [1, 1]
+        batch = image_studio.get_batch(project["batch_id"], user["id"])
+        assert batch["created_jobs"] == 1
+        assert len(batch["jobs"]) == 1
+        paused = image_ecom.control_project(project["id"], user["id"], "pause")
+        assert paused["status"] == "paused"
+        assert paused["workflow"]["pause_requested"] is True
+
+        first_job_id = project["slots"][0]["job_id"]
+        image_studio._run_job(first_job_id)
+        image_ecom_quality.store_report(first_job_id, _passed_quality_report())
+        detail = image_ecom.get_project(project["id"], user["id"])
+        assert detail["status"] == "awaiting_confirmation"
+        assert detail["workflow"]["state"] == "awaiting_confirmation"
+        assert detail["workflow"]["review"]["next_instruction"].startswith("Use softer side lighting")
+        assert len(review_calls) == 1
+        assert any(
+            isinstance(item.get("content"), list) and any(part.get("type") == "image_url" for part in item["content"])
+            for item in review_calls[0]["messages"]
+        )
+        assert image_studio.get_batch(project["batch_id"], user["id"])["created_jobs"] == 1
+
+        retried = image_ecom.workflow_decision(
+            project["id"],
+            user["id"],
+            "retry",
+            note="Make the unfolded stroller larger and keep the frame centered.",
+        )
+        retried_slot = retried["slots"][0]
+        assert retried["workflow"]["state"] == "generating"
+        assert retried_slot["job_id"] != first_job_id
+        assert retried_slot["visual_plan"]["director_note"].startswith("Make the unfolded stroller larger")
+        assert "Adaptive correction for this image" in retried_slot["compiled_prompt"]
+        assert "Make the unfolded stroller larger" in retried_slot["compiled_prompt"]
+        assert retried["workflow"]["retry_counts"]["hero-main"] == 1
+        assert image_studio.get_batch(project["batch_id"], user["id"])["created_jobs"] == 1
+
+        image_studio._run_job(retried_slot["job_id"])
+        image_ecom_quality.store_report(retried_slot["job_id"], _passed_quality_report())
+        confirmed = image_ecom.workflow_decision(project["id"], user["id"], "continue", use_suggestion=True)
+        assert confirmed["workflow"]["state"] == "generating"
+        assert confirmed["workflow"]["current_order_index"] == 1
+        next_slot = confirmed["slots"][1]
+        assert next_slot["visual_plan"]["director_note"].startswith("Use softer side lighting")
+        assert "Adaptive correction for this image" in next_slot["compiled_prompt"]
+        batch = image_studio.get_batch(project["batch_id"], user["id"])
+        assert batch["created_jobs"] == 2
+        assert [job["status"] for job in batch["jobs"]].count("queued") == 1
+    finally:
+        _cleanup_adaptive_project(project, user["id"], [generation["id"], planner["id"]])
+
+
+def test_ecom_auto_workflow_retries_adapts_next_and_completes(monkeypatch):
+    user = create_user("ecom_auto_workflow", hash_password("EcomAutoWorkflow12345"), status="approved")
+    generation, planner = _adaptive_channels(user["id"])
+    monkeypatch.setattr(image_studio, "_spawn", lambda _job_id: None)
+    monkeypatch.setattr(image_studio, "_enqueue_ecom_quality_check", lambda _job_id, _params: None)
+    reviews = iter([
+        {
+            "decision": "retry",
+            "summary": "俯拍角度不够明确，需要重做。",
+            "issues": ["镜头角度不明显"],
+            "retry_instruction": "Use a strict 90-degree top-down view and center the complete unfolded stroller.",
+            "next_instruction": "Use a two-column infographic layout with calmer side lighting.",
+        },
+        {
+            "decision": "accept",
+            "summary": "当前主图合格，开始生成详情页。",
+            "issues": [],
+            "retry_instruction": "",
+            "next_instruction": "Use a two-column infographic layout with calmer side lighting.",
+        },
+        {
+            "decision": "accept",
+            "summary": "详情页信息图合格，整套图片完成。",
+            "issues": [],
+            "retry_instruction": "",
+            "next_instruction": "",
+        },
+    ])
+
+    def fake_review_chat(_channel, _settings, _messages, **_kwargs):
+        return json.dumps(next(reviews), ensure_ascii=False)
+
+    monkeypatch.setattr(image_ecom, "_assistant_chat", fake_review_chat)
+    project = None
+    try:
+        project = image_ecom.create_project(user["id"], _adaptive_payload("auto"), "ecom-auto-flow")
+        assert project["workflow"]["mode"] == "auto"
+        first_job_id = project["slots"][0]["job_id"]
+        image_studio._run_job(first_job_id)
+        image_ecom_quality.store_report(first_job_id, _passed_quality_report())
+        after_retry = image_ecom.get_project(project["id"], user["id"])
+        assert after_retry["workflow"]["state"] == "generating"
+        assert after_retry["workflow"]["current_order_index"] == 0
+        assert after_retry["workflow"]["retry_counts"]["hero-main"] == 1
+        retried_slot = after_retry["slots"][0]
+        assert retried_slot["job_id"] != first_job_id
+        assert "strict 90-degree top-down view" in retried_slot["visual_plan"]["director_note"]
+        assert "strict 90-degree top-down view" in retried_slot["compiled_prompt"]
+        assert image_studio.get_batch(project["batch_id"], user["id"])["created_jobs"] == 1
+
+        image_studio._run_job(retried_slot["job_id"])
+        image_ecom_quality.store_report(retried_slot["job_id"], _passed_quality_report())
+        after_advance = image_ecom.get_project(project["id"], user["id"])
+        assert after_advance["workflow"]["state"] == "generating"
+        assert after_advance["workflow"]["current_order_index"] == 1
+        next_slot = after_advance["slots"][1]
+        assert next_slot["job_id"]
+        assert "two-column infographic layout" in next_slot["visual_plan"]["director_note"]
+        assert "two-column infographic layout" in next_slot["compiled_prompt"]
+        assert image_studio.get_batch(project["batch_id"], user["id"])["created_jobs"] == 2
+
+        image_studio._run_job(next_slot["job_id"])
+        image_ecom_quality.store_report(next_slot["job_id"], _passed_quality_report())
+        completed = image_ecom.get_project(project["id"], user["id"])
+        assert completed["status"] == "completed"
+        assert completed["workflow"]["state"] == "completed"
+        assert completed["slot_completed"] == 2
+        assert all(slot["assets"] for slot in completed["slots"])
+    finally:
+        _cleanup_adaptive_project(project, user["id"], [generation["id"], planner["id"]])
+
+
+def test_ecom_adaptive_workflow_pause_resume_and_completion(monkeypatch):
+    user = create_user("ecom_auto_pause", hash_password("EcomAutoPause12345"), status="approved")
+    generation, planner = _adaptive_channels(user["id"])
+    monkeypatch.setattr(image_studio, "_spawn", lambda _job_id: None)
+    monkeypatch.setattr(image_studio, "_enqueue_ecom_quality_check", lambda _job_id, _params: None)
+
+    def fake_review_chat(_channel, _settings, _messages, **_kwargs):
+        return json.dumps({
+            "decision": "accept",
+            "summary": "当前图片合格。",
+            "issues": [],
+            "retry_instruction": "",
+            "next_instruction": "Give the next image clearer breathing space around the product.",
+        }, ensure_ascii=False)
+
+    monkeypatch.setattr(image_ecom, "_assistant_chat", fake_review_chat)
+    project = None
+    try:
+        project = image_ecom.create_project(user["id"], _adaptive_payload("auto"), "ecom-auto-pause")
+        first_job_id = project["slots"][0]["job_id"]
+        paused = image_ecom.control_project(project["id"], user["id"], "pause")
+        assert paused["workflow"]["pause_requested"] is True
+        image_studio._run_job(first_job_id)
+        image_ecom_quality.store_report(first_job_id, _passed_quality_report())
+        waiting = image_ecom.get_project(project["id"], user["id"])
+        assert waiting["status"] == "paused"
+        assert waiting["workflow"]["state"] == "paused"
+        assert waiting["workflow"]["pending_action"]["type"] == "next"
+        assert image_studio.get_batch(project["batch_id"], user["id"])["created_jobs"] == 1
+
+        resumed = image_ecom.control_project(project["id"], user["id"], "resume")
+        assert resumed["workflow"]["state"] == "generating"
+        assert resumed["workflow"]["current_order_index"] == 1
+        assert image_studio.get_batch(project["batch_id"], user["id"])["created_jobs"] == 2
+        next_slot = resumed["slots"][1]
+        assert "clearer breathing space" in next_slot["compiled_prompt"]
+
+        cancelled = image_ecom.control_project(project["id"], user["id"], "cancel")
+        assert cancelled["status"] == "cancelled"
+        assert cancelled["workflow"]["state"] == "cancelled"
+    finally:
+        _cleanup_adaptive_project(project, user["id"], [generation["id"], planner["id"]])
+
+
+def test_ecom_auto_workflow_requires_configured_assistant():
+    user = create_user("ecom_auto_requires_ai", hash_password("EcomAutoRequiresAi12345"), status="approved")
+    _clear_ecom_settings()
+    channel = image_studio.save_channel({
+        "name": "自动迭代无策划渠道",
+        "provider": "fake",
+        "model": "ecom-model",
+        "priority": 1,
+    })
+    try:
+        with pytest.raises(image_studio.ImageStudioError) as error:
+            image_ecom.create_project(user["id"], _adaptive_payload("auto"), "ecom-auto-no-ai")
+        assert error.value.code == "IMAGE_ECOM_WORKFLOW_AI_REQUIRED"
+    finally:
+        image_studio.delete_channel(channel["id"])
+        _clear_ecom_settings()
+
+
+def test_ecom_auto_paused_retry_resumes_current_slot_without_advancing(monkeypatch):
+    user = create_user("ecom_auto_retry_pause", hash_password("EcomAutoRetryPause12345"), status="approved")
+    generation, planner = _adaptive_channels(user["id"])
+    monkeypatch.setattr(image_studio, "_spawn", lambda _job_id: None)
+    monkeypatch.setattr(image_studio, "_enqueue_ecom_quality_check", lambda _job_id, _params: None)
+
+    def fake_review_chat(_channel, _settings, _messages, **_kwargs):
+        return json.dumps({
+            "decision": "retry",
+            "summary": "需要修正主图角度。",
+            "issues": ["角度不清晰"],
+            "retry_instruction": "Rotate to a clean top-down overhead angle and keep every wheel visible.",
+            "next_instruction": "",
+        }, ensure_ascii=False)
+
+    monkeypatch.setattr(image_ecom, "_assistant_chat", fake_review_chat)
+    project = None
+    try:
+        project = image_ecom.create_project(user["id"], _adaptive_payload("auto"), "ecom-auto-retry-pause")
+        first_job_id = project["slots"][0]["job_id"]
+        image_ecom.control_project(project["id"], user["id"], "pause")
+        image_studio._run_job(first_job_id)
+        image_ecom_quality.store_report(first_job_id, _passed_quality_report())
+        paused = image_ecom.get_project(project["id"], user["id"])
+        assert paused["status"] == "paused"
+        assert paused["workflow"]["state"] == "paused"
+        assert paused["workflow"]["pending_action"]["type"] == "retry_current"
+        assert paused["slots"][0]["job_id"] == first_job_id
+        assert paused["slots"][0]["visual_plan"]["director_note"].startswith("Rotate to a clean top-down")
+        assert image_studio.get_batch(project["batch_id"], user["id"])["created_jobs"] == 1
+
+        resumed = image_ecom.control_project(project["id"], user["id"], "resume")
+        assert resumed["workflow"]["state"] == "generating"
+        assert resumed["workflow"]["current_order_index"] == 0
+        assert resumed["slots"][0]["job_id"] != first_job_id
+        assert "clean top-down overhead angle" in resumed["slots"][0]["compiled_prompt"]
+        assert image_studio.get_batch(project["batch_id"], user["id"])["created_jobs"] == 1
+    finally:
+        _cleanup_adaptive_project(project, user["id"], [generation["id"], planner["id"]])
+
+
+def test_ecom_recover_adaptive_workflow_after_interrupted_review(monkeypatch):
+    user = create_user("ecom_auto_recover", hash_password("EcomAutoRecover12345"), status="approved")
+    generation, planner = _adaptive_channels(user["id"])
+    monkeypatch.setattr(image_studio, "_spawn", lambda _job_id: None)
+    monkeypatch.setattr(image_studio, "_enqueue_ecom_quality_check", lambda _job_id, _params: None)
+    review_calls = []
+
+    def fake_review_chat(_channel, _settings, _messages, **_kwargs):
+        review_calls.append(1)
+        return json.dumps({
+            "decision": "accept",
+            "summary": "恢复审片后确认当前图合格。",
+            "issues": [],
+            "retry_instruction": "",
+            "next_instruction": "Continue with a calmer background.",
+        }, ensure_ascii=False)
+
+    monkeypatch.setattr(image_ecom, "_assistant_chat", fake_review_chat)
+    project = None
+    try:
+        project = image_ecom.create_project(user["id"], _adaptive_payload("step"), "ecom-step-recover")
+        first_job_id = project["slots"][0]["job_id"]
+        image_studio._run_job(first_job_id)
+        with SessionLocal.begin() as session:
+            project_row = session.get(ImageEcomProject, project["id"])
+            params, workflow = image_ecom._project_workflow(project_row)
+            workflow["state"] = "reviewing"
+            image_ecom._persist_project_workflow(project_row, params, workflow, status="running")
+            slot = session.get(ImageEcomSlot, project["slots"][0]["id"])
+            render_spec = json.loads(slot.render_json)
+            render_spec["qa"] = _passed_quality_report()
+            slot.render_json = json.dumps(render_spec, ensure_ascii=False)
+
+        image_ecom.recover_adaptive_workflows()
+        recovered = None
+        for _ in range(100):
+            recovered = image_ecom.get_project(project["id"], user["id"])
+            if recovered and recovered["workflow"]["state"] == "awaiting_confirmation":
+                break
+            time.sleep(0.02)
+        assert recovered["status"] == "awaiting_confirmation"
+        assert recovered["workflow"]["state"] == "awaiting_confirmation"
+        assert recovered["workflow"]["review"]["summary"].startswith("恢复审片后")
+        assert len(review_calls) == 1
+    finally:
+        _cleanup_adaptive_project(project, user["id"], [generation["id"], planner["id"]])

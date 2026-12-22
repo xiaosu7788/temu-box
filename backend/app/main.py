@@ -238,6 +238,7 @@ def bootstrap_admin() -> None:
     if not store_kefu_retry.scheduler.is_alive():
         store_kefu_retry.scheduler.start()
     image_studio.resume_queued_jobs()
+    image_ecom.recover_adaptive_workflows()
     image_ecom.recover_interrupted_assist_tasks()
 
 
@@ -3129,7 +3130,7 @@ def _image_error(exc: image_studio.ImageStudioError) -> HTTPException:
         return HTTPException(status_code=504, detail={"code": exc.code, "message": str(exc)})
     if exc.code in {"IMAGE_ECOM_AI_UPSTREAM_FAILED", "IMAGE_ECOM_AI_INVALID_RESPONSE"}:
         return HTTPException(status_code=502, detail={"code": exc.code, "message": str(exc)})
-    status_code = 429 if exc.code in {"IMAGE_CONCURRENCY_LIMIT", "IMAGE_STORAGE_QUOTA", "IMAGE_MATERIAL_LIMIT", "IMAGE_POINTS_INSUFFICIENT"} else 409
+    status_code = 429 if exc.code in {"IMAGE_CONCURRENCY_LIMIT", "IMAGE_MATERIAL_LIMIT", "IMAGE_POINTS_INSUFFICIENT"} else 409
     return HTTPException(status_code=status_code, detail={"code": exc.code, "message": str(exc)})
 
 
@@ -3487,6 +3488,21 @@ def select_image_ecom_slot_asset(project_id: str, slot_id: str, payload: dict, u
 def control_image_ecom_project(project_id: str, payload: dict, user: dict = Depends(current_user)):
     try:
         project = image_ecom.control_project(project_id, user["id"], str(payload.get("action") or ""))
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    return {"project": project}
+
+
+@app.post("/api/image/ecom/projects/{project_id}/workflow/decision")
+def decide_image_ecom_workflow(project_id: str, payload: dict, user: dict = Depends(current_user)):
+    try:
+        project = image_ecom.workflow_decision(
+            project_id,
+            user["id"],
+            str(payload.get("action") or ""),
+            note=payload.get("note") or "",
+            use_suggestion=payload.get("use_suggestion", True) is not False,
+        )
     except image_studio.ImageStudioError as exc:
         raise _image_error(exc) from exc
     return {"project": project}

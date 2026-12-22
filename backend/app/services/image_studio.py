@@ -52,7 +52,6 @@ IMAGE_BATCH_MAX = 10
 IMAGE_ECOM_SLOT_MAX = 16
 IMAGE_TIMEOUT_SECONDS = 20 * 60
 IMAGE_ACTIVE_JOB_LIMIT = 2
-IMAGE_MAX_STORAGE_BYTES_PER_USER = 256 * 1024 * 1024
 IMAGE_UPLOAD_MAX_BYTES = 20 * 1024 * 1024
 IMAGE_REFERENCE_TOTAL_MAX_BYTES = 40 * 1024 * 1024
 IMAGE_RESULT_MAX_BYTES = 20 * 1024 * 1024
@@ -1045,7 +1044,7 @@ def availability() -> dict:
             "daily_jobs": None,
             "max_active_jobs": IMAGE_ACTIVE_JOB_LIMIT,
             "max_images_per_job": IMAGE_COUNT_MAX,
-            "max_storage_bytes": IMAGE_MAX_STORAGE_BYTES_PER_USER,
+            "max_storage_bytes": None,
             "prompt_max_length": IMAGE_PROMPT_MAX,
             "reference_max_count": IMAGE_REFERENCE_MAX,
         },
@@ -1075,7 +1074,7 @@ def usage(owner_id: int) -> dict:
             "active_jobs": active_count,
             "active_limit": IMAGE_ACTIVE_JOB_LIMIT,
             "storage_bytes": storage_bytes,
-            "storage_limit_bytes": IMAGE_MAX_STORAGE_BYTES_PER_USER,
+            "storage_limit_bytes": None,
             "points_balance": int(session.scalar(select(ImagePointAccount.balance).where(ImagePointAccount.owner_id == int(owner_id))) or 0),
             "points_enabled": bool(points_rule.enabled) if points_rule else False,
         }
@@ -1295,16 +1294,6 @@ def _check_submission_limits(session, owner_id: int, *, active_jobs: int) -> Non
             f"同时最多运行 {IMAGE_ACTIVE_JOB_LIMIT} 个生图任务，请等待当前任务完成。",
             "IMAGE_CONCURRENCY_LIMIT",
         )
-    used_bytes = int(session.scalar(
-        select(func.coalesce(func.sum(ImageAsset.bytes), 0)).where(
-            ImageAsset.owner_id == int(owner_id),
-            ImageAsset.deleted_at.is_(None),
-        )
-    ) or 0)
-    if used_bytes >= IMAGE_MAX_STORAGE_BYTES_PER_USER:
-        raise ImageStudioError("生图结果存储空间已达上限，请先删除部分结果。", "IMAGE_STORAGE_QUOTA")
-
-
 def _active_job_count(session, owner_id: int) -> int:
     return int(session.scalar(
         select(func.count()).select_from(ImageJob).where(
@@ -1831,10 +1820,26 @@ def _create_next_batch_job(session, batch: ImageJobBatch) -> Optional[str]:
         return None
     index = batch.next_index
     params = _json(batch.params_json, {})
+    workflow_mode = _safe_text(params.get("ecom_workflow_mode"), 16)
     params["prompt"] = prompts[index]
     params["count"] = counts[index] if index < len(counts) else params.get("count", 1)
     ecom_project_id = params.get("ecom_project_id")
+    if workflow_mode in {"step", "auto"} and ecom_project_id:
+        project = session.scalar(select(ImageEcomProject).where(
+            ImageEcomProject.id == str(ecom_project_id),
+            ImageEcomProject.owner_id == batch.owner_id,
+            ImageEcomProject.deleted_at.is_(None),
+        ).with_for_update())
+        project_params = _json(project.params_json, {}) if project else {}
+        workflow = project_params.get("workflow") if isinstance(project_params, dict) else {}
+        if (
+            not isinstance(workflow, dict)
+            or workflow.get("state") != "ready"
+            or workflow.get("pause_requested") is True
+        ):
+            return None
     ecom_slot = None
+    ecom_plan: dict = {}
     if ecom_project_id:
         ecom_slot = session.scalar(select(ImageEcomSlot).where(
             ImageEcomSlot.project_id == str(ecom_project_id),
@@ -1847,8 +1852,25 @@ def _create_next_batch_job(session, batch: ImageJobBatch) -> Optional[str]:
         params["negative_prompt"] = ecom_slot.negative_prompt
         params["size"] = ecom_slot.size
         params["count"] = ecom_slot.candidate_count
+        overlay = _json(ecom_slot.render_json, {})
+        ecom_plan = overlay.get("visual_plan") if isinstance(overlay, dict) else {}
+        ecom_plan = ecom_plan if isinstance(ecom_plan, dict) else {}
         if not ecom_slot.use_reference:
             params["references"] = []
+        else:
+            all_references = list(params.get("references") or [])
+            selected_indexes = ecom_plan.get("reference_indexes")
+            if isinstance(selected_indexes, list) and all_references:
+                selected_references = []
+                for raw_index in selected_indexes:
+                    try:
+                        number = int(raw_index)
+                    except (TypeError, ValueError):
+                        continue
+                    if 1 <= number <= len(all_references):
+                        selected_references.append(all_references[number - 1])
+                if selected_references:
+                    params["references"] = list(dict.fromkeys(selected_references))
     normalized = normalize_request(params)
     channel, logical_model_id = _apply_logical_route(session, normalized)
     job_id = uuid.uuid4().hex
@@ -1871,6 +1893,12 @@ def _create_next_batch_job(session, batch: ImageJobBatch) -> Optional[str]:
         })
         ecom_slot.job_id = job_id
         ecom_slot.updated_at = now()
+        if workflow_mode in {"step", "auto"}:
+            from app.services import image_ecom
+
+            normalized["ecom_workflow_mode"] = workflow_mode
+            image_ecom.mark_workflow_generating(session, ecom_slot, job_id)
+    job_created_at = now() if workflow_mode in {"step", "auto"} else batch.created_at
     session.add(ImageJob(
         id=job_id,
         owner_id=batch.owner_id,
@@ -1884,8 +1912,8 @@ def _create_next_batch_job(session, batch: ImageJobBatch) -> Optional[str]:
         model=normalized["model"] or channel.model,
         requested_images=normalized["count"],
         progress=0,
-        created_at=batch.created_at,
-        updated_at=batch.created_at,
+        created_at=job_created_at,
+        updated_at=job_created_at,
     ))
     for request_index in range(normalized["count"]):
         session.add(ImageJobOutput(id=uuid.uuid4().hex, job_id=job_id, request_index=request_index))
@@ -1926,6 +1954,8 @@ def _schedule_pending_batches(session, owner_id: int) -> list[str]:
         ).with_for_update())
         if batch is None:
             continue
+        batch_params = _json(batch.params_json, {})
+        workflow_mode = _safe_text(batch_params.get("ecom_workflow_mode"), 16)
         while _active_job_count(session, owner_id) < IMAGE_ACTIVE_JOB_LIMIT:
             try:
                 job_id = _create_next_batch_job(session, batch)
@@ -1936,8 +1966,17 @@ def _schedule_pending_batches(session, owner_id: int) -> list[str]:
                 break
             scheduled_job_ids.append(job_id)
             session.flush()
+            if workflow_mode in {"step", "auto"}:
+                break
         if _active_job_count(session, owner_id) >= IMAGE_ACTIVE_JOB_LIMIT:
             break
+    return scheduled_job_ids
+
+
+def schedule_pending_for_owner(owner_id: int) -> list[str]:
+    with SessionLocal.begin() as session:
+        scheduled_job_ids = _schedule_pending_batches(session, int(owner_id))
+    _wake_jobs(scheduled_job_ids)
     return scheduled_job_ids
 
 
@@ -2061,9 +2100,6 @@ def _store_async_partial_outputs(job_id: str, outputs: list[Optional[tuple[str, 
                     except OSError:
                         logger.warning("无法清理已取消任务的异步生图对象。")
                 return
-            used_bytes = int(session.scalar(select(func.coalesce(func.sum(ImageAsset.bytes), 0)).where(
-                ImageAsset.owner_id == owner_id, ImageAsset.deleted_at.is_(None),
-            )) or 0)
             outputs_by_index = {
                 item.request_index: item
                 for item in session.scalars(select(ImageJobOutput).where(ImageJobOutput.job_id == job_id).with_for_update()).all()
@@ -2071,8 +2107,6 @@ def _store_async_partial_outputs(job_id: str, outputs: list[Optional[tuple[str, 
             for index, path, mime, content, width, height in staged:
                 output = outputs_by_index.get(index)
                 if output and output.status == "succeeded":
-                    continue
-                if used_bytes + len(content) > IMAGE_MAX_STORAGE_BYTES_PER_USER:
                     continue
                 asset_id = uuid.uuid4().hex
                 session.add(ImageAsset(
@@ -2293,6 +2327,9 @@ def create_batch(owner_id: int, payload: dict, request_key: str = "") -> dict:
     ecom_project_id = _safe_text(payload.get("ecom_project_id"), 64)
     if ecom_project_id:
         normalized["ecom_project_id"] = ecom_project_id
+    workflow_mode = _safe_text(payload.get("ecom_workflow_mode"), 16)
+    if workflow_mode in {"step", "auto"}:
+        normalized["ecom_workflow_mode"] = workflow_mode
     with SessionLocal.begin() as session:
         _lock_owner(session, owner_id)
         if request_key:
@@ -2638,7 +2675,7 @@ def create_job(
     if retry_mode == "failed":
         normalized["retryMode"] = "failed"
     if metadata:
-        for key in ("ecom_project_id", "ecom_slot_id", "ecom_slot_key", "ecom_template_id", "ecom_template_version"):
+        for key in ("ecom_project_id", "ecom_slot_id", "ecom_slot_key", "ecom_template_id", "ecom_template_version", "ecom_workflow_mode"):
             value = _safe_text(metadata.get(key), 160)
             if value:
                 normalized[key] = value
@@ -2704,6 +2741,13 @@ def _enqueue_ecom_quality_check(job_id: str, params: dict) -> None:
         image_ecom_quality.enqueue_job(job_id)
     except Exception:  # noqa: BLE001 - 自动质检失败不影响正式生图任务
         logger.warning("无法启动电商成图自动质检：%s", job_id, exc_info=True)
+        if params.get("ecom_workflow_mode") in {"step", "auto"}:
+            try:
+                from app.services import image_ecom
+
+                image_ecom.handle_adaptive_job_review(job_id)
+            except Exception as exc:  # noqa: BLE001 - 自适应流程不得静默停在生成中
+                logger.warning("电商逐张流程补偿推进失败：%s (%s)", job_id, type(exc).__name__)
 
 
 def _run_job(job_id: str, claimed: bool = False) -> None:
@@ -2713,6 +2757,7 @@ def _run_job(job_id: str, claimed: bool = False) -> None:
     poll_delay: Optional[float] = None
     terminal_failure_message = ""
     terminal_upstream_status = ""
+    notify_adaptive_failure = False
     try:
         with SessionLocal.begin() as session:
             row = session.scalar(select(ImageJob).where(ImageJob.id == job_id).with_for_update())
@@ -2892,17 +2937,10 @@ def _run_job(job_id: str, claimed: bool = False) -> None:
             row = session.scalar(select(ImageJob).where(ImageJob.id == job_id).with_for_update())
             if not row or row.deleted_at or row.status == "cancelled":
                 return
-            used_storage_bytes = int(session.scalar(
-                select(func.coalesce(func.sum(ImageAsset.bytes), 0)).where(
-                    ImageAsset.owner_id == row.owner_id,
-                    ImageAsset.deleted_at.is_(None),
-                )
-            ) or 0)
             saved_count = int(session.scalar(select(func.count()).select_from(ImageAsset).where(
                 ImageAsset.job_id == row.id,
                 ImageAsset.deleted_at.is_(None),
             )) or 0)
-            storage_quota_hit = False
             for index, output_data in enumerate(outputs[:row.requested_images]):
                 output = session.scalar(select(ImageJobOutput).where(
                     ImageJobOutput.job_id == row.id,
@@ -2918,15 +2956,9 @@ def _run_job(job_id: str, claimed: bool = False) -> None:
                     continue
                 output_data = _postprocess_image_output(params, output_data)
                 mime, content = output_data
-                if used_storage_bytes + len(content) > IMAGE_MAX_STORAGE_BYTES_PER_USER:
-                    if output:
-                        output.status, output.error_message, output.updated_at = "failed", "生图结果存储空间已达上限。", now()
-                    storage_quota_hit = True
-                    continue
                 asset_id = uuid.uuid4().hex
                 suffix = mime.split("/")[-1].replace("jpeg", "jpg")
                 path = image_storage.put_bytes(image_storage.object_key("results", suffix), content, mime)
-                used_storage_bytes += len(content)
                 saved_count += 1
                 width, height = _read_png_size(content)
                 session.add(ImageAsset(id=asset_id, owner_id=row.owner_id, job_id=row.id, storage_key=path, mime=mime, bytes=len(content), width=width, height=height, actual_params_json=json.dumps(params, ensure_ascii=False), sort_order=index))
@@ -2936,12 +2968,7 @@ def _run_job(job_id: str, claimed: bool = False) -> None:
             pending_outputs = session.scalars(select(ImageJobOutput).where(ImageJobOutput.job_id == row.id, ImageJobOutput.status == "pending")).all()
             for output in pending_outputs:
                 output.status, output.error_message, output.updated_at = "failed", "上游未返回该图片。", now()
-            if storage_quota_hit and saved_count == 0:
-                row.status, row.progress, row.error_code, row.error_message = "failed", 100, "IMAGE_STORAGE_QUOTA", "生图结果存储空间已达上限，请先删除部分结果。"
-            else:
-                row.status, row.progress = "succeeded", 100
-                if storage_quota_hit:
-                    row.error_code, row.error_message = "IMAGE_STORAGE_QUOTA", "部分图片因生图结果存储空间不足而未保存。"
+            row.status, row.progress = "succeeded", 100
             if terminal_failure_message and saved_count:
                 row.error_code = "IMAGE_TIMEOUT_PARTIAL" if terminal_upstream_status == "timed_out" else "IMAGE_UPSTREAM_PARTIAL"
                 row.error_message = terminal_failure_message[:500]
@@ -2963,9 +2990,7 @@ def _run_job(job_id: str, claimed: bool = False) -> None:
                     attempt.status, attempt.finished_at, attempt.updated_at = "succeeded", now(), now()
                     attempt.last_upstream_status = terminal_upstream_status or "succeeded"
                     attempt.next_poll_at = None
-                    if storage_quota_hit and saved_count == 0:
-                        attempt.status, attempt.error_code, attempt.error_message = "failed", "IMAGE_STORAGE_QUOTA", row.error_message
-                    elif terminal_failure_message:
+                    if terminal_failure_message:
                         attempt.error_code = row.error_code
                         attempt.error_message = terminal_failure_message[:500]
             _settle_image_points(session, row, saved_count, "生图结果部分缺失，按成功图片数结算。")
@@ -3029,6 +3054,14 @@ def _run_job(job_id: str, claimed: bool = False) -> None:
                     for output in pending_outputs:
                         output.status, output.error_message, output.updated_at = "failed", str(exc)[:500], now()
                     scheduled_batch_job_ids = _schedule_pending_batches(session, row.owner_id)
+                    notify_adaptive_failure = True
+        if notify_adaptive_failure:
+            try:
+                from app.services import image_ecom
+
+                image_ecom.handle_adaptive_job_failed(job_id)
+            except Exception as exc:  # noqa: BLE001 - 失败记录已落库，流程状态同步失败不覆盖任务结果
+                logger.warning("无法同步电商逐张失败状态：%s (%s)", job_id, type(exc).__name__)
     finally:
         try:
             with SessionLocal() as session:
@@ -3973,12 +4006,6 @@ def _complete_needs_review_job(job_id: str, outputs: list[Optional[tuple[str, by
             row = session.scalar(select(ImageJob).where(ImageJob.id == job_id).with_for_update())
             if not row or row.deleted_at or row.status != "needs_review":
                 raise ImageStudioError("任务已被其他操作处理，请刷新任务状态。", "IMAGE_REVIEW_CONFLICT")
-            used_bytes = int(session.scalar(select(func.coalesce(func.sum(ImageAsset.bytes), 0)).where(
-                ImageAsset.owner_id == owner_id, ImageAsset.deleted_at.is_(None),
-            )) or 0)
-            if used_bytes + sum(len(content) for _, _, _, content, _, _ in staged) > IMAGE_MAX_STORAGE_BYTES_PER_USER:
-                raise ImageStudioError("结果存储空间不足，无法补录这些图片。", "IMAGE_STORAGE_QUOTA")
-
             outputs_by_index = {
                 item.request_index: item
                 for item in session.scalars(select(ImageJobOutput).where(ImageJobOutput.job_id == job_id).with_for_update()).all()
@@ -4125,6 +4152,12 @@ def confirm_review_failed(job_id: str, reason: str) -> dict:
         result = _job_dict(session, row)
     if result["status"] not in {"queued", "running"}:
         _cleanup_job_previews(job_id)
+    try:
+        from app.services import image_ecom
+
+        image_ecom.handle_adaptive_job_failed(job_id)
+    except Exception as exc:  # noqa: BLE001 - 人工核对失败已在任务表落库
+        logger.warning("无法同步电商逐张失败状态：%s (%s)", job_id, type(exc).__name__)
     _wake_jobs(scheduled_batch_job_ids)
     return result
 
@@ -4613,9 +4646,6 @@ def import_image_gallery(owner_id: int, manifest_value: object, files: object) -
     try:
         with SessionLocal.begin() as session:
             _lock_owner(session, owner_id)
-            used_bytes = int(session.scalar(select(func.coalesce(func.sum(ImageAsset.bytes), 0)).where(
-                ImageAsset.owner_id == int(owner_id), ImageAsset.deleted_at.is_(None),
-            )) or 0)
             for job_data in manifest["jobs"]:
                 request_key = f"gallery-import:{job_data['sourceJobId']}"[:160]
                 existing = session.scalar(select(ImageJob.id).where(
@@ -4644,14 +4674,11 @@ def import_image_gallery(owner_id: int, manifest_value: object, files: object) -
                     content = image_storage.read_bytes(upload["path"])
                     if not content or len(content) > IMAGE_GALLERY_MAX_IMAGE_BYTES or _sniff_image_mime(content) != asset_data["mime"]:
                         raise ImageStudioError(f"图片 {asset_data['file']} 内容无效。", "IMAGE_GALLERY_IMAGE_INVALID")
-                    if used_bytes + len(content) > IMAGE_MAX_STORAGE_BYTES_PER_USER:
-                        raise ImageStudioError("导入后会超过生图结果存储空间上限，请先清理空间。", "IMAGE_STORAGE_QUOTA")
                     asset_id = uuid.uuid4().hex
                     suffix = IMAGE_MIME_SUFFIX[asset_data["mime"]]
                     key = image_storage.object_key("results", suffix)
                     stored_key = image_storage.put_bytes(key, content, asset_data["mime"])
                     created_keys.append(stored_key)
-                    used_bytes += len(content)
                     staged_assets.append((asset_data, asset_id, stored_key, len(content)))
 
                 created_at = job_data["createdAt"]

@@ -8,6 +8,7 @@ import {
   controlEcommerceProject,
   createEcommerceProject,
   createEcommerceAssistTask,
+  decideEcommerceWorkflow,
   deleteEcommerceProductArchive,
   deleteEcommerceProject,
   deleteEcommerceStylePreset,
@@ -32,7 +33,7 @@ import {
   uploadImageReference,
   uploadImageBrandAsset,
 } from '../api'
-import type { EcomAssistSuggestion, EcomAssistTask, EcomCatalog, EcomLibraries, EcomPackageSlot, EcomPlatformRule, EcomProject, EcomProjectSlot, EcomSlotCopy, EcomTemplate, ImageBrandAsset, ImageJobAsset, ImageMaterial, ImageUsage } from '../api'
+import type { EcomAssistSuggestion, EcomAssistTask, EcomCatalog, EcomLibraries, EcomPackageSlot, EcomPlatformRule, EcomProject, EcomProjectSlot, EcomReferenceState, EcomSlotCopy, EcomTemplate, EcomWorkflowMode, EcomWorkflowReview, ImageBrandAsset, ImageJobAsset, ImageMaterial, ImageUsage } from '../api'
 import { confirmAction, notifyError, notifySuccess, notifyWarning } from '../feedback'
 
 const DEFAULT_STYLE = {
@@ -49,6 +50,11 @@ const DEFAULT_STYLE = {
   negative: '水印、假 Logo、商品变形、重复商品、乱码文字',
 }
 const SECTION_LABELS: Record<string, string> = { hero: '主图', detail: '详情页', marketing: '营销图' }
+const WORKFLOW_MODE_LABELS: Record<EcomWorkflowMode, string> = {
+  batch: '整组批量',
+  step: '逐张确认',
+  auto: '自动迭代',
+}
 const STATUS_LABELS: Record<string, string> = {
   creating: '创建中',
   running: '生成中',
@@ -63,6 +69,8 @@ const STATUS_LABELS: Record<string, string> = {
   succeeded: '已完成',
   timed_out: '已超时',
   needs_review: '待人工核对',
+  awaiting_confirmation: '待确认当前图',
+  reviewing: 'AI 审片中',
 }
 const QUALITY_LABELS: Record<string, string> = {
   checking: '质检中',
@@ -83,6 +91,10 @@ const loading = ref(true)
 const submitting = ref(false)
 const previewing = ref(false)
 const assistantBusy = ref<'' | 'analyze' | 'plan'>('')
+const slotsManuallyEdited = ref(false)
+const workflowMode = ref<EcomWorkflowMode>('batch')
+const workflowNote = ref('')
+const workflowActing = ref(false)
 const reusingProject = ref(false)
 const editingAssetId = ref('')
 const referenceUploading = ref(false)
@@ -130,6 +142,7 @@ const slotCopyForm = reactive({
 const referenceInput = ref<HTMLInputElement | null>(null)
 const references = ref<Array<{ id: string; url: string; filename: string; mime: string; readonly?: boolean }>>([])
 const referenceViews = ref<string[]>([])
+const referenceStates = ref<EcomReferenceState[]>([])
 const submitConfirmVisible = ref(false)
 const creatorPanel = ref<HTMLElement | null>(null)
 const materialDialogVisible = ref(false)
@@ -230,6 +243,7 @@ const supportedSizes = computed(() => selectedModel.value?.capabilities?.sizes?.
 const qualityOptions = computed(() => selectedModel.value?.capabilities?.qualities?.length ? selectedModel.value.capabilities.qualities : ['auto', 'low', 'medium', 'high'])
 const formatOptions = computed(() => selectedModel.value?.capabilities?.output_formats?.length ? selectedModel.value.capabilities.output_formats : ['png', 'jpeg', 'webp'])
 const enabledSlots = computed(() => slots.value.filter((item) => item.enabled !== false))
+const adaptiveWorkflow = computed(() => workflowMode.value !== 'batch')
 const angleWarnings = computed(() => {
   if (!referenceViews.value.length) return []
   const available = new Set(referenceViews.value)
@@ -243,7 +257,9 @@ const angleWarnings = computed(() => {
   return missing.size ? [`参考图未确认${[...missing].join('、')}视角，请补充对应角度参考图`] : []
 })
 const unsupportedSlotSizes = computed(() => supportedSizes.value ? enabledSlots.value.filter((item) => !supportedSizes.value?.includes(item.size)) : [])
-const totalImages = computed(() => enabledSlots.value.reduce((total, item) => total + Math.max(1, Number(item.candidate_count || 1)), 0))
+const totalImages = computed(() => adaptiveWorkflow.value
+  ? enabledSlots.value.length
+  : enabledSlots.value.reduce((total, item) => total + Math.max(1, Number(item.candidate_count || 1)), 0))
 const pointsRule = computed(() => availability.value?.points || { enabled: false, default_base_points: 0, quality_multipliers: {} })
 const estimatedPoints = computed(() => {
   if (!pointsRule.value.enabled) return 0
@@ -293,6 +309,51 @@ const qualityPending = computed(() => Boolean(
 const projectPolling = computed(() => Boolean(
   activeProject.value
   && (['creating', 'running', 'active', 'paused'].includes(activeProject.value.status) || qualityPending.value),
+))
+const activeWorkflow = computed(() => activeProject.value?.workflow || null)
+const activeIsAdaptive = computed(() => Boolean(activeWorkflow.value && activeWorkflow.value.mode !== 'batch'))
+const activeWorkflowReview = computed<EcomWorkflowReview | null>(() => activeWorkflow.value?.review || null)
+const activeWorkflowModeLabel = computed(() => activeWorkflow.value ? WORKFLOW_MODE_LABELS[activeWorkflow.value.mode] || activeWorkflow.value.mode : '')
+const activeWorkflowStatusText = computed(() => {
+  const project = activeProject.value
+  const workflow = project?.workflow
+  if (!project || !workflow) return ''
+  if (workflow.mode === 'batch') {
+    return `已完成 ${project.slot_completed} / ${project.slot_total} 个槽位 · ${STATUS_LABELS[project.status] || project.status}`
+  }
+  const index = typeof workflow.current_order_index === 'number' ? workflow.current_order_index + 1 : 0
+  const state = project.status === 'needs_review'
+    ? 'needs_review'
+    : workflow.pause_requested ? 'paused' : workflow.state
+  const stateText: Record<string, string> = {
+    ready: '准备下一张',
+    generating: index ? `正在生成第 ${index} 张` : '生成中',
+    reviewing: index ? `正在审片第 ${index} 张` : 'AI 审片中',
+    awaiting_confirmation: index ? `第 ${index} 张等待确认` : '等待确认',
+    paused: '已暂停',
+    failed: '执行失败',
+    completed: '已完成',
+    cancelled: '已取消',
+    needs_review: '等待人工核对',
+  }
+  return `${WORKFLOW_MODE_LABELS[workflow.mode] || workflow.mode} · 已完成 ${project.slot_completed} / ${project.slot_total} 张 · ${stateText[state] || state}`
+})
+const workflowCanResume = computed(() => Boolean(
+  activeIsAdaptive.value
+  && activeWorkflow.value
+  && (
+    activeWorkflow.value.state === 'paused'
+    || (activeWorkflow.value.pause_requested && ['generating', 'reviewing'].includes(activeWorkflow.value.state))
+  ),
+))
+const workflowCanCancel = computed(() => Boolean(
+  activeProject.value?.batch_id
+  && !['completed', 'cancelled'].includes(activeProject.value.status),
+))
+const workflowIsLastSlot = computed(() => Boolean(
+  activeProject.value
+  && typeof activeWorkflow.value?.current_order_index === 'number'
+  && activeWorkflow.value.current_order_index + 1 >= activeProject.value.slot_total,
 ))
 const slotCopyTitle = computed(() => slots.value[slotCopyIndex.value]?.title || '槽位文案')
 
@@ -344,12 +405,14 @@ function projectPayload() {
       icon_ids: [...form.brandIconIds],
     },
     package_key: form.packageKey,
+    workflow_mode: workflowMode.value,
     slots: slots.value.map((item) => ({
       ...item,
       use_reference: references.value.length > 0,
     })),
     references: references.value.map((item) => item.id),
     reference_views: referenceViews.value,
+    reference_states: referenceStates.value,
     model: form.model,
     quality: form.quality,
     output_format: form.outputFormat,
@@ -357,7 +420,7 @@ function projectPayload() {
   }
 }
 
-function applyPackage(packageKey: string) {
+function applyPackage(packageKey: string, markManual = true) {
   const packageValue = catalog.value?.packages.find((item) => item.key === packageKey)
   form.packageKey = packageKey
   slots.value = (packageValue?.slots || []).map((slot) => ({
@@ -369,9 +432,11 @@ function applyPackage(packageKey: string) {
       Math.max(1, Number(catalog.value?.default_candidate_count || slot.candidate_count || 1)),
     ),
   }))
+  if (markManual) slotsManuallyEdited.value = true
 }
 
 function addTemplate(template: EcomTemplate, section?: 'hero' | 'detail' | 'marketing') {
+  slotsManuallyEdited.value = true
   const targetSection = section || template.groups[0] || 'hero'
   const suffix = Date.now().toString(36) + Math.random().toString(36).slice(2, 5)
   slots.value.push({
@@ -393,7 +458,17 @@ function addTemplate(template: EcomTemplate, section?: 'hero' | 'detail' | 'mark
 }
 
 function removeSlot(index: number) {
+  slotsManuallyEdited.value = true
   slots.value.splice(index, 1)
+}
+
+function changeSlotVariant(slot: EcomPackageSlot) {
+  slotsManuallyEdited.value = true
+  slot.visual_plan = undefined
+}
+
+function setSlotCandidateCount(slot: EcomPackageSlot, value: number | undefined) {
+  slot.candidate_count = Math.min(maxCandidateCount.value, Math.max(1, Number(value || 1)))
 }
 
 function openSlotCopyDialog(index: number) {
@@ -462,6 +537,7 @@ async function onReferenceFiles(files: FileList | null) {
       references.value.push({ id: uploaded.id, url: uploaded.url, filename: uploaded.filename, mime: uploaded.mime })
     }
     referenceViews.value = []
+    referenceStates.value = []
   } catch (error) {
     notifyError(error)
   } finally {
@@ -474,6 +550,7 @@ async function removeReference(id: string) {
   const target = references.value.find((item) => item.id === id)
   references.value = references.value.filter((item) => item.id !== id)
   referenceViews.value = []
+  referenceStates.value = []
   if (id.startsWith('material:') || target?.readonly) return
   try {
     await deleteImageUpload(id)
@@ -585,6 +662,7 @@ async function confirmMaterials() {
       mime: item.mime,
     })))
     referenceViews.value = []
+    referenceStates.value = []
     materialDialogVisible.value = false
     notifySuccess(`已添加 ${selected.length} 张商品参考图`)
   } catch (error) {
@@ -615,7 +693,10 @@ async function loadData() {
     form.model = availableModels.includes(preferred) ? preferred : availableModels[0] || preferred
     form.quality = qualityOptions.value.includes(String(defaults.default_quality)) ? String(defaults.default_quality) : qualityOptions.value[0] || 'auto'
     form.outputFormat = formatOptions.value.includes(String(defaults.default_output_format)) ? String(defaults.default_output_format) : formatOptions.value[0] || 'png'
-    if (!slots.value.length) applyPackage(catalogData.default_package_key || 'full')
+    if (!slots.value.length) {
+      applyPackage(catalogData.default_package_key || 'full', false)
+      slotsManuallyEdited.value = false
+    }
     if (!activeProjectId.value && projectItems.length) {
       activeProjectId.value = projectItems[0].id
       activeProject.value = await getEcommerceProject(projectItems[0].id)
@@ -658,7 +739,7 @@ function applyAssistantStyle(style: EcomAssistSuggestion['style_lock']) {
 async function waitForAssistantTask(initial: EcomAssistTask) {
   let task = initial
   let pollFailures = 0
-  const deadline = Date.now() + 150 * 1000
+  const deadline = Date.now() + 260 * 1000
   while (task.status === 'queued' || task.status === 'running') {
     if (Date.now() > deadline) {
       throw new Error('AI 处理超时，请稍后重试')
@@ -679,14 +760,14 @@ async function waitForAssistantTask(initial: EcomAssistTask) {
 }
 
 async function runAssistant(mode: 'analyze' | 'plan') {
-  if (!assistantConfigured.value || assistantBusy.value) return
+  if (!assistantConfigured.value || assistantBusy.value) return false
   if (mode === 'analyze' && !references.value.length) {
     notifyError(new Error('请先上传或从素材库选择商品参考图'))
-    return
+    return false
   }
   if (mode === 'plan' && !form.productName.trim()) {
     notifyError(new Error('请先填写商品名称'))
-    return
+    return false
   }
   assistantBusy.value = mode
   try {
@@ -703,6 +784,9 @@ async function runAssistant(mode: 'analyze' | 'plan') {
     }
     if (mode === 'analyze') {
       referenceViews.value = suggestion.reference_views || []
+      referenceStates.value = suggestion.reference_states || []
+    } else if (suggestion.reference_states?.length) {
+      referenceStates.value = suggestion.reference_states
     }
     if (
       suggestion.title
@@ -718,16 +802,19 @@ async function runAssistant(mode: 'analyze' | 'plan') {
           return {
             ...slot,
             section,
-            size: section === 'detail' ? currentPlatformRule.value.detail_size : currentPlatformRule.value.hero_size,
+            size: slot.size || (section === 'detail' ? currentPlatformRule.value.detail_size : currentPlatformRule.value.hero_size),
             enabled: slot.enabled !== false,
             candidate_count: Math.max(1, Math.min(maxCandidateCount.value, Number(slot.candidate_count || 1))),
           }
         })
+        slotsManuallyEdited.value = false
       }
     }
     notifySuccess(mode === 'analyze' ? 'AI商品识别已完成' : 'AI套图策划已完成')
+    return true
   } catch (error) {
     notifyError(error)
+    return false
   } finally {
     assistantBusy.value = ''
   }
@@ -812,6 +899,7 @@ function applyProductArchive(archiveId: string) {
   form.usageStepsText = projectText(product.usage_steps)
   references.value = archive.references.map(referenceFromId)
   referenceViews.value = []
+  referenceStates.value = []
   notifySuccess(`已载入商品档案「${archive.name}」`)
 }
 
@@ -912,6 +1000,9 @@ async function reuseProjectConfiguration() {
     const style = project.style_lock || {}
     const params = project.params || {}
     form.title = project.title || ''
+    workflowMode.value = project.workflow?.mode === 'auto' && !assistantConfigured.value
+      ? 'batch'
+      : project.workflow?.mode || 'batch'
     form.platform = (catalog.value?.platforms || []).includes(project.platform) ? project.platform : '通用电商'
     form.category = project.category || ''
     const storedCopyLanguage = projectText(params.copy_language) || projectText(product.copy_language)
@@ -922,6 +1013,9 @@ async function reuseProjectConfiguration() {
       : 'auto'
     referenceViews.value = Array.isArray(params.reference_views)
       ? params.reference_views.map((item) => projectText(item)).filter(Boolean)
+      : []
+    referenceStates.value = Array.isArray(params.reference_states)
+      ? params.reference_states as EcomReferenceState[]
       : []
     const storedRenderMode = projectText(params.text_render_mode) || projectText(product.text_render_mode)
     form.textRenderMode = storedRenderMode === 'overlay' ? 'overlay' : 'ai'
@@ -969,7 +1063,9 @@ async function reuseProjectConfiguration() {
       enabled: true,
       use_reference: slot.use_reference !== false,
       copy: slot.copy && Object.keys(slot.copy).length ? { ...slot.copy } : undefined,
+      visual_plan: slot.visual_plan ? { ...slot.visual_plan } : undefined,
     }))
+    slotsManuallyEdited.value = true
     const referenceIds = Array.isArray(params.references)
       ? [...new Set(params.references.map((item) => String(item || '').trim()).filter(Boolean))]
       : []
@@ -1084,12 +1180,23 @@ async function confirmSubmitProject() {
   submitConfirmVisible.value = false
   submitting.value = true
   try {
+    const hasPlannedSlots = slots.value.some((slot) => slot.visual_plan?.origin === 'ai')
+    const needsActualPlanning = assistantConfigured.value
+      && !slotsManuallyEdited.value
+      && (!slots.value.length || !hasPlannedSlots)
+    if (needsActualPlanning) {
+      const planned = await runAssistant('plan')
+      if (!planned) return
+    }
     const project = await createEcommerceProject(projectPayload(), crypto.randomUUID())
     activeProjectId.value = project.id
     activeProject.value = project
     projects.value = [project, ...projects.value.filter((item) => item.id !== project.id)]
     usage.value = await getImageUsage()
-    notifySuccess(`电商套图已开始生成，共 ${project.slot_total} 个槽位`)
+    const mode = project.workflow?.mode || 'batch'
+    notifySuccess(mode === 'batch'
+      ? `电商套图已开始生成，共 ${project.slot_total} 个槽位`
+      : `${WORKFLOW_MODE_LABELS[mode]}已开始，共 ${project.slot_total} 张`)
   } catch (error) {
     notifyError(error)
   } finally {
@@ -1124,6 +1231,26 @@ async function controlProject(action: 'pause' | 'resume' | 'cancel') {
     notifySuccess(action === 'pause' ? '已暂停后续槽位' : action === 'resume' ? '已恢复生成' : '已取消剩余槽位')
   } catch (error) {
     notifyError(error)
+  }
+}
+
+async function decideProjectWorkflow(action: 'continue' | 'retry', useSuggestion = true) {
+  if (!activeProject.value || workflowActing.value) return
+  workflowActing.value = true
+  try {
+    activeProject.value = await decideEcommerceWorkflow(activeProject.value.id, {
+      action,
+      note: workflowNote.value.trim(),
+      use_suggestion: useSuggestion,
+    })
+    workflowNote.value = ''
+    const index = projects.value.findIndex((item) => item.id === activeProject.value?.id)
+    if (index >= 0 && activeProject.value) projects.value[index] = activeProject.value
+    notifySuccess(action === 'retry' ? '正在重新生成当前图片' : '已确认当前图片并继续')
+  } catch (error) {
+    notifyError(error)
+  } finally {
+    workflowActing.value = false
   }
 }
 
@@ -1457,11 +1584,19 @@ onBeforeUnmount(() => {
             <div v-for="(slot, index) in slots" :key="slot.slot_key" class="ecom-slot-row" :class="{ off: slot.enabled === false }">
               <el-checkbox v-model="slot.enabled" />
               <div><strong>{{ slot.title }}</strong><small>{{ SECTION_LABELS[slot.section] }} · {{ slot.template_name }} · {{ slot.size }}</small></div>
-              <el-select v-model="slot.variant" size="small" placeholder="默认风格">
+              <el-select v-model="slot.variant" size="small" placeholder="默认风格" @change="changeSlotVariant(slot)">
                 <el-option label="默认风格" value="" />
                 <el-option v-for="variant in variantsFor(slot.template_id)" :key="variant.key" :label="variant.description || variant.key" :value="variant.key" />
               </el-select>
-              <el-input-number v-model="slot.candidate_count" :min="1" :max="maxCandidateCount" size="small" controls-position="right" />
+              <el-input-number
+                :model-value="workflowMode === 'batch' ? slot.candidate_count : 1"
+                :min="1"
+                :max="maxCandidateCount"
+                :disabled="workflowMode !== 'batch'"
+                size="small"
+                controls-position="right"
+                @update:model-value="(value: number | undefined) => setSlotCandidateCount(slot, value)"
+              />
               <div class="ecom-slot-actions">
                 <el-button
                   link
@@ -1487,6 +1622,18 @@ onBeforeUnmount(() => {
               </el-select>
             </label>
           </div>
+          <div class="ecom-workflow-mode-row">
+            <span>执行方式</span>
+            <el-radio-group v-model="workflowMode" size="small">
+              <el-radio-button value="batch" title="按当前并发整组提交">整组批量</el-radio-button>
+              <el-radio-button value="step" title="每生成一张暂停，查看后再决定继续或重做">逐张确认</el-radio-button>
+              <el-radio-button
+                value="auto"
+                :disabled="!assistantConfigured"
+                :title="assistantConfigured ? '每生成一张自动审片并调整后续图片' : '请先在生图运维中配置电商策划模型'"
+              >自动迭代</el-radio-button>
+            </el-radio-group>
+          </div>
           <div v-if="references.length && !supportsReference" class="ecom-inline-warning">当前逻辑模型不支持商品参考图，本次会按文字描述生成。</div>
           <div v-if="angleWarnings.length" class="ecom-inline-warning">{{ angleWarnings[0] }}</div>
           <div v-if="unsupportedSlotSizes.length" class="ecom-inline-warning">当前模型不支持比例：{{ [...new Set(unsupportedSlotSizes.map((item) => item.size))].join('、') }}，请切换模型或移除对应槽位。</div>
@@ -1504,7 +1651,7 @@ onBeforeUnmount(() => {
 
       <section class="ecom-results">
         <div class="ecom-results-toolbar">
-          <div><strong>套图项目</strong><p v-if="activeProject">已完成 {{ activeProject.slot_completed }} / {{ activeProject.slot_total }} 个槽位 · {{ STATUS_LABELS[activeProject.status] || activeProject.status }}</p><p v-else>生成后按主图和详情页分组在这里查看</p></div>
+          <div><strong>套图项目</strong><p v-if="activeProject">{{ activeWorkflowStatusText }}</p><p v-else>生成后按主图和详情页分组在这里查看</p></div>
           <div class="ecom-results-actions">
             <el-select v-model="activeProjectId" placeholder="选择历史项目" style="width: 230px" @change="selectProject">
               <el-option v-for="item in projects" :key="item.id" :label="`${item.title} · ${STATUS_LABELS[item.status] || item.status}`" :value="item.id" />
@@ -1518,11 +1665,49 @@ onBeforeUnmount(() => {
             <div><strong>{{ activeProject.title }}</strong><span v-if="activeProject.last_error">{{ activeProject.last_error }}</span></div>
             <div>
               <el-button v-if="activeProject.status === 'running' && activeProject.batch_status === 'active'" size="small" @click="controlProject('pause')">暂停</el-button>
-              <el-button v-if="!['completed', 'cancelled'].includes(activeProject.status) && ['paused', 'failed'].includes(activeProject.batch_status || '')" size="small" type="primary" @click="controlProject('resume')">继续剩余</el-button>
-              <el-button v-if="!['completed', 'cancelled'].includes(activeProject.status) && ['active', 'paused', 'failed'].includes(activeProject.batch_status || '')" size="small" type="danger" plain @click="controlProject('cancel')">取消剩余</el-button>
+              <el-button v-if="activeIsAdaptive ? workflowCanResume : (!['completed', 'cancelled'].includes(activeProject.status) && ['paused', 'failed'].includes(activeProject.batch_status || ''))" size="small" type="primary" @click="controlProject('resume')">继续</el-button>
+              <el-button v-if="activeIsAdaptive ? workflowCanCancel : (!['completed', 'cancelled'].includes(activeProject.status) && ['active', 'paused', 'failed'].includes(activeProject.batch_status || ''))" size="small" type="danger" plain @click="controlProject('cancel')">取消{{ activeIsAdaptive ? '' : '剩余' }}</el-button>
               <el-button size="small" :icon="CopyDocument" :loading="reusingProject" @click="reuseProjectConfiguration">复制项目配置</el-button>
               <el-button size="small" :icon="Download" :disabled="!activeProject.slot_completed" @click="exportProject(true)">下载整套</el-button>
               <el-button size="small" type="danger" text :icon="Delete" @click="removeProject">删除项目</el-button>
+            </div>
+          </div>
+
+          <div
+            v-if="activeIsAdaptive && activeWorkflow && (activeWorkflow.state === 'awaiting_confirmation' || (activeWorkflow.state === 'failed' && activeWorkflow.current_slot_key))"
+            class="ecom-workflow-panel"
+          >
+            <div v-if="activeWorkflowReview" class="ecom-workflow-review">
+              <el-tag size="small" :type="activeWorkflowReview.decision === 'retry' ? 'warning' : 'success'">
+                {{ activeWorkflowReview.decision === 'retry' ? '建议重做' : '审片完成' }}
+              </el-tag>
+              <span>{{ activeWorkflowReview.summary }}</span>
+            </div>
+            <div class="ecom-workflow-actions">
+              <el-input
+                v-model="workflowNote"
+                maxlength="360"
+                clearable
+                :placeholder="activeWorkflow.state === 'failed' ? '可选：输入修正要求' : '可选：输入下一张调整要求'"
+                :disabled="workflowActing"
+              />
+              <el-button
+                v-if="activeWorkflow.state === 'awaiting_confirmation'"
+                type="primary"
+                :loading="workflowActing"
+                @click="decideProjectWorkflow('continue', true)"
+              >{{ workflowIsLastSlot ? '确认完成' : '继续下一张' }}</el-button>
+              <el-button
+                v-if="activeWorkflow.state === 'awaiting_confirmation' && activeWorkflowReview?.next_instruction && !workflowNote.trim()"
+                :disabled="workflowActing"
+                @click="decideProjectWorkflow('continue', false)"
+              >按原方案继续</el-button>
+              <el-button
+                type="warning"
+                plain
+                :loading="workflowActing"
+                @click="decideProjectWorkflow('retry', true)"
+              >{{ activeWorkflow.state === 'failed' ? '重试当前' : '重做当前' }}</el-button>
             </div>
           </div>
 
@@ -1578,7 +1763,7 @@ onBeforeUnmount(() => {
                         title="编辑输出"
                         @click="editSlotAsset(slot, selectedAsset(slot)!)"
                       />
-                      <el-button v-if="slot.job_id && !['queued', 'running'].includes(slot.status)" link type="primary" :icon="Refresh" :disabled="activeProject.status === 'running' && activeProject.batch_status === 'active'" @click="retrySlot(slot)">重做</el-button>
+                      <el-button v-if="!activeIsAdaptive && slot.job_id && !['queued', 'running'].includes(slot.status)" link type="primary" :icon="Refresh" :disabled="activeProject.status === 'running' && activeProject.batch_status === 'active'" @click="retrySlot(slot)">重做</el-button>
                     </div>
                   </footer>
                 </article>
@@ -1738,6 +1923,7 @@ onBeforeUnmount(() => {
               <el-button :icon="FolderAdd" :loading="savingDetailAsset" @click="saveDetailAssetToMaterials">保存素材</el-button>
               <el-button :icon="Download" @click="downloadAsset(detailAsset)">下载图片</el-button>
               <el-button
+                v-if="!activeIsAdaptive"
                 type="warning"
                 plain
                 :icon="Refresh"
@@ -1893,6 +2079,8 @@ onBeforeUnmount(() => {
 .ecom-slot-copy-dialog { display: grid; gap: 12px; }
 .ecom-slot-copy-hint { margin: 0; color: var(--text-muted); font-size: 12px; line-height: 1.7; }
 .ecom-inline-warning { padding: 8px 10px; color: #92400e; background: #fff7e6; border-radius: 7px; font-size: 11px; }
+.ecom-workflow-mode-row { display: flex; align-items: center; gap: 8px; color: var(--text-muted); font-size: 11px; }
+.ecom-workflow-mode-row > span { flex: 0 0 auto; }
 .ecom-submit-summary, .ecom-usage-line { display: flex; align-items: center; justify-content: space-between; color: var(--text-muted); font-size: 11px; }
 .ecom-submit-summary strong, .ecom-usage-line strong { color: var(--primary); }
 .ecom-submit-actions { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px; }
@@ -1904,6 +2092,10 @@ onBeforeUnmount(() => {
 .ecom-project-bar strong { color: var(--text-strong); font-size: 13px; }
 .ecom-project-bar span { overflow: hidden; color: var(--danger); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
 .ecom-project-bar > div:last-child { display: flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
+.ecom-workflow-panel { display: grid; gap: 7px; padding: 9px 14px; background: #f8fafc; border-bottom: 1px solid var(--border); }
+.ecom-workflow-review { display: flex; align-items: flex-start; gap: 7px; color: var(--text-regular); font-size: 11px; line-height: 1.55; }
+.ecom-workflow-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.ecom-workflow-actions .el-input { flex: 1 1 220px; min-width: 180px; }
 .ecom-project-scroll { min-height: 0; flex: 1; overflow-y: auto; padding: 12px 14px 20px; }
 .ecom-result-section + .ecom-result-section { margin-top: 18px; }
 .ecom-result-section-head { margin-bottom: 8px; }

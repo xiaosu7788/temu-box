@@ -1,6 +1,6 @@
 import pytest
 
-from app.database import ImageJobAttempt, ImageJobBatch, ImageJobOutput, SessionLocal, create_user
+from app.database import ImageAsset, ImageJobAttempt, ImageJobBatch, ImageJobOutput, SessionLocal, create_user
 from app.services import image_studio
 from app.services.auth import hash_password
 
@@ -70,25 +70,38 @@ def test_active_limit_and_batch_scheduling_work_without_daily_job_cap(monkeypatc
         image_studio.delete_channel(channel["id"])
 
 
-def test_result_storage_quota_is_checked_when_saving_outputs(monkeypatch):
+def test_result_storage_has_no_cumulative_user_quota(monkeypatch):
     user = create_user("image_storage_quota_user", hash_password("ImageStorageQuota12345"), status="approved")
     channel = image_studio.save_channel({"name": "存储额度 Fake 渠道", "provider": "fake", "model": "storage-quota-model", "priority": 0})
     monkeypatch.setattr(image_studio, "_spawn", lambda _job_id: None)
-    monkeypatch.setattr(image_studio, "IMAGE_MAX_STORAGE_BYTES_PER_USER", 1)
-    job_id = None
+    job_ids = []
     try:
-        job = image_studio.create_job(user["id"], {"prompt": "结果超出存储额度"})
-        job_id = job["id"]
-        image_studio._run_job(job_id)
-        result = image_studio.get_job(job_id, user["id"])
-        assert result["status"] == "failed"
-        assert result["error_code"] == "IMAGE_STORAGE_QUOTA"
-        assert result["outputs"][0]["status"] == "failed"
-        assert result["assets"] == []
+        first = image_studio.create_job(user["id"], {"prompt": "已有大量结果"})
+        job_ids.append(first["id"])
+        image_studio._run_job(first["id"])
+        first_result = image_studio.get_job(first["id"], user["id"])
+        assert first_result["status"] == "succeeded"
+        assert first_result["assets"]
+        with SessionLocal.begin() as session:
+            asset = session.get(ImageAsset, first_result["assets"][0]["id"])
+            asset.bytes = 300 * 1024 * 1024
+
+        current_usage = image_studio.usage(user["id"])
+        assert current_usage["storage_bytes"] >= 300 * 1024 * 1024
+        assert current_usage["storage_limit_bytes"] is None
+        assert image_studio.availability()["policy"]["max_storage_bytes"] is None
+
+        second = image_studio.create_job(user["id"], {"prompt": "继续保存结果"})
+        job_ids.append(second["id"])
+        image_studio._run_job(second["id"])
+        second_result = image_studio.get_job(second["id"], user["id"])
+        assert second_result["status"] == "succeeded"
+        assert second_result["assets"]
     finally:
-        if job_id:
+        for job_id in job_ids:
             image_studio.delete_job(job_id, user["id"])
-            with SessionLocal.begin() as session:
-                session.query(ImageJobOutput).filter(ImageJobOutput.job_id == job_id).delete(synchronize_session=False)
-                session.query(ImageJobAttempt).filter(ImageJobAttempt.job_id == job_id).delete(synchronize_session=False)
+        with SessionLocal.begin() as session:
+            if job_ids:
+                session.query(ImageJobOutput).filter(ImageJobOutput.job_id.in_(set(job_ids))).delete(synchronize_session=False)
+                session.query(ImageJobAttempt).filter(ImageJobAttempt.job_id.in_(set(job_ids))).delete(synchronize_session=False)
         image_studio.delete_channel(channel["id"])

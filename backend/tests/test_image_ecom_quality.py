@@ -344,3 +344,105 @@ def test_independent_identity_check_runs_alongside_template_quality(monkeypatch)
         _cleanup_quality_job(job_id, storage_key)
         image_studio.delete_channel(channel["id"])
         _restore_settings(previous)
+
+
+def test_quality_flags_similar_composition_across_project_slots():
+    previous = _without_vision_model()
+    shared_content = _png((240, 240, 240))
+    first_job_id, first_storage_key = _create_quality_job(shared_content)
+    second_job_id = ""
+    second_storage_key = ""
+    try:
+        with SessionLocal() as session:
+            first_job = session.get(ImageJob, first_job_id)
+            first_slot = session.query(ImageEcomSlot).filter(
+                ImageEcomSlot.job_id == first_job_id,
+            ).one()
+            owner_id = first_job.owner_id
+            project_id = first_slot.project_id
+        moment = image_studio.now()
+        second_job_id = uuid.uuid4().hex
+        second_slot_id = uuid.uuid4().hex
+        second_asset_id = uuid.uuid4().hex
+        second_storage_key = image_storage.put_bytes(
+            image_storage.object_key("results", "png"),
+            shared_content,
+            "image/png",
+        )
+        with SessionLocal.begin() as session:
+            session.add(ImageEcomSlot(
+                id=second_slot_id,
+                project_id=project_id,
+                owner_id=owner_id,
+                slot_key="hero-02",
+                section="hero",
+                order_index=1,
+                title="细节卖点",
+                template_id="detail-macro",
+                template_name="细节卖点",
+                template_version="1",
+                variant="",
+                size="1:1",
+                candidate_count=1,
+                use_reference=False,
+                compiled_prompt="Macro detail view.",
+                negative_prompt="",
+                render_json="{}",
+                job_id=second_job_id,
+                selected_asset_id=second_asset_id,
+                created_at=moment,
+                updated_at=moment,
+            ))
+            session.add(ImageJob(
+                id=second_job_id,
+                owner_id=owner_id,
+                prompt="第二个槽位",
+                params_json=json.dumps({
+                    "ecom_project_id": project_id,
+                    "ecom_slot_id": second_slot_id,
+                    "ecom_template_id": "detail-macro",
+                    "references": [],
+                }, ensure_ascii=False),
+                provider="fake",
+                model="qa-model",
+                requested_images=1,
+                status="succeeded",
+                started_at=moment,
+                finished_at=moment,
+                created_at=moment,
+                updated_at=moment,
+            ))
+            session.add(ImageAsset(
+                id=second_asset_id,
+                owner_id=owner_id,
+                job_id=second_job_id,
+                storage_key=second_storage_key,
+                mime="image/png",
+                bytes=len(shared_content),
+                width=1024,
+                height=1024,
+                sort_order=0,
+                created_at=moment,
+            ))
+        report = image_ecom_quality.run_job_now(second_job_id)
+        assert report is not None
+        assert report["status"] == "warning"
+        assert any(issue["code"] == "SET_COMPOSITION_SIMILAR" for issue in report["issues"])
+        assert image_ecom_quality._visual_hash_distance(shared_content, shared_content) == 0
+    finally:
+        if second_storage_key:
+            with SessionLocal.begin() as session:
+                second_job = session.get(ImageJob, second_job_id) if second_job_id else None
+                if second_job:
+                    for asset in session.query(ImageAsset).filter(ImageAsset.job_id == second_job.id).all():
+                        session.delete(asset)
+                    slot = session.query(ImageEcomSlot).filter(ImageEcomSlot.job_id == second_job.id).first()
+                    if slot:
+                        session.delete(slot)
+                    session.delete(second_job)
+            try:
+                image_storage.delete(second_storage_key)
+            except OSError:
+                pass
+        _cleanup_quality_job(first_job_id, first_storage_key)
+        _restore_settings(previous)

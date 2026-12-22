@@ -222,6 +222,38 @@ def _local_asset_report(
     return {"score": max(0, score), "issues": issues}
 
 
+def _dhash64(image: Image.Image, *, center: bool = False) -> int:
+    sample = image
+    if center:
+        width, height = sample.size
+        margin_x = int(width * 0.12)
+        margin_y = int(height * 0.12)
+        if width - margin_x * 2 >= 8 and height - margin_y * 2 >= 8:
+            sample = sample.crop((margin_x, margin_y, width - margin_x, height - margin_y))
+    gray = ImageOps.grayscale(sample).resize((9, 8), Image.Resampling.LANCZOS)
+    pixels = list(gray.getdata())
+    bits = 0
+    for row in range(8):
+        offset = row * 9
+        for column in range(8):
+            bits = (bits << 1) | int(pixels[offset + column] > pixels[offset + column + 1])
+    return bits
+
+
+def _visual_hash_distance(first: bytes, second: bytes) -> Optional[int]:
+    try:
+        with Image.open(io.BytesIO(first)) as left_source, Image.open(io.BytesIO(second)) as right_source:
+            left = ImageOps.exif_transpose(left_source).convert("RGB")
+            right = ImageOps.exif_transpose(right_source).convert("RGB")
+            distances = [
+                bin(_dhash64(left) ^ _dhash64(right)).count("1"),
+                bin(_dhash64(left, center=True) ^ _dhash64(right, center=True)).count("1"),
+            ]
+            return min(distances)
+    except Exception:  # noqa: BLE001 - 损坏的候选图交由对应任务自己的质检报告
+        return None
+
+
 def _vision_channel_payload(channel) -> Optional[dict]:
     if channel is None or channel.provider == "fake":
         return None
@@ -304,6 +336,8 @@ def _vision_asset_report(
         "product": project.get("product"),
         "style_lock": project.get("style_lock"),
         "shot_plan": project.get("shot_plan"),
+        "visual_plan": slot.get("visual_plan"),
+        "reference_states": project.get("reference_states"),
         "compiled_prompt": image_studio._safe_text(slot.get("compiled_prompt"), 3500),
         "copy_language": project.get("copy_language"),
         "text_render_mode": project.get("text_render_mode"),
@@ -330,6 +364,7 @@ def _vision_asset_report(
             "2. 是否存在畸形、缺失关键部件、重复错误产品或商品被裁切；"
             "3. 图片文字是否符合目标语言、是否清晰可读、是否有乱码或虚构认证/数据，任何 CTA、Shop Now、立即购买按钮都算错误；"
             "4. 是否符合给定视觉风格、镜头与构图要求。商品与参考图是否同一 SKU 由独立身份检测处理，本项不要重复判断。"
+            "5. 是否遵守该槽位的 visual_plan；参考图含多种产品形态时，成图不得意外带入未选中的其他形态或多辆车/多件商品并排。"
             f"本次生成要求：{json.dumps(expected, ensure_ascii=False)}"
         ),
     })
@@ -403,6 +438,16 @@ def _identity_asset_report(
     reference_urls = image_ecom._vision_content_urls(reference_images)
     generated_urls = image_ecom._vision_content_urls([generated_image])
     slot_label = slot.get("title") or slot.get("slot_key")
+    visual_plan = slot.get("visual_plan") if isinstance(slot.get("visual_plan"), dict) else {}
+    state_label = (
+        image_studio._safe_text(visual_plan.get("subject_state_label"), 80)
+        or image_studio._safe_text(visual_plan.get("subject_state"), 80)
+    )
+    state_rule = (
+        f"本槽位指定的商品形态是「{state_label}」，当前成图只应展示这个形态。"
+        if state_label and state_label not in {"primary", "main"}
+        else ""
+    )
     schema = (
         '{"verdict":"same|different|uncertain","confidence":0,'
         '"summary":"","differences":[""]}'
@@ -414,6 +459,9 @@ def _identity_asset_report(
             f"返回结构：{schema}。confidence 为 0–100。"
             "比较时只判断是否为同一商品/SKU：核对轮廓、结构、关键部件、材质、颜色和比例。"
             "忽略拍摄角度、背景、光线、构图、滤镜和文字排版差异。"
+            "参考图可能同时展示多个商品形态或配置；只要成图与其中一个与槽位状态对应的形态一致即可，"
+            "不要求复刻参考图中的全部对象，也不得因少画其他形态判为不一致。"
+            f"{state_rule}"
             "只有证据充分时才给出 same 或 different；看不清或被遮挡时返回 uncertain。"
         ),
     }]
@@ -537,8 +585,29 @@ def evaluate_job(job_id: str) -> Optional[dict]:
             ImageAsset.owner_id == job.owner_id,
             ImageAsset.deleted_at.is_(None),
         ).order_by(ImageAsset.sort_order)).all()
+        peer_assets = []
+        for peer_slot in session.scalars(select(ImageEcomSlot).where(
+            ImageEcomSlot.project_id == project.id,
+            ImageEcomSlot.id != slot.id,
+            ImageEcomSlot.job_id.is_not(None),
+        )).all():
+            peer_asset = session.get(ImageAsset, peer_slot.selected_asset_id) if peer_slot.selected_asset_id else None
+            if peer_asset is None:
+                peer_asset = session.scalar(select(ImageAsset).where(
+                    ImageAsset.job_id == peer_slot.job_id,
+                    ImageAsset.owner_id == job.owner_id,
+                    ImageAsset.deleted_at.is_(None),
+                ).order_by(ImageAsset.sort_order).limit(1))
+            if peer_asset is not None:
+                peer_assets.append({
+                    "asset_id": peer_asset.id,
+                    "slot_key": peer_slot.slot_key,
+                    "title": peer_slot.title,
+                })
         owner_id = job.owner_id
         references = list(params.get("references") or [])[:image_studio.IMAGE_REFERENCE_MAX]
+        render_state = image_studio._json(slot.render_json, {})
+        visual_plan = render_state.get("visual_plan") if isinstance(render_state, dict) else {}
         slot_snapshot = {
             "slot_key": slot.slot_key,
             "title": slot.title,
@@ -547,6 +616,7 @@ def evaluate_job(job_id: str) -> Optional[dict]:
             "variant": slot.variant,
             "size": slot.size,
             "compiled_prompt": slot.compiled_prompt,
+            "visual_plan": visual_plan if isinstance(visual_plan, dict) else {},
         }
         style_lock = image_studio._json(project.style_lock_json, {})
         product = image_studio._json(project.product_json, {})
@@ -559,6 +629,7 @@ def evaluate_job(job_id: str) -> Optional[dict]:
             "style_lock": style_lock,
             "copy_language": project_params.get("copy_language") or product.get("copy_language"),
             "text_render_mode": project_params.get("text_render_mode") or product.get("text_render_mode"),
+            "reference_states": project_params.get("reference_states") or [],
             "shot_plan": {
                 "category": (
                     shot_sequence.get("categories", [])[order_index]
@@ -588,6 +659,21 @@ def evaluate_job(job_id: str) -> Optional[dict]:
             reference_images.append(image_studio._load_image_upload(owner_id, reference))
         except image_studio.ImageStudioError:
             continue
+    peer_images = []
+    for peer in peer_assets:
+        peer_item = image_studio.get_asset(peer["asset_id"], owner_id)
+        if not peer_item:
+            continue
+        try:
+            peer_content = image_studio.read_asset_bytes(peer_item)
+        except Exception:  # noqa: BLE001 - 其他槽位临时不可读时不阻断本槽位质检
+            continue
+        if peer_content:
+            peer_images.append({
+                "slot_key": peer["slot_key"],
+                "title": peer["title"],
+                "content": peer_content,
+            })
 
     reports = []
     vision_disabled_reason = ""
@@ -603,6 +689,21 @@ def evaluate_job(job_id: str) -> Optional[dict]:
             slot_key=slot_snapshot["slot_key"],
             compiled_prompt=slot_snapshot["compiled_prompt"],
         )
+        closest = None
+        for peer in peer_images:
+            distance = _visual_hash_distance(content, peer["content"])
+            if distance is None or distance > 6:
+                continue
+            if closest is None or distance < closest[0]:
+                closest = (distance, peer)
+        if closest is not None:
+            distance, peer = closest
+            local["issues"].append({
+                "code": "SET_COMPOSITION_SIMILAR",
+                "severity": "warning",
+                "message": f"与「{peer['title']}」的主体构图高度相似，建议调整姿态或镜头",
+            })
+            local["score"] = max(0, int(local.get("score", 100)) - 12)
         identity = None
         vision = None
         if reference_images:
@@ -715,6 +816,18 @@ def store_report(job_id: str, report: dict) -> None:
         render_spec["qa"] = report
         slot.render_json = json.dumps(render_spec, ensure_ascii=False)
         slot.updated_at = image_studio.now()
+    try:
+        from app.services import image_ecom
+
+        image_ecom.handle_adaptive_job_review(job_id)
+    except Exception as exc:  # noqa: BLE001 - 流程推进失败不能覆盖已落库的质检结果
+        logger.warning("电商逐张流程推进失败：%s (%s)", job_id, type(exc).__name__)
+        try:
+            from app.services import image_ecom
+
+            image_ecom.handle_adaptive_job_failed(job_id, "自动审片异常，请重试当前图片。")
+        except Exception as fallback_exc:  # noqa: BLE001 - 兜底失败仍保留原质检结果
+            logger.warning("电商逐张流程异常兜底失败：%s (%s)", job_id, type(fallback_exc).__name__)
 
 
 def run_job_now(job_id: str) -> Optional[dict]:

@@ -213,7 +213,7 @@ export interface ImageUsage {
   active_jobs: number
   active_limit: number
   storage_bytes: number
-  storage_limit_bytes: number
+  storage_limit_bytes: number | null
   points_balance: number
   points_enabled: boolean
 }
@@ -413,6 +413,32 @@ export interface EcomSlotCopy {
   labels?: string[]
 }
 
+export interface EcomReferenceState {
+  key: string
+  label: string
+  description: string
+  reference_indexes: number[]
+}
+
+export interface EcomVisualPlan {
+  subject_state?: string
+  subject_state_label?: string
+  instances?: number
+  scene?: string
+  pose?: string
+  camera_angle?: string
+  framing?: string
+  composition?: string
+  background?: string
+  background_hex?: string
+  lighting?: string
+  props?: string
+  focus?: string
+  copy_space?: string
+  reference_indexes?: number[]
+  origin?: 'template' | 'ai'
+}
+
 export interface EcomPackageSlot {
   slot_key: string
   section: 'hero' | 'detail' | 'marketing'
@@ -424,7 +450,10 @@ export interface EcomPackageSlot {
   candidate_count: number
   enabled?: boolean
   use_reference?: boolean
+  purpose?: string
   copy?: EcomSlotCopy
+  visual_plan?: EcomVisualPlan
+  reference_ids?: string[]
 }
 
 export interface EcomPackage {
@@ -580,6 +609,7 @@ export interface EcomAssistSuggestion {
   conversion_driver_source?: 'manual' | 'auto' | 'analyze'
   conversion_driver_reason?: string
   reference_views?: string[]
+  reference_states?: EcomReferenceState[]
   package_key?: string
   title?: string
   slots?: EcomPackageSlot[]
@@ -814,6 +844,48 @@ export interface EcomProjectSlot extends EcomPackageSlot {
   error_message: string | null
 }
 
+export type EcomWorkflowMode = 'batch' | 'step' | 'auto'
+export type EcomWorkflowState =
+  | 'running'
+  | 'ready'
+  | 'generating'
+  | 'reviewing'
+  | 'awaiting_confirmation'
+  | 'paused'
+  | 'failed'
+  | 'completed'
+  | 'cancelled'
+
+export interface EcomWorkflowReview {
+  decision: 'accept' | 'retry'
+  summary: string
+  issues: string[]
+  retry_instruction: string
+  next_instruction: string
+  next_slot_key?: string
+  source: 'ai' | 'rules' | 'system'
+  reviewed_at: string
+  applied_next?: boolean
+  auto_action?: string
+}
+
+export interface EcomWorkflow {
+  mode: EcomWorkflowMode
+  state: EcomWorkflowState
+  current_order_index?: number | null
+  current_slot_key?: string
+  current_job_id?: string | null
+  last_job_id?: string | null
+  max_retries?: number
+  retry_counts?: Record<string, number>
+  review?: EcomWorkflowReview | null
+  last_review?: EcomWorkflowReview | null
+  pending_action?: { type: 'next' | 'retry_current'; slot_key?: string; slot_id?: string } | null
+  pause_requested?: boolean
+  history?: Array<Record<string, unknown>>
+  updated_at?: string
+}
+
 export interface EcomProject {
   id: string
   owner_id: number
@@ -826,6 +898,7 @@ export interface EcomProject {
   style_lock_hash: string
   package_key: string
   params: Record<string, unknown>
+  workflow: EcomWorkflow
   status: string
   batch_id: string | null
   batch_status: string | null
@@ -896,8 +969,9 @@ export async function previewEcommerceProject(payload: Record<string, unknown>) 
     plan: {
       title: string
       conversion_driver: 'visual' | 'pain' | 'emotion'
+      reference_states?: EcomReferenceState[]
       shot_sequence: { categories: string[]; framing: string[]; warnings?: string[] }
-      slots: Array<EcomProjectSlot & { order_index: number; planning?: { category?: string; framing?: string } }>
+      slots: Array<EcomProjectSlot & { order_index: number; planning?: { category?: string; framing?: string }; visual_plan?: EcomVisualPlan }>
     }
   }>('/image/ecom/plan/preview', payload)
   return data.plan
@@ -945,6 +1019,14 @@ export async function selectEcommerceSlotAsset(projectId: string, slotId: string
 
 export async function controlEcommerceProject(projectId: string, action: 'pause' | 'resume' | 'cancel') {
   const { data } = await http.post<{ project: EcomProject }>(`/image/ecom/projects/${encodeURIComponent(projectId)}/control`, { action })
+  return data.project
+}
+
+export async function decideEcommerceWorkflow(
+  projectId: string,
+  payload: { action: 'continue' | 'retry'; note?: string; use_suggestion?: boolean },
+) {
+  const { data } = await http.post<{ project: EcomProject }>(`/image/ecom/projects/${encodeURIComponent(projectId)}/workflow/decision`, payload)
   return data.project
 }
 
