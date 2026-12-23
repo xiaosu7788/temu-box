@@ -306,12 +306,62 @@ def _sanitize_vision_report(value: object) -> Optional[dict]:
             "severity": "error",
             "message": summary or "视觉质检未通过",
         })
+    metrics: dict[str, int] = {}
+    raw_metrics = value.get("metrics") if isinstance(value.get("metrics"), dict) else {}
+    for key in ("subject_ratio_pct", "whitespace_pct"):
+        raw_metric = raw_metrics.get(key)
+        if raw_metric in (None, ""):
+            continue
+        try:
+            metrics[key] = max(0, min(100, int(round(float(raw_metric)))))
+        except (TypeError, ValueError):
+            continue
     return {
         "passed": passed,
         "score": score,
         "summary": summary or ("视觉质检通过" if passed else "视觉质检发现问题"),
         "issues": issues,
+        "metrics": metrics,
     }
+
+
+def _apply_composition_metrics(report: dict, visual_plan: object) -> None:
+    if not isinstance(report, dict) or not isinstance(visual_plan, dict):
+        return
+    metrics = report.get("metrics") if isinstance(report.get("metrics"), dict) else {}
+    target_subject = visual_plan.get("subject_ratio_pct")
+    observed_subject = metrics.get("subject_ratio_pct")
+    issues = report.get("issues")
+    if not isinstance(issues, list):
+        issues = []
+        report["issues"] = issues
+    existing_codes = {str(item.get("code") or "").upper() for item in issues if isinstance(item, dict)}
+    if (
+        isinstance(target_subject, (int, float))
+        and isinstance(observed_subject, (int, float))
+        and abs(int(observed_subject) - int(target_subject)) > 12
+        and "COMPOSITION_SUBJECT_RATIO" not in existing_codes
+    ):
+        issues.append({
+            "code": "COMPOSITION_SUBJECT_RATIO",
+            "severity": "warning",
+            "message": f"成图商品占比约 {int(observed_subject)}%，偏离本槽位目标 {int(target_subject)}%",
+        })
+        report["score"] = min(int(report.get("score", 100)), 78)
+    target_whitespace = visual_plan.get("whitespace_pct")
+    observed_whitespace = metrics.get("whitespace_pct")
+    if (
+        isinstance(target_whitespace, (int, float))
+        and isinstance(observed_whitespace, (int, float))
+        and int(observed_whitespace) + 8 < int(target_whitespace)
+        and "COMPOSITION_WHITESPACE_LOW" not in existing_codes
+    ):
+        issues.append({
+            "code": "COMPOSITION_WHITESPACE_LOW",
+            "severity": "warning",
+            "message": f"成图留白约 {int(observed_whitespace)}%，低于本槽位目标 {int(target_whitespace)}%",
+        })
+        report["score"] = min(int(report.get("score", 100)), 78)
 
 
 def _vision_asset_report(
@@ -344,6 +394,7 @@ def _vision_asset_report(
     }
     issues_schema = (
         '{"passed":true,"score":0,"summary":"",'
+        '"metrics":{"subject_ratio_pct":0,"whitespace_pct":0},'
         '"issues":[{"code":"","severity":"warning|error","message":""}]}'
     )
     content = [
@@ -365,6 +416,8 @@ def _vision_asset_report(
             "3. 图片文字是否符合目标语言、是否清晰可读、是否有乱码或虚构认证/数据，任何 CTA、Shop Now、立即购买按钮都算错误；"
             "4. 是否符合给定视觉风格、镜头与构图要求。商品与参考图是否同一 SKU 由独立身份检测处理，本项不要重复判断。"
             "5. 是否遵守该槽位的 visual_plan；参考图含多种产品形态时，成图不得意外带入未选中的其他形态或多辆车/多件商品并排。"
+            "6. 请目测估计商品主体占画面面积的比例 subject_ratio_pct，以及未被主体、文字或道具占据的干净留白比例 "
+            "whitespace_pct，并填在 metrics 中。无法可靠估计时填 null，不要猜测。"
             f"本次生成要求：{json.dumps(expected, ensure_ascii=False)}"
         ),
     })
@@ -388,6 +441,7 @@ def _vision_asset_report(
             "视觉质检响应格式无效。",
             "IMAGE_ECOM_QA_INVALID_RESPONSE",
         )
+    _apply_composition_metrics(report, slot.get("visual_plan"))
     return report
 
 
@@ -556,6 +610,7 @@ def _combine_asset_report(
         "summary": summary,
         "issues": deduped[:10],
         "identity": identity,
+        "metrics": vision.get("metrics") if isinstance(vision, dict) else {},
     }
 
 
@@ -788,6 +843,15 @@ def evaluate_job(job_id: str) -> Optional[dict]:
         "summary": worst["summary"],
         "issues": issues,
         "assets": reports,
+        "metrics": [
+            {
+                "asset_id": item["asset_id"],
+                "request_index": item["request_index"],
+                **(item.get("metrics") or {}),
+            }
+            for item in reports
+            if item.get("metrics")
+        ],
         "identity_status": identity_status,
         "vision_note": (
             "视觉模型不可用，已完成本地规则检查"

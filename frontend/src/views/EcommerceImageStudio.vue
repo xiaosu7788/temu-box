@@ -33,7 +33,7 @@ import {
   uploadImageReference,
   uploadImageBrandAsset,
 } from '../api'
-import type { EcomAssistSuggestion, EcomAssistTask, EcomCatalog, EcomLibraries, EcomPackageSlot, EcomPlatformRule, EcomProject, EcomProjectSlot, EcomReferenceState, EcomSlotCopy, EcomTemplate, EcomWorkflowMode, EcomWorkflowReview, ImageBrandAsset, ImageJobAsset, ImageMaterial, ImageUsage } from '../api'
+import type { EcomAssistSuggestion, EcomAssistTask, EcomCatalog, EcomLibraries, EcomMissingInfo, EcomPackageSlot, EcomPlatformRule, EcomProject, EcomProjectSlot, EcomReferenceState, EcomSlotCopy, EcomTemplate, EcomWorkflowMode, EcomWorkflowReview, ImageBrandAsset, ImageJobAsset, ImageMaterial, ImageUsage } from '../api'
 import { confirmAction, notifyError, notifySuccess, notifyWarning } from '../feedback'
 
 const DEFAULT_STYLE = {
@@ -91,6 +91,9 @@ const loading = ref(true)
 const submitting = ref(false)
 const previewing = ref(false)
 const assistantBusy = ref<'' | 'analyze' | 'plan'>('')
+const missingInfoDialogVisible = ref(false)
+const missingInfoFields = ref<EcomMissingInfo[]>([])
+const missingInfoKeys = computed(() => new Set(missingInfoFields.value.map((item) => item.field)))
 const slotsManuallyEdited = ref(false)
 const workflowMode = ref<EcomWorkflowMode>('batch')
 const workflowNote = ref('')
@@ -810,6 +813,8 @@ async function runAssistant(mode: 'analyze' | 'plan') {
         slotsManuallyEdited.value = false
       }
     }
+    missingInfoFields.value = suggestion.missing_info || []
+    missingInfoDialogVisible.value = missingInfoFields.value.length > 0
     notifySuccess(mode === 'analyze' ? 'AI商品识别已完成' : 'AI套图策划已完成')
     return true
   } catch (error) {
@@ -1795,6 +1800,24 @@ onBeforeUnmount(() => {
       </div>
     </el-dialog>
 
+    <el-dialog
+      v-model="missingInfoDialogVisible"
+      title="补充商品信息"
+      width="min(560px, 94vw)"
+      append-to-body
+    >
+      <div class="ecom-missing-info">
+        <label v-if="missingInfoKeys.has('category')">商品类目<el-input v-model="form.category" maxlength="80" placeholder="例如：母婴出行" /></label>
+        <label v-if="missingInfoKeys.has('material')">材质与表面<el-input v-model="form.material" maxlength="500" placeholder="例如：磨砂铝合金、织物" /></label>
+        <label v-if="missingInfoKeys.has('dimensions')">尺寸规格<el-input v-model="form.dimensions" maxlength="500" placeholder="例如：高 110cm，宽 58cm" /></label>
+        <label v-if="missingInfoKeys.has('selling_points')">核心卖点<el-input v-model="form.sellingPointsText" type="textarea" :rows="3" placeholder="每行一条" /></label>
+        <label v-if="missingInfoKeys.has('usage_steps')">使用步骤<el-input v-model="form.usageStepsText" type="textarea" :rows="3" placeholder="每行一步" /></label>
+      </div>
+      <template #footer>
+        <el-button type="primary" @click="missingInfoDialogVisible = false">完成</el-button>
+      </template>
+    </el-dialog>
+
     <el-dialog v-model="materialDialogVisible" title="从素材库选择商品参考图" width="min(920px, 94vw)">
       <div v-loading="materialLoading" class="ecom-material-grid">
         <button v-for="item in materialItems" :key="item.id" type="button" :class="{ selected: selectedMaterialIds.has(item.id) }" @click="toggleMaterial(item.id)">
@@ -2153,6 +2176,8 @@ onBeforeUnmount(() => {
 .ecom-material-grid > button span { position: absolute; right: 0; bottom: 0; left: 0; overflow: hidden; padding: 18px 6px 5px; color: #fff; background: linear-gradient(transparent, rgba(0,0,0,.7)); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
 .ecom-material-grid > button i { position: absolute; top: 6px; right: 6px; display: grid; width: 22px; height: 22px; place-items: center; color: #fff; background: var(--primary); border-radius: 50%; font-size: 12px; font-style: normal; }
 .ecom-material-count { margin-right: auto; color: var(--text-muted); font-size: 12px; }
+.ecom-missing-info { display: grid; gap: 12px; }
+.ecom-missing-info label { display: grid; gap: 6px; font-size: 13px; }
 .ecom-prompt-preview { max-height: 68vh; display: grid; gap: 10px; overflow-y: auto; }
 .ecom-prompt-preview article { padding: 12px; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 9px; }
 .ecom-prompt-preview header { display: flex; justify-content: space-between; gap: 10px; margin-bottom: 8px; }

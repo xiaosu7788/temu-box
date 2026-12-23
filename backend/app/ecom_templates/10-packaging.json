@@ -6,8 +6,10 @@
   "prompt_template": {
     "type": "packaging design showcase photography",
     "subject": "{product_description}",
-    "packaging_set": "the exact product placed beside its own custom-fit packaging box or gift box, with a matching insert, clean simple wrapping and a restrained ribbon when appropriate; the packaging must clearly belong to this product and match its dimensions and design",
+    "display": "the exact product placed beside its own custom-fit packaging box or gift box, with a matching insert, clean simple wrapping and a restrained ribbon when appropriate; the packaging must clearly belong to this product and match its dimensions and design",
     "composition": "product and packaging presented together as one coherent set, product occupies 40% of the frame, 3/4 product view, packaging clearly visible beside it, generous whitespace, no product macro crop",
+    "surface": "clean matte tabletop beneath the product and packaging set, matched to the neutral background, with soft natural contact shadows",
+    "decorative": "{decorative_elements}",
     "background": "clean light neutral #F7F4EF studio sweep, soft natural contact shadow",
     "lighting": "soft diffused studio lighting, neutral-warm, no harsh reflections",
     "quality": "photorealistic packaging product photography"
@@ -19,19 +21,19 @@
     "minimal-eco": {
       "description": "极简环保包装",
       "overrides": {
-        "packaging_set": "the exact product beside its own clean kraft paper box with a fitted paper insert, simple twine ribbon and restrained minimal presentation; packaging clearly belongs to this product"
+        "display": "the exact product beside its own clean kraft paper box with a fitted paper insert, simple twine ribbon and restrained minimal presentation; packaging clearly belongs to this product"
       }
     },
     "luxury-gift": {
       "description": "高端礼盒",
       "overrides": {
-        "packaging_set": "the exact product beside an elegant rigid gift box with a fitted insert and restrained satin ribbon; premium presentation with no unrelated luxury props"
+        "display": "the exact product beside an elegant rigid gift box with a fitted insert and restrained satin ribbon; premium presentation with no unrelated luxury props"
       }
     },
     "unboxing": {
       "description": "开箱展示",
       "overrides": {
-        "packaging_set": "the opened packaging box with the exact product nestled inside a fitted insert, lid and clean tissue placed beside it, clear unboxing presentation"
+        "display": "the opened packaging box with the exact product nestled inside a fitted insert, lid and clean tissue placed beside it, clear unboxing presentation"
       }
     }
   },

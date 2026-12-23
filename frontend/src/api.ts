@@ -435,6 +435,10 @@ export interface EcomVisualPlan {
   props?: string
   focus?: string
   copy_space?: string
+  subject_ratio_pct?: number
+  whitespace_pct?: number
+  headline_pt?: number
+  label_pt?: number
   reference_indexes?: number[]
   origin?: 'template' | 'ai'
 }
@@ -613,6 +617,12 @@ export interface EcomAssistSuggestion {
   package_key?: string
   title?: string
   slots?: EcomPackageSlot[]
+  missing_info?: EcomMissingInfo[]
+}
+
+export interface EcomMissingInfo {
+  field: 'category' | 'material' | 'dimensions' | 'selling_points' | 'usage_steps'
+  label: string
 }
 
 export interface EcomAssistTask {
@@ -862,6 +872,8 @@ export interface EcomWorkflowReview {
   issues: string[]
   retry_instruction: string
   next_instruction: string
+  retry_plan?: Record<string, unknown>
+  next_plan?: Record<string, unknown>
   next_slot_key?: string
   source: 'ai' | 'rules' | 'system'
   reviewed_at: string

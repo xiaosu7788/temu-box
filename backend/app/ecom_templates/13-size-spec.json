@@ -1,15 +1,17 @@
 {
   "id": "size-spec",
   "name": "尺寸规格图",
-  "keywords": ["尺寸", "规格", "尺寸图", "规格图", "dimension", "size chart", "产品规格", "尺码"],
-  "trigger_phrases": ["尺寸图", "规格图", "尺寸标注", "产品规格", "dimension chart", "size spec"],
+  "keywords": ["尺寸", "规格", "尺寸图", "规格图", "使用步骤", "使用步骤图", "dimension", "size chart", "产品规格", "尺码"],
+  "trigger_phrases": ["尺寸图", "规格图", "尺寸标注", "产品规格", "使用步骤图", "dimension chart", "size spec"],
   "prompt_template": {
     "type": "product dimension and specification infographic",
     "subject": "{product_description}",
     "view": "clean front or side orthographic-style product view, full product visible and centered, product occupies 38% of the frame",
     "measurement_layout": "thin dimension lines with clear arrowheads and extension ticks marking the height, width and depth positions around the product; keep a calm bottom 20% reserved for fixed measurement and specification labels",
     "dimensions": "{size_annotations}",
-    "specs": "{feature_list}",
+    "steps": "{usage_steps}",
+    "extras": "{feature_list}",
+    "style": "clean professional e-commerce layout with restrained typography and a clear visual hierarchy",
     "background": "clean light neutral #F7F4EF studio background",
     "quality": "professional e-commerce technical infographic photography"
   },
@@ -20,14 +22,23 @@
     "technical": {
       "description": "技术规格风格",
       "overrides": {
-        "measurement_layout": "precise thin technical dimension lines, arrowheads and extension ticks marking height, width and depth; clean aligned spec grid in the bottom 20%"
+        "measurement_layout": "precise thin technical dimension lines, arrowheads and extension ticks marking height, width and depth; clean aligned spec grid in the bottom 20%",
+        "style": "precise technical infographic layout with disciplined alignment and compact readable labels"
       }
     },
     "premium-editorial": {
       "description": "高端简洁规格",
       "overrides": {
         "background": "soft warm off-white editorial studio background",
-        "measurement_layout": "elegant thin dimension lines with arrowheads and minimal ticks around the product, restrained bottom 20% for measurement labels"
+        "measurement_layout": "elegant thin dimension lines with arrowheads and minimal ticks around the product, restrained bottom 20% for measurement labels",
+        "style": "premium editorial layout with generous spacing and refined typographic hierarchy"
+      }
+    },
+    "ritual-guide": {
+      "description": "使用步骤指南",
+      "overrides": {
+        "steps_layout": "restrained numbered usage guide with small functional illustrations; show only the supplied steps and never invent instructions",
+        "style": "clean instructional layout that gives dimensions and usage steps equal visual clarity"
       }
     }
   },
@@ -38,7 +49,7 @@
     "fashion": "garment length, bust/waist measurements and fabric composition"
   },
   "examples": [
-    "Size and specification infographic on #F7F4EF. Center the exact product in a clean side view, product occupies 40%, thin dimension lines with arrowheads marking confirmed height and width, clean bottom spec labels for confirmed weight and material",
+    "Size, specification and usage guide infographic on #F7F4EF. Center the exact product in a clean side view, product occupies 40%, thin dimension lines with arrowheads marking confirmed height and width, clean bottom spec labels for confirmed weight and material, numbered supplied usage steps without invented instructions",
     "Product dimension chart. Exact product centered in clean front/side view, precise measurement lines and ticks, fixed bottom row for confirmed specifications and measurements, generous whitespace"
   ],
   "anti_ai_tips": "Only show confirmed measurement values. Never invent dimensions, weight, material grades or certifications.",

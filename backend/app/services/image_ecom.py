@@ -1589,6 +1589,104 @@ _VISUAL_PLAN_TEXT_LIMITS = {
     "copy_space": 160,
     "director_note": 360,
 }
+_VISUAL_PLAN_NUMERIC_LIMITS = {
+    "subject_ratio_pct": (20, 65),
+    "whitespace_pct": (20, 60),
+    "headline_pt": (24, 48),
+    "label_pt": (10, 18),
+}
+_DIRECTOR_VISUAL_TEXT_FIELDS = {
+    "scene": 220,
+    "pose": 220,
+    "composition": 260,
+    "background": 180,
+    "lighting": 180,
+    "props": 140,
+    "focus": 180,
+    "copy_space": 160,
+}
+_SLOT_COMPOSITION_TARGETS = {
+    "hero-01": {"subject_ratio_pct": 38, "whitespace_pct": 45, "headline_pt": 32, "label_pt": 14},
+    "hero-02": {"subject_ratio_pct": 30, "whitespace_pct": 45, "headline_pt": 30, "label_pt": 13},
+    "hero-03": {"subject_ratio_pct": 24, "whitespace_pct": 50, "headline_pt": 32, "label_pt": 14},
+    "hero-04": {"subject_ratio_pct": 40, "whitespace_pct": 45, "headline_pt": 30, "label_pt": 13},
+    "hero-05": {"subject_ratio_pct": 38, "whitespace_pct": 45, "headline_pt": 38, "label_pt": 15},
+    "detail-01": {"subject_ratio_pct": 35, "whitespace_pct": 45, "headline_pt": 32, "label_pt": 14},
+    "detail-02": {"subject_ratio_pct": 30, "whitespace_pct": 45, "headline_pt": 30, "label_pt": 13},
+    "detail-03": {"subject_ratio_pct": 40, "whitespace_pct": 40, "headline_pt": 32, "label_pt": 14},
+    "detail-04": {"subject_ratio_pct": 35, "whitespace_pct": 45, "headline_pt": 32, "label_pt": 14},
+    "detail-05": {"subject_ratio_pct": 30, "whitespace_pct": 45, "headline_pt": 32, "label_pt": 14},
+    "detail-06": {"subject_ratio_pct": 60, "whitespace_pct": 25, "headline_pt": 32, "label_pt": 13},
+    "detail-07": {"subject_ratio_pct": 40, "whitespace_pct": 40, "headline_pt": 32, "label_pt": 14},
+    "detail-08": {"subject_ratio_pct": 32, "whitespace_pct": 45, "headline_pt": 38, "label_pt": 15},
+}
+_TEMPLATE_COMPOSITION_TARGETS = {
+    "hero-image": (38, 45, 32, 14),
+    "lifestyle-scene": (24, 50, 32, 14),
+    "flat-lay": (55, 25, 30, 13),
+    "detail-macro": (50, 35, 30, 13),
+    "poster-banner": (38, 45, 38, 15),
+    "social-media": (35, 42, 32, 14),
+    "ugc-style": (35, 40, 28, 13),
+    "model-showcase": (35, 42, 32, 14),
+    "before-after": (40, 45, 30, 13),
+    "packaging": (45, 35, 32, 14),
+    "infographic": (35, 45, 32, 14),
+    "creative-concept": (38, 42, 34, 14),
+    "size-spec": (38, 38, 30, 13),
+    "multi-product": (60, 25, 32, 13),
+    "livestream": (35, 35, 30, 13),
+    "try-on-virtual": (35, 40, 30, 13),
+    "exploded-view": (55, 25, 30, 12),
+    "ghost-mannequin": (40, 35, 30, 13),
+    "multi-angle-grid": (65, 20, 28, 12),
+    "magazine-editorial": (38, 40, 36, 14),
+    "seasonal-campaign": (30, 45, 34, 14),
+    "luxury-atmospherics": (35, 40, 36, 14),
+    "device-mockup": (45, 30, 30, 12),
+    "storefront": (32, 40, 34, 14),
+    "sports-campaign": (35, 40, 36, 14),
+}
+_TEMPLATE_STRUCTURE_RULES = {
+    "hero-image": "clean white or plain-background packshot with the complete product silhouette and consistent scale",
+    "lifestyle-scene": "believable real-world usage environment with the product recognizable at true scale and natural contact shadows",
+    "flat-lay": "true 90-degree overhead flat-lay with neatly arranged product and restrained supporting props",
+    "detail-macro": "genuine tight macro of one visible material, texture, joint or construction detail from this exact SKU",
+    "poster-banner": "commercial poster hierarchy with confirmed headline and subtitle, a calm typographic zone and no CTA button",
+    "social-media": "platform-native social lifestyle composition with restrained short copy and an authentic editorial mood",
+    "ugc-style": "candid phone-camera UGC with natural imperfections, real environment and no polished studio look",
+    "model-showcase": "realistic model presentation with the exact product clearly visible and unobstructed by hands or body",
+    "before-after": (
+        "clear comparison at matched scale and camera perspective; competitive comparison shows the same product "
+        "category on both sides, while transformation comparison keeps the exact same product identity in both panels"
+    ),
+    "packaging": "packaging display with the exact product and package shown together, both fully visible and grounded in reference evidence",
+    "infographic": "structured e-commerce infographic with a clear headline, short icon or label callouts and readable information hierarchy",
+    "creative-concept": "commercial concept built from confirmed product benefits while preserving the exact silhouette and components",
+    "size-spec": "dimension infographic with thin measurement lines and arrowheads tied to confirmed values; omit unknown measurements and include supplied usage steps",
+    "multi-product": "organized set or bundle showing only the real included components and respecting their relative scale",
+    "livestream": "believable livestream presentation with a host showing the exact product and no fake platform UI, sales data or CTA",
+    "try-on-virtual": "realistic worn, held or in-use presentation preserving exact product shape, color and construction",
+    "exploded-view": "technical exploded view using only confirmed real components and never inventing hidden internal parts",
+    "ghost-mannequin": "invisible-mannequin garment presentation preserving exact cut, seams, fabric behavior and construction",
+    "multi-angle-grid": "structured grid of distinct angles of the same SKU with matched scale, lighting and product identity",
+    "magazine-editorial": "editorial magazine composition with deliberate crop, typographic hierarchy and exact product identity",
+    "seasonal-campaign": "coherent seasonal campaign mood with restrained props while preserving exact product geometry",
+    "luxury-atmospherics": "controlled luxury atmosphere and lighting with restrained props and unchanged product geometry",
+    "device-mockup": "accurate device or interface mockup that preserves the supplied product visuals without invented readable claims",
+    "storefront": "believable physical retail or storefront environment appropriate to the product category without unsupported brand claims",
+    "sports-campaign": "dynamic sports campaign with motion cues while keeping product structure and proportions undistorted",
+}
+_LAYOUT_STRUCTURE_RULES = {
+    "comparison": "matched split comparison with short labels, identical camera scale and a same-category ordinary alternative on the left",
+    "poster": "confirmed headline and subtitle in a calm typographic zone with no CTA button or extra marketing claims",
+    "infographic": "one clear headline plus 2-4 short icon or label callouts tied to confirmed facts",
+    "pain-points": "2-3 concise pain-point rows or labels that lead directly to the visible product benefit",
+    "benefits": "two-column benefit infographic with the product on one side and 3-4 short icon or label rows on the other",
+    "steps": "3-4 numbered usage steps with short labels and the finished product, using only supplied instructions",
+    "coverage": "three distinct usage scenes or cards for the same SKU with concise scene labels",
+    "badges": "macro or craftsmanship detail with 3-4 trust labels grounded in visible facts and no fabricated badges",
+}
 _VISUAL_PLAN_DEFAULTS = {
     "hero-01": {
         "subject_state": "primary",
@@ -1748,6 +1846,34 @@ def _scene_background(style_lock: dict) -> str:
     return "natural lived-in environment appropriate to the product use"
 
 
+def _composition_targets(template_id: str, profile: Optional[dict], slot_key: str) -> dict:
+    if profile and slot_key in _SLOT_COMPOSITION_TARGETS:
+        return dict(_SLOT_COMPOSITION_TARGETS[slot_key])
+    values = _TEMPLATE_COMPOSITION_TARGETS.get(
+        template_id,
+        (38, 40, 32, 14),
+    )
+    return {
+        "subject_ratio_pct": values[0],
+        "whitespace_pct": values[1],
+        "headline_pt": values[2],
+        "label_pt": values[3],
+    }
+
+
+def _required_template_structure(template: dict, profile: Optional[dict]) -> str:
+    template_id = _text(template.get("id"), 80)
+    rules = []
+    template_rule = _TEMPLATE_STRUCTURE_RULES.get(template_id)
+    if template_rule:
+        rules.append(template_rule)
+    layout = _text(profile.get("layout"), 32) if isinstance(profile, dict) else ""
+    layout_rule = _LAYOUT_STRUCTURE_RULES.get(layout)
+    if layout_rule:
+        rules.append(layout_rule)
+    return "; ".join(rules)
+
+
 def _default_visual_plan(
     item: dict,
     template: dict,
@@ -1774,6 +1900,7 @@ def _default_visual_plan(
     if slot_key.startswith("detail-custom-") and template["id"] == "infographic":
         defaults["subject_state"] = "primary"
         defaults["instances"] = 1
+    defaults.update(_composition_targets(template["id"], profile, slot_key))
     plan = {
         **defaults,
         "camera_angle": shot_category,
@@ -1807,6 +1934,17 @@ def _normalize_visual_plan(
             plan[field] = candidate
             if not preserve_template and field != "director_note":
                 changed = True
+    for field, (low, high) in _VISUAL_PLAN_NUMERIC_LIMITS.items():
+        raw_value = raw.get(field)
+        if raw_value in (None, ""):
+            continue
+        try:
+            value = int(round(float(raw_value)))
+        except (TypeError, ValueError):
+            continue
+        plan[field] = max(low, min(high, value))
+        if not preserve_template:
+            changed = True
     state_key, state_label = _resolve_reference_state(raw.get("subject_state"), reference_states)
     if state_key:
         plan["subject_state"] = state_key
@@ -1902,6 +2040,28 @@ def _visual_plan_rule(plan: dict) -> str:
 def _director_note_rule(plan: dict) -> str:
     note = _text(plan.get("director_note"), 360) if isinstance(plan, dict) else ""
     return f"Adaptive correction for this image: {note}." if note else ""
+
+
+def _composition_constraint_rule(plan: dict, language: str) -> str:
+    if not isinstance(plan, dict):
+        return ""
+    parts = []
+    subject_ratio = plan.get("subject_ratio_pct")
+    if isinstance(subject_ratio, (int, float)):
+        parts.append(f"product occupies about {int(subject_ratio)}% of the frame")
+    whitespace = plan.get("whitespace_pct")
+    if isinstance(whitespace, (int, float)):
+        parts.append(f"keep at least {int(whitespace)}% clean uncluttered whitespace")
+    if language != "none":
+        headline_pt = plan.get("headline_pt")
+        if isinstance(headline_pt, (int, float)):
+            parts.append(f"headline around {int(headline_pt)}pt")
+        label_pt = plan.get("label_pt")
+        if isinstance(label_pt, (int, float)):
+            parts.append(f"labels around {int(label_pt)}pt")
+    if not parts:
+        return ""
+    return "Quantitative composition requirements: " + "; ".join(parts) + "."
 
 
 def _reference_state_rule(
@@ -3287,6 +3447,89 @@ _CATEGORY_TIP_ALIASES = {
     "fashion": ("服装", "服饰", "时尚", "女装", "男装", "鞋包"),
     "electronics": ("数码", "电子", "3c", "科技", "电器"),
     "home": ("家居", "家用", "收纳", "厨房", "家具", "生活用品"),
+    "jewelry": ("珠宝", "首饰", "戒指", "项链", "耳环", "手链", "jewelry"),
+    "accessories": ("配饰", "饰品", "围巾", "帽子", "包袋", "accessories"),
+    "sports": ("运动", "运动用品", "球类", "户外运动", "sports"),
+    "fitness": ("健身", "健身器材", "蛋白粉", "运动饮料", "fitness"),
+    "automotive": ("汽车", "车载", "车用", "汽配", "automotive"),
+    "furniture": ("家具", "沙发", "桌椅", "床垫", "furniture"),
+    "audio": ("耳机", "音响", "音箱", "音频", "audio"),
+    "wearables": ("手表", "手环", "穿戴设备", "智能穿戴", "wearables"),
+    "home_appliance": ("家电", "家用电器", "厨房电器", "吸尘器", "咖啡机", "home appliance"),
+    "phone_accessories": ("手机壳", "手机配件", "充电器", "数据线", "移动电源", "phone accessories"),
+    "camera": ("相机", "摄影", "镜头", "三脚架", "camera"),
+    "shirts": ("衬衫", "衬衣", "shirt"),
+    "dresses": ("连衣裙", "裙子", "dress"),
+    "coats": ("外套", "大衣", "夹克", "coat"),
+    "knitwear": ("针织", "毛衣", "开衫", "knitwear"),
+    "tshirts": ("t恤", "短袖", "tshirt"),
+    "activewear": ("运动服", "瑜伽服", "健身服", "activewear"),
+    "skincare": ("护肤", "面霜", "精华", "面膜", "洁面", "skincare"),
+    "fragrance": ("香水", "香氛", "fragrance"),
+    "haircare": ("护发", "洗发", "发油", "haircare"),
+    "makeup": ("彩妆", "口红", "粉底", "睫毛膏", "makeup"),
+    "candles": ("香薰", "蜡烛", "candle"),
+    "wine": ("葡萄酒", "红酒", "wine"),
+    "chocolate": ("巧克力", "chocolate"),
+    "watch": ("手表", "腕表", "watch"),
+    "saas": ("saas", "软件服务", "企业软件"),
+    "mobile_app": ("移动应用", "手机应用", "mobile app"),
+    "ecommerce_platform": ("电商平台", "电商系统", "ecommerce platform"),
+    "fintech": ("金融科技", "支付", "fintech"),
+    "health_app": ("健康应用", "医疗应用", "health app"),
+    "ai_product": ("ai产品", "人工智能", "ai 产品"),
+    "coffee_shop": ("咖啡店", "咖啡馆", "coffee shop"),
+    "beauty_store": ("美容院", "美妆店", "beauty store"),
+    "fashion_boutique": ("服装店", "精品店", "fashion boutique"),
+    "restaurant": ("餐厅", "饭店", "restaurant"),
+    "gym_studio": ("健身房", "瑜伽馆", "gym"),
+    "pop_up": ("快闪店", "快闪活动", "pop up"),
+    "running_shoes": ("跑鞋", "运动鞋", "running shoes"),
+    "basketball": ("篮球", "篮球鞋", "basketball"),
+    "fitness_equipment": ("健身器材", "哑铃", "跑步机", "fitness equipment"),
+    "sportswear": ("运动服", "运动衣", "sportswear"),
+    "protein_supplements": ("蛋白粉", "营养补剂", "protein supplement"),
+    "sports_drink": ("运动饮料", "功能饮料", "sports drink"),
+}
+
+_CATEGORY_TIP_PARENTS = {
+    "skincare": ("beauty",),
+    "makeup": ("beauty",),
+    "fragrance": ("beauty",),
+    "haircare": ("beauty",),
+    "beauty_store": ("beauty",),
+    "shirts": ("fashion",),
+    "dresses": ("fashion",),
+    "coats": ("fashion",),
+    "knitwear": ("fashion",),
+    "tshirts": ("fashion",),
+    "fashion_boutique": ("fashion",),
+    "activewear": ("fashion", "sports"),
+    "sportswear": ("sports", "fashion"),
+    "running_shoes": ("sports", "fashion"),
+    "basketball": ("sports",),
+    "fitness_equipment": ("fitness", "sports"),
+    "protein_supplements": ("fitness", "food"),
+    "sports_drink": ("fitness", "food"),
+    "gym_studio": ("fitness",),
+    "audio": ("electronics",),
+    "camera": ("electronics",),
+    "wearables": ("electronics",),
+    "phone_accessories": ("electronics", "accessories"),
+    "home_appliance": ("home", "electronics"),
+    "jewelry": ("accessories", "fashion"),
+    "watch": ("wearables", "accessories"),
+    "furniture": ("home",),
+    "candles": ("home",),
+    "wine": ("food",),
+    "chocolate": ("food",),
+    "coffee_shop": ("food",),
+    "restaurant": ("food",),
+    "ecommerce_platform": ("saas",),
+    "fintech": ("saas",),
+    "health_app": ("mobile_app", "saas"),
+    "mobile_app": ("saas",),
+    "ai_product": ("saas", "electronics"),
 }
 
 
@@ -3301,14 +3544,34 @@ def _matched_category_tip(template: dict, category: str) -> str:
     )
     if direct_key:
         return _text(tips.get(direct_key), 500)
-    for key, aliases in _CATEGORY_TIP_ALIASES.items():
-        if any(alias in normalized for alias in aliases):
-            matched_key = next(
-                (item for item in tips if str(item).casefold() == key),
-                "",
-            )
-            if matched_key:
-                return _text(tips.get(matched_key), 500)
+
+    def parent_chain(key: str) -> list[str]:
+        chain: list[str] = []
+        pending = list(_CATEGORY_TIP_PARENTS.get(key, ()))
+        seen = {key}
+        while pending:
+            parent = pending.pop(0)
+            if parent in seen:
+                continue
+            seen.add(parent)
+            chain.append(parent)
+            pending.extend(_CATEGORY_TIP_PARENTS.get(parent, ()))
+        return chain
+
+    scored: list[tuple[tuple[int, int, int], str]] = []
+    for order, (key, aliases) in enumerate(_CATEGORY_TIP_ALIASES.items()):
+        matched_alias = max(
+            (len(alias) for alias in aliases if alias and alias.casefold() in normalized),
+            default=0,
+        )
+        if matched_alias:
+            scored.append(((matched_alias, len(key), -order), key))
+    tips_by_key = {str(key).casefold(): key for key in tips}
+    for _, matched_key in sorted(scored, reverse=True):
+        for candidate in (matched_key, *parent_chain(matched_key)):
+            actual_key = tips_by_key.get(candidate)
+            if actual_key:
+                return _text(tips.get(actual_key), 500)
     return ""
 
 
@@ -3483,6 +3746,13 @@ def _compile_prompt(
         variant_rule = ""
     plan_rule = _visual_plan_rule(visual_plan) if ai_planned else ""
     director_rule = "" if ai_planned else _director_note_rule(visual_plan)
+    structure_text = _required_template_structure(template, profile) if ai_planned or not profile else ""
+    structure_rule = f"Required template structure: {structure_text}." if structure_text else ""
+    composition_rule = (
+        _composition_constraint_rule(visual_plan, language)
+        if ai_planned or not profile
+        else ""
+    )
     if profile:
         background_mode = _text(profile.get("background_mode"), 24) or "scene"
         background_hex = _profile_background(background_mode, style_lock)
@@ -3580,6 +3850,8 @@ def _compile_prompt(
             _campaign_style_rule(style_lock, language),
             plan_rule,
             director_rule,
+            structure_rule,
+            composition_rule,
             _conversion_driver_rule(conversion_driver),
             identity_rule,
             directive,
@@ -3691,6 +3963,8 @@ def _compile_prompt(
         "Commercial e-commerce product image.",
         _campaign_style_rule(style_lock, language),
         plan_rule,
+        structure_rule,
+        composition_rule,
         _conversion_driver_rule(conversion_driver),
         identity_rule,
         " ".join(prompt_parts),
@@ -4972,6 +5246,36 @@ def _merge_planning_stages(
     return merged
 
 
+def _missing_information(
+    product: dict,
+    category: str,
+    slots: Optional[list[dict]] = None,
+) -> list[dict]:
+    gaps: list[dict] = []
+
+    def add(field: str, label: str) -> None:
+        gaps.append({"field": field, "label": label})
+
+    if not _text(category, 80):
+        add("category", "商品类目")
+    if not _text(product.get("material"), 500):
+        add("material", "材质与表面")
+    if not product.get("selling_points"):
+        add("selling_points", "核心卖点")
+    if slots is not None:
+        needs_size_spec = any(
+            _text(slot.get("template_id"), 80) == "size-spec"
+            for slot in slots
+            if isinstance(slot, dict)
+        )
+        if needs_size_spec:
+            if not _text(product.get("dimensions"), 500):
+                add("dimensions", "尺寸规格")
+            if not _text(product.get("usage_steps"), 800):
+                add("usage_steps", "使用步骤")
+    return gaps
+
+
 def assist_project(owner_id: int, payload: dict) -> dict:
     if not isinstance(payload, dict):
         raise image_studio.ImageStudioError("AI 策划参数无效。", "IMAGE_ECOM_AI_INVALID")
@@ -5148,6 +5452,7 @@ def assist_project(owner_id: int, payload: dict) -> dict:
             "reference_views": reference_views,
             "reference_states": reference_states,
             "reason": _text(raw.get("reason"), 500) or "已根据商品参考图整理资料与视觉风格。",
+            "missing_info": _missing_information(product, payload.get("category") or ""),
         }
 
     product_input = {
@@ -5238,14 +5543,17 @@ def assist_project(owner_id: int, payload: dict) -> dict:
             blueprint_plan["slots"],
             payload.get("category") or "",
         )
-        detail_blueprints = [
-            {
+        detail_blueprints = []
+        for slot in blueprint_plan["slots"]:
+            profile = _active_slot_profile(slot["slot_key"], slot["template_id"])
+            template = _templates().get(slot["template_id"]) or {}
+            detail_blueprints.append({
                 **slot,
                 "allowed_camera_angles": list(_slot_allowed_categories(slot)),
                 "default_framing": _slot_initial_framing(slot),
-            }
-            for slot in blueprint_plan["slots"]
-        ]
+                "required_structure": _required_template_structure(template, profile),
+                "composition_targets": _composition_targets(slot["template_id"], profile, slot["slot_key"]),
+            })
         detail_messages = [
             {
                 "role": "system",
@@ -5268,12 +5576,15 @@ def assist_project(owner_id: int, payload: dict) -> dict:
                     '"visual_plan":{"subject_state":"primary","instances":1,"scene":"","pose":"",'
                     '"camera_angle":"front|side|top|rear|low|macro|scene|model","framing":"full|mid|close|macro",'
                     '"composition":"","background":"","background_hex":"#FFFFFF","lighting":"","props":"","focus":"",'
-                    '"copy_space":"","reference_indexes":[1]}}],"reason":""}。'
+                    '"copy_space":"","subject_ratio_pct":38,"whitespace_pct":42,"headline_pt":32,"label_pt":14,'
+                    '"reference_indexes":[1]}}],"reason":""}。'
                     "slots 必须与蓝图逐项对应，slot_key、template_id、section、size 和顺序保持不变；只补充 copy、visual_plan 和文案。"
                     "visual_plan 是给生图模型执行的逐图方案，必须用精炼英文填写："
                     "scene 写具体新场景，pose 写产品状态与姿态，composition 写主体位置和构图，focus 写本图聚焦点，"
                     "props 写允许的少量道具或 none，copy_space 写文字区域的干净位置；不要把同一套 scene/composition/focus 复制给多个槽位。"
                     "visual_plan 每个字段用不超过 20 个英文词的短语，不要写长段落。"
+                    "subject_ratio_pct 取 20–65 的整数，whitespace_pct 取 20–60 的整数，headline_pt 取 24–48，label_pt 取 10–18；"
+                    "优先参考蓝图 composition_targets，并根据模板必需结构微调。required_structure 必须落实到 composition、focus 和 props。"
                     "camera_angle 只能取该槽位 allowed_camera_angles 中的值；framing 只能取 full|mid|close|macro，默认参考 default_framing；相邻图不要重复同一组合，"
                     "5 张主图至少 3 种镜头角度，详情页至少 4 种并包含 2 张特写/微距。"
                     "background_hex 只能从已知品牌色板或安全的浅中性色中选择：白底槽位固定 #FFFFFF，深色活动槽位保持深色，"
@@ -5320,6 +5631,12 @@ def assist_project(owner_id: int, payload: dict) -> dict:
         raw,
         settings,
         enabled_template_ids,
+    )
+    planned_product = plan.get("product") if isinstance(plan.get("product"), dict) else {}
+    plan["missing_info"] = _missing_information(
+        planned_product,
+        payload.get("category") or "",
+        plan.get("slots") or [],
     )
     return {"mode": "plan", **plan}
 
@@ -6761,6 +7078,7 @@ def _build_adaptive_review_snapshot(
                 if isinstance(item, dict)
             ],
             "identity_status": qa.get("identity_status"),
+            "metrics": qa.get("metrics") if isinstance(qa.get("metrics"), list) else [],
         },
         "next_slot": _slot_review_snapshot(next_slot) if next_slot else None,
         "future_slots": [_slot_review_snapshot(item) for item in future_slots[:8]],
@@ -6774,23 +7092,56 @@ def _build_adaptive_review_snapshot(
 
 def _local_adaptive_review(snapshot: dict) -> dict:
     qa = snapshot.get("qa") if isinstance(snapshot.get("qa"), dict) else {}
-    issues = [
-        _text(item.get("message"), 240)
+    raw_issues = [
+        item
         for item in (qa.get("issues") if isinstance(qa.get("issues"), list) else [])
-        if isinstance(item, dict) and _text(item.get("message"), 240)
-    ][:6]
+        if isinstance(item, dict)
+    ]
+    issues = [_text(item.get("message"), 240) for item in raw_issues if _text(item.get("message"), 240)][:6]
+    codes = {_text(item.get("code"), 80).upper() for item in raw_issues}
     status = _text(qa.get("status"), 24)
     summary = _text(qa.get("summary"), 500)
     if not summary:
         summary = "当前成图已完成，按原计划继续下一张。"
     elif status == "failed":
         summary = f"质检未通过：{summary}"
+    retry_count = int(snapshot.get("retry_count") or 0)
+    max_retries = int(snapshot.get("max_retries") or ECOM_WORKFLOW_DEFAULT_MAX_RETRIES)
+    retry_codes = {
+        "COMPOSITION_SUBJECT_RATIO",
+        "COMPOSITION_WHITESPACE_LOW",
+        "PRODUCT_IDENTITY_MISMATCH",
+        "SET_COMPOSITION_SIMILAR",
+    }
+    should_retry = (
+        retry_count < max_retries
+        and (status == "failed" or bool(codes & retry_codes))
+    )
+    retry_instruction = ""
+    if should_retry:
+        if "PRODUCT_IDENTITY_MISMATCH" in codes:
+            retry_instruction = (
+                "Regenerate the exact product from the reference images, preserving its silhouette, "
+                "components, proportions, colors and materials."
+            )
+        elif codes & {"COMPOSITION_SUBJECT_RATIO", "COMPOSITION_WHITESPACE_LOW", "SET_COMPOSITION_SIMILAR"}:
+            retry_instruction = (
+                "Rebalance the composition to match the target product ratio and required whitespace, "
+                "using a distinct angle or framing without changing the product identity."
+            )
+        else:
+            retry_instruction = (
+                "Correct the visible QA failures for this slot while preserving product identity, "
+                "template purpose and the Campaign Style Lock."
+            )
     return {
-        "decision": "accept",
+        "decision": "retry" if should_retry else "accept",
         "summary": summary,
         "issues": issues,
-        "retry_instruction": "",
+        "retry_instruction": retry_instruction,
         "next_instruction": "",
+        "retry_plan": {},
+        "next_plan": {},
         "next_slot_key": _text((snapshot.get("next_slot") or {}).get("slot_key"), 80),
         "source": "rules",
         "reviewed_at": image_studio.now().isoformat(),
@@ -6822,7 +7173,7 @@ def _request_adaptive_review(
         return fallback
     schema = (
         '{"decision":"accept|retry","summary":"","issues":[""],'
-        '"retry_instruction":"","next_instruction":""}'
+        '"retry_instruction":"","next_instruction":"","retry_plan":{},"next_plan":{}}'
     )
     review_payload = {
         key: snapshot.get(key)
@@ -6851,6 +7202,11 @@ def _request_adaptive_review(
         "next_instruction 用简洁英文指令说明下一张图需要主动规避或调整什么，没有下一张时留空。"
         "两条指令都不得超过 50 个英文词。不得修改 Campaign Style Lock、商品身份、目标语言或禁止项，"
         "不得要求生成 CTA、Shop Now、虚构认证、价格或数据。"
+        "retry_plan 和 next_plan 是可选的局部 visual_plan 更新，只填确实需要修改的字段。"
+        "允许字段：scene、pose、camera_angle、framing、composition、background、background_hex、"
+        "lighting、props、focus、copy_space、subject_ratio_pct、whitespace_pct、headline_pt、label_pt。"
+        "subject_ratio_pct 取 20–65，whitespace_pct 取 20–60，headline_pt 取 24–48，label_pt 取 10–18。"
+        "retry_plan 修改当前槽位，next_plan 只修改下一个待生成槽位，不得修改模板、文案、商品形态或参考图序号。"
         "summary 和 issues 使用简体中文，summary 不超过 80 字。"
         "当前槽位成图如下："
     )
@@ -6897,27 +7253,70 @@ def _request_adaptive_review(
     next_slot = snapshot.get("next_slot") if isinstance(snapshot.get("next_slot"), dict) else None
     if next_slot is None:
         next_instruction = ""
+    retry_plan = _normalize_director_plan_update(raw.get("retry_plan"))
+    next_plan = _normalize_director_plan_update(raw.get("next_plan")) if next_slot else {}
     return {
         "decision": decision,
         "summary": summary,
         "issues": issues,
         "retry_instruction": retry_instruction,
         "next_instruction": next_instruction,
+        "retry_plan": retry_plan,
+        "next_plan": next_plan,
         "next_slot_key": _text((next_slot or {}).get("slot_key"), 80),
         "source": "ai",
         "reviewed_at": image_studio.now().isoformat(),
     }
 
 
-def _apply_director_direction(project: ImageEcomProject, slot: ImageEcomSlot, direction: object) -> bool:
+def _normalize_director_plan_update(value: object) -> dict:
+    if not isinstance(value, dict):
+        return {}
+    result: dict = {}
+    for field, limit in _DIRECTOR_VISUAL_TEXT_FIELDS.items():
+        text_value = _text(value.get(field), limit)
+        if text_value:
+            result[field] = text_value
+    for field, (low, high) in _VISUAL_PLAN_NUMERIC_LIMITS.items():
+        raw_value = value.get(field)
+        if raw_value in (None, ""):
+            continue
+        try:
+            number = int(round(float(raw_value)))
+        except (TypeError, ValueError):
+            continue
+        result[field] = max(low, min(high, number))
+    category = _visual_key(value.get("camera_angle"))
+    if category in _VISUAL_CATEGORIES:
+        result["camera_angle"] = category
+    framing = _visual_key(value.get("framing"))
+    if framing in _VISUAL_FRAMINGS:
+        result["framing"] = framing
+    background_hex = _normalize_hex(str(value.get("background_hex") or ""))
+    if background_hex:
+        result["background_hex"] = background_hex
+    return result
+
+
+def _apply_director_direction(
+    project: ImageEcomProject,
+    slot: ImageEcomSlot,
+    direction: object,
+    plan_update: Optional[dict] = None,
+) -> bool:
     note = _text(direction, 360)
-    if not note:
+    update = _normalize_director_plan_update(plan_update)
+    if not note and not update:
         return False
     render_spec = _json(slot.render_json, {})
     render_spec = dict(render_spec) if isinstance(render_spec, dict) else {}
     visual_plan = render_spec.get("visual_plan")
     visual_plan = dict(visual_plan) if isinstance(visual_plan, dict) else {}
-    visual_plan["director_note"] = note
+    if update:
+        visual_plan.update(update)
+        visual_plan["origin"] = "ai"
+    if note:
+        visual_plan["director_note"] = note
     render_spec["visual_plan"] = visual_plan
     slot.render_json = json.dumps(render_spec, ensure_ascii=False)
     prepared = _compile_existing_slot(project, slot)
@@ -7034,7 +7433,12 @@ def handle_adaptive_job_review(job_id: str) -> None:
             ).with_for_update())
             if slot is None:
                 return
-            _apply_director_direction(project, slot, review["retry_instruction"])
+            _apply_director_direction(
+                project,
+                slot,
+                review["retry_instruction"],
+                review.get("retry_plan"),
+            )
             batch = session.get(ImageJobBatch, project.batch_id) if project.batch_id else None
             if workflow.get("pause_requested") or (batch and batch.status == "paused"):
                 workflow.update({
@@ -7111,7 +7515,12 @@ def handle_adaptive_job_review(job_id: str) -> None:
             ImageEcomSlot.order_index > current_slot.order_index,
         ).order_by(ImageEcomSlot.order_index).limit(1))
         next_instruction = review.get("next_instruction") if next_slot else ""
-        applied_next = _apply_director_direction(project, next_slot, next_instruction) if next_slot and next_instruction else False
+        next_plan = review.get("next_plan") if next_slot and isinstance(review.get("next_plan"), dict) else {}
+        applied_next = (
+            _apply_director_direction(project, next_slot, next_instruction, next_plan)
+            if next_slot and (next_instruction or next_plan)
+            else False
+        )
         review_record = {**review, "auto_action": "accept", "applied_next": applied_next}
         workflow.update({
             "review": None,
@@ -7321,9 +7730,15 @@ def workflow_decision(
                 ImageEcomSlot.order_index > (current_slot.order_index if current_slot else -1),
             ).order_by(ImageEcomSlot.order_index).limit(1))
             direction = note_text
+            next_plan: dict = {}
             if not direction and use_suggestion:
                 direction = _text(review.get("next_instruction"), 360)
-            applied_next = _apply_director_direction(project, next_slot, direction) if next_slot and direction else False
+                next_plan = review.get("next_plan") if isinstance(review.get("next_plan"), dict) else {}
+            applied_next = (
+                _apply_director_direction(project, next_slot, direction, next_plan)
+                if next_slot and (direction or next_plan)
+                else False
+            )
             workflow.update({
                 "last_review": {**review, "applied_next": applied_next},
                 "review": None,
@@ -7363,9 +7778,14 @@ def workflow_decision(
             if batch and batch.status == "paused":
                 batch.status, batch.last_error, batch.updated_at = "active", None, image_studio.now()
             review = workflow.get("review") if isinstance(workflow.get("review"), dict) else {}
-            direction = note_text or _text(review.get("retry_instruction"), 360)
-            if direction:
-                _apply_director_direction(project, slot, direction)
+            if note_text:
+                direction = note_text
+                retry_plan: dict = {}
+            else:
+                direction = _text(review.get("retry_instruction"), 360)
+                retry_plan = review.get("retry_plan") if isinstance(review.get("retry_plan"), dict) else {}
+            if direction or retry_plan:
+                _apply_director_direction(project, slot, direction, retry_plan)
             _append_workflow_history(workflow, {
                 "event": "manual_retry_requested",
                 "slot_key": slot.slot_key,

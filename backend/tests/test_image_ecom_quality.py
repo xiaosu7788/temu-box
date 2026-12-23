@@ -446,3 +446,26 @@ def test_quality_flags_similar_composition_across_project_slots():
                 pass
         _cleanup_quality_job(first_job_id, first_storage_key)
         _restore_settings(previous)
+
+
+def test_visual_quality_metrics_are_sanitized_and_compared_with_composition_targets():
+    report = image_ecom_quality._sanitize_vision_report({
+        "passed": True,
+        "score": 92,
+        "summary": "整体清晰",
+        "metrics": {
+            "subject_ratio_pct": 58,
+            "whitespace_pct": 22,
+            "ignored": 123,
+        },
+        "issues": [],
+    })
+    assert report is not None
+    assert report["metrics"] == {"subject_ratio_pct": 58, "whitespace_pct": 22}
+    image_ecom_quality._apply_composition_metrics(
+        report,
+        {"subject_ratio_pct": 38, "whitespace_pct": 45},
+    )
+    codes = {item["code"] for item in report["issues"]}
+    assert codes == {"COMPOSITION_SUBJECT_RATIO", "COMPOSITION_WHITESPACE_LOW"}
+    assert report["score"] <= 78

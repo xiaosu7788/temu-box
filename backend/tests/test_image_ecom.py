@@ -130,6 +130,189 @@ def test_complete_campaign_style_lock_and_template_metadata_compile_into_prompt(
     assert "参考示例摘要：" in directory
 
 
+def test_ai_planned_prompt_enforces_template_structure_and_numeric_composition():
+    payload = _payload("custom")
+    payload["product"]["usage_steps"] = "Open the lid\nAdd the filter\nPour water"
+    payload["product"]["dimensions"] = "高 18cm，直径 9cm"
+    payload["slots"] = [{
+        "slot_key": "size-guide",
+        "section": "detail",
+        "title": "尺寸与使用步骤",
+        "template_id": "size-spec",
+        "variant": "technical",
+        "size": "3:4",
+        "candidate_count": 1,
+        "visual_plan": {
+            "origin": "ai",
+            "scene": "clean light technical studio",
+            "pose": "exact product in a clean side view",
+            "composition": "product centered with dimension lines and a compact step row",
+            "background": "clean light neutral studio",
+            "background_hex": "#F7F4EF",
+            "lighting": "even soft studio light",
+            "props": "none",
+            "focus": "confirmed dimensions and supplied usage steps",
+            "subject_ratio_pct": 99,
+            "whitespace_pct": 5,
+            "headline_pt": 72,
+            "label_pt": 4,
+            "reference_indexes": [],
+        },
+    }]
+    plan = image_ecom.preview_project(payload)
+    slot = plan["slots"][0]
+    visual_plan = slot["visual_plan"]
+    assert visual_plan["subject_ratio_pct"] == 65
+    assert visual_plan["whitespace_pct"] == 20
+    assert visual_plan["headline_pt"] == 48
+    assert visual_plan["label_pt"] == 10
+    prompt = slot["compiled_prompt"]
+    assert "Required template structure: dimension infographic" in prompt
+    assert "include supplied usage steps" in prompt
+    assert "Quantitative composition requirements:" in prompt
+    assert "product occupies about 65% of the frame" in prompt
+    assert "keep at least 20% clean uncluttered whitespace" in prompt
+    assert "headline around 48pt" in prompt
+    assert "labels around 10pt" in prompt
+    assert "Open the lid" in prompt
+    assert "Add the filter" in prompt
+    assert "Pour water" in prompt
+
+
+def test_size_spec_template_supports_usage_steps_and_ritual_guide_variant():
+    payload = _payload("custom")
+    payload["product"]["usage_steps"] = "Open the lid\nAdd the filter\nPour water"
+    payload["product"]["dimensions"] = "高 18cm，直径 9cm"
+    payload["slots"] = [{
+        "slot_key": "size-ritual",
+        "section": "detail",
+        "title": "尺寸与使用指南",
+        "template_id": "size-spec",
+        "variant": "ritual-guide",
+        "size": "3:4",
+        "candidate_count": 1,
+    }]
+    plan = image_ecom.preview_project(payload)
+    slot = plan["slots"][0]
+    assert "Open the lid" in slot["compiled_prompt"]
+    assert "Add the filter" in slot["compiled_prompt"]
+    assert "Pour water" in slot["compiled_prompt"]
+    assert "restrained numbered usage guide" in slot["compiled_prompt"]
+    assert "Quantitative composition requirements:" in slot["compiled_prompt"]
+    assert "product occupies about 38% of the frame" in slot["compiled_prompt"]
+
+
+def test_reference_template_structures_and_transformation_variant_compile():
+    templates = image_ecom._templates()
+    assert {"dimensions", "steps", "extras", "style"} <= set(
+        templates["size-spec"]["prompt_template"]
+    )
+    assert {"display", "surface", "decorative"} <= set(
+        templates["packaging"]["prompt_template"]
+    )
+    assert {"layout", "before_state", "after_state", "divider", "metrics"} <= set(
+        templates["before-after"]["prompt_template"]
+    )
+    assert "transformation" in templates["before-after"]["variants"]
+
+    payload = _payload("custom")
+    payload["slots"] = [{
+        "slot_key": "before-after-transformation",
+        "section": "detail",
+        "title": "使用前后对比",
+        "template_id": "before-after",
+        "variant": "transformation",
+        "size": "3:4",
+        "candidate_count": 1,
+    }]
+    slot = image_ecom.preview_project(payload)["slots"][0]
+    assert "before/after usage transformation visualization" in slot["compiled_prompt"]
+    assert "exact same product identity" in slot["compiled_prompt"]
+    assert "same product or subject in its before-use state" in slot["compiled_prompt"]
+    assert "Shop Now" not in slot["compiled_prompt"]
+
+
+def test_director_plan_update_whitelists_fields_and_clamps_numeric_ranges():
+    update = image_ecom._normalize_director_plan_update({
+        "scene": "  clean studio  ",
+        "camera_angle": "top",
+        "framing": "close",
+        "background_hex": "#ABCDEF",
+        "subject_ratio_pct": 99,
+        "whitespace_pct": 1,
+        "headline_pt": 0,
+        "label_pt": 99,
+        "subject_state": "folded",
+        "reference_indexes": [2],
+        "template_id": "poster-banner",
+        "cta": "Shop Now",
+    })
+    assert update == {
+        "scene": "clean studio",
+        "camera_angle": "top",
+        "framing": "close",
+        "background_hex": "#ABCDEF",
+        "subject_ratio_pct": 65,
+        "whitespace_pct": 20,
+        "headline_pt": 24,
+        "label_pt": 18,
+    }
+
+
+def test_category_tip_matching_prefers_specific_subcategory_aliases():
+    templates = image_ecom._templates()
+    skincare_tip = image_ecom._matched_category_tip(templates["magazine-editorial"], "护肤品")
+    assert "skin" in skincare_tip.lower() or "texture" in skincare_tip.lower() or "serum" in skincare_tip.lower()
+    running_tip = image_ecom._matched_category_tip(templates["sports-campaign"], "跑鞋")
+    assert "speed lines" in running_tip.lower() or "track" in running_tip.lower()
+    boutique_tip = image_ecom._matched_category_tip(templates["storefront"], "服装店")
+    assert "racks" in boutique_tip.lower() or "curated" in boutique_tip.lower()
+    makeup_tip = image_ecom._matched_category_tip(templates["hero-image"], "彩妆")
+    assert makeup_tip
+    assert "formula" in makeup_tip.lower() or "texture" in makeup_tip.lower()
+
+
+def test_missing_information_reports_critical_planning_gaps():
+    gaps = image_ecom._missing_information(
+        {
+            "material": "",
+            "selling_points": [],
+            "dimensions": "",
+            "usage_steps": "",
+        },
+        "",
+        [{"template_id": "size-spec"}],
+    )
+    assert [item["field"] for item in gaps] == [
+        "category",
+        "material",
+        "selling_points",
+        "dimensions",
+        "usage_steps",
+    ]
+    assert image_ecom._missing_information(
+        {
+            "material": "磨砂铝合金",
+            "selling_points": ["一键折叠"],
+            "dimensions": "",
+            "usage_steps": "",
+        },
+        "母婴出行",
+        [{"template_id": "hero-image"}],
+    ) == []
+
+
+def test_composition_targets_follow_reference_density_for_hero_slots():
+    profile = image_ecom._active_slot_profile("hero-02", "detail-macro")
+    targets = image_ecom._composition_targets("detail-macro", profile, "hero-02")
+    assert targets["subject_ratio_pct"] == 30
+    assert targets["whitespace_pct"] == 45
+    scene_profile = image_ecom._active_slot_profile("hero-03", "lifestyle-scene")
+    scene_targets = image_ecom._composition_targets("lifestyle-scene", scene_profile, "hero-03")
+    assert scene_targets["subject_ratio_pct"] == 24
+    assert scene_targets["whitespace_pct"] == 50
+
+
 def test_ai_image_recognition_reads_all_supported_reference_images(monkeypatch):
     seen = []
 
@@ -661,6 +844,9 @@ def test_ecom_two_stage_plan_loads_selected_template_before_writing_prompt(monke
         assert "detail-fold-size" in second_call
         assert "allowed_camera_angles" in second_call
         assert "default_framing" in second_call
+        assert "required_structure" in second_call
+        assert "composition_targets" in second_call
+        assert "subject_ratio_pct" in second_call
         assert [slot["template_id"] for slot in suggestion["slots"]] == ["flat-lay", "size-spec"]
         assert suggestion["slots"][0]["visual_plan"]["origin"] == "ai"
         assert suggestion["slots"][0]["visual_plan"]["scene"] == "minimal editorial flat lay on warm stone"
@@ -1767,6 +1953,11 @@ def test_ecom_assistant_fake_analyzes_image_and_recommends_plan():
         assert "模拟" in analyzed["reason"]
         assert analyzed["style_lock"]["palette"]
         assert analyzed["reason"]
+        assert {item["field"] for item in analyzed["missing_info"]} == {
+            "category",
+            "material",
+            "selling_points",
+        }
 
         planned = image_ecom.assist_project(user["id"], {
             "mode": "plan",
@@ -1786,6 +1977,7 @@ def test_ecom_assistant_fake_analyzes_image_and_recommends_plan():
         assert planned["product"]["selling_points"] == ["细密滤孔", "分享壶刻度清晰"]
         assert planned["product"]["headline"] == ""
         assert planned["style_lock"]["camera"]
+        assert {item["field"] for item in planned["missing_info"]} == {"category", "material"}
     finally:
         if upload:
             image_studio.delete_upload(upload["id"], user["id"])
@@ -2440,6 +2632,42 @@ def _adaptive_channels(owner_id: int):
     return generation, planner
 
 
+def test_local_adaptive_review_retries_failed_identity_and_stops_at_limit():
+    snapshot = {
+        "qa": {
+            "status": "failed",
+            "summary": "商品外观不一致",
+            "issues": [{"code": "PRODUCT_IDENTITY_MISMATCH", "message": "商品轮廓变化"}],
+        },
+        "retry_count": 0,
+        "max_retries": 2,
+        "next_slot": None,
+    }
+    review = image_ecom._local_adaptive_review(snapshot)
+    assert review["decision"] == "retry"
+    assert review["source"] == "rules"
+    assert "exact product from the reference images" in review["retry_instruction"]
+
+    snapshot["retry_count"] = 2
+    exhausted = image_ecom._local_adaptive_review(snapshot)
+    assert exhausted["decision"] == "accept"
+    assert exhausted["retry_instruction"] == ""
+
+    composition_snapshot = {
+        "qa": {
+            "status": "warning",
+            "summary": "构图留白不足",
+            "issues": [{"code": "COMPOSITION_WHITESPACE_LOW", "message": "留白低于目标"}],
+        },
+        "retry_count": 0,
+        "max_retries": 2,
+        "next_slot": None,
+    }
+    composition_review = image_ecom._local_adaptive_review(composition_snapshot)
+    assert composition_review["decision"] == "retry"
+    assert "target product ratio" in composition_review["retry_instruction"]
+
+
 def test_ecom_step_workflow_confirms_retries_and_applies_next_direction(monkeypatch):
     user = create_user("ecom_step_workflow", hash_password("EcomStepWorkflow12345"), status="approved")
     generation, planner = _adaptive_channels(user["id"])
@@ -2455,6 +2683,8 @@ def test_ecom_step_workflow_confirms_retries_and_applies_next_direction(monkeypa
             "issues": [],
             "retry_instruction": "",
             "next_instruction": "Use softer side lighting and show the unfolded stroller from a lower angle.",
+            "retry_plan": {"subject_ratio_pct": 60},
+            "next_plan": {"subject_ratio_pct": 46, "lighting": "soft side lighting"},
         }, ensure_ascii=False)
 
     monkeypatch.setattr(image_ecom, "_assistant_chat", fake_review_chat)
@@ -2496,6 +2726,7 @@ def test_ecom_step_workflow_confirms_retries_and_applies_next_direction(monkeypa
         assert retried["workflow"]["state"] == "generating"
         assert retried_slot["job_id"] != first_job_id
         assert retried_slot["visual_plan"]["director_note"].startswith("Make the unfolded stroller larger")
+        assert retried_slot["visual_plan"].get("subject_ratio_pct") != 60
         assert "Adaptive correction for this image" in retried_slot["compiled_prompt"]
         assert "Make the unfolded stroller larger" in retried_slot["compiled_prompt"]
         assert retried["workflow"]["retry_counts"]["hero-main"] == 1
@@ -2508,7 +2739,9 @@ def test_ecom_step_workflow_confirms_retries_and_applies_next_direction(monkeypa
         assert confirmed["workflow"]["current_order_index"] == 1
         next_slot = confirmed["slots"][1]
         assert next_slot["visual_plan"]["director_note"].startswith("Use softer side lighting")
-        assert "Adaptive correction for this image" in next_slot["compiled_prompt"]
+        assert next_slot["visual_plan"]["subject_ratio_pct"] == 46
+        assert "product occupies about 46%" in next_slot["compiled_prompt"]
+        assert "Use softer side lighting" in next_slot["compiled_prompt"]
         batch = image_studio.get_batch(project["batch_id"], user["id"])
         assert batch["created_jobs"] == 2
         assert [job["status"] for job in batch["jobs"]].count("queued") == 1
@@ -2528,6 +2761,8 @@ def test_ecom_auto_workflow_retries_adapts_next_and_completes(monkeypatch):
             "issues": ["镜头角度不明显"],
             "retry_instruction": "Use a strict 90-degree top-down view and center the complete unfolded stroller.",
             "next_instruction": "Use a two-column infographic layout with calmer side lighting.",
+            "retry_plan": {"subject_ratio_pct": 58, "camera_angle": "top"},
+            "next_plan": {"whitespace_pct": 40},
         },
         {
             "decision": "accept",
@@ -2535,6 +2770,7 @@ def test_ecom_auto_workflow_retries_adapts_next_and_completes(monkeypatch):
             "issues": [],
             "retry_instruction": "",
             "next_instruction": "Use a two-column infographic layout with calmer side lighting.",
+            "next_plan": {"composition": "two-column infographic layout with a clear reading hierarchy", "whitespace_pct": 40},
         },
         {
             "decision": "accept",
@@ -2564,6 +2800,10 @@ def test_ecom_auto_workflow_retries_adapts_next_and_completes(monkeypatch):
         assert retried_slot["job_id"] != first_job_id
         assert "strict 90-degree top-down view" in retried_slot["visual_plan"]["director_note"]
         assert "strict 90-degree top-down view" in retried_slot["compiled_prompt"]
+        assert retried_slot["visual_plan"]["subject_ratio_pct"] == 58
+        assert retried_slot["visual_plan"]["camera_angle"] == "top"
+        assert "product occupies about 58%" in retried_slot["compiled_prompt"]
+        assert "Required template structure:" in retried_slot["compiled_prompt"]
         assert image_studio.get_batch(project["batch_id"], user["id"])["created_jobs"] == 1
 
         image_studio._run_job(retried_slot["job_id"])
@@ -2575,6 +2815,9 @@ def test_ecom_auto_workflow_retries_adapts_next_and_completes(monkeypatch):
         assert next_slot["job_id"]
         assert "two-column infographic layout" in next_slot["visual_plan"]["director_note"]
         assert "two-column infographic layout" in next_slot["compiled_prompt"]
+        assert next_slot["visual_plan"]["whitespace_pct"] == 40
+        assert "keep at least 40% clean uncluttered whitespace" in next_slot["compiled_prompt"]
+        assert "Required template structure:" in next_slot["compiled_prompt"]
         assert image_studio.get_batch(project["batch_id"], user["id"])["created_jobs"] == 2
 
         image_studio._run_job(next_slot["job_id"])
