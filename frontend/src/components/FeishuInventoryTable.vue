@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import type { SkuResult } from '../types'
+import { formatFeishuField } from '../feishuFormat'
 import CopyableText from './CopyableText.vue'
 
 const props = defineProps<{
@@ -242,7 +243,9 @@ function isSkuColumn(column: string) {
 }
 
 function cellText(row: SkuResult, column: string) {
-  if (row.fields && column in row.fields) return row.fields[column] || '-'
+  if (row.fields && column in row.fields) {
+    return formatFeishuField(column, row.fields[column] || '') || '-'
+  }
   if (isSkuColumn(column)) return row.sku || '-'
   return '-'
 }

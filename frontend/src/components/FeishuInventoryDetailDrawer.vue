@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import type { SkuResult } from '../types'
+import { formatFeishuField } from '../feishuFormat'
 
 const props = defineProps<{
   modelValue: boolean
@@ -25,10 +26,13 @@ const fields = computed(() => {
     ? props.columns
     : Object.keys(props.item?.fields || {})
   return columns
-    .map((column) => ({
-      label: column,
-      value: props.item?.fields?.[column] ?? (column === props.item?.sku ? props.item?.sku : '') ?? '',
-    }))
+    .map((column) => {
+      const rawValue = props.item?.fields?.[column] ?? (column === props.item?.sku ? props.item?.sku : '') ?? ''
+      return {
+        label: column,
+        value: formatFeishuField(column, String(rawValue)),
+      }
+    })
     .filter((field) => String(field.value).trim())
 })
 
