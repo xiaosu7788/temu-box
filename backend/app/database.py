@@ -73,6 +73,32 @@ class InventoryItem(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
+class FeishuInventorySnapshot(Base):
+    __tablename__ = "feishu_inventory_snapshots"
+    company_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    source_name: Mapped[str] = mapped_column(String(255), default="SKU基础信息表", server_default="")
+    node_title: Mapped[str] = mapped_column(String(255), default="", server_default="")
+    columns_json: Mapped[str] = mapped_column(Text, default="[]", server_default="[]")
+    record_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    sku_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    synced_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+    )
+
+
+class FeishuInventoryItem(Base):
+    __tablename__ = "feishu_inventory_items"
+    company_id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    sku: Mapped[str] = mapped_column(String(255), primary_key=True)
+    position: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    payload_json: Mapped[str] = mapped_column(Text, default="{}", server_default="{}")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+    )
+
+
 class InventoryExclusion(Base):
     __tablename__ = "inventory_exclusions"
     company_id: Mapped[int] = mapped_column(Integer, primary_key=True, server_default="1", index=True)
@@ -1567,6 +1593,114 @@ def save_inventory_catalog(signature: dict, catalog: dict, category: Optional[st
         for sku, item in catalog.items():
             flag = item.get("manual_combo")
             session.add(InventoryItem(company_id=cid, inventory_version_id=version.id, sku=sku, manual_combo=bool(kept_flags.get(sku)) if flag is None else bool(flag), **{k: item.get(k) for k in ("price", "set_type", "source_sheet", "source_row", "source_column")}))
+
+
+def _feishu_company_id(company_id: Optional[int]) -> int:
+    return int(company_id or 0)
+
+
+def _feishu_snapshot_dict(row: FeishuInventorySnapshot) -> dict:
+    try:
+        columns = json.loads(row.columns_json or "[]")
+    except (json.JSONDecodeError, TypeError):
+        columns = []
+    if not isinstance(columns, list):
+        columns = []
+    return {
+        "company_id": row.company_id,
+        "source_name": row.source_name or "",
+        "node_title": row.node_title or "",
+        "columns": [str(column) for column in columns if str(column)],
+        "record_count": int(row.record_count or 0),
+        "sku_count": int(row.sku_count or 0),
+        "synced_at": row.synced_at.isoformat() if row.synced_at else "",
+    }
+
+
+def save_feishu_inventory_snapshot(
+    company_id: Optional[int],
+    catalog: dict,
+    columns: list[str],
+    *,
+    source_name: str = "SKU基础信息表",
+    node_title: str = "",
+    record_count: int = 0,
+) -> dict:
+    cid = _feishu_company_id(company_id)
+    now = datetime.now(timezone.utc)
+    with db_session() as session:
+        snapshot = session.get(FeishuInventorySnapshot, cid)
+        if snapshot is None:
+            snapshot = FeishuInventorySnapshot(company_id=cid)
+            session.add(snapshot)
+        snapshot.source_name = source_name or "SKU基础信息表"
+        snapshot.node_title = node_title or ""
+        snapshot.columns_json = json.dumps(
+            [str(column) for column in columns if str(column)],
+            ensure_ascii=False,
+        )
+        snapshot.record_count = int(record_count or 0)
+        snapshot.sku_count = len(catalog)
+        snapshot.synced_at = now
+        session.query(FeishuInventoryItem).filter(
+            FeishuInventoryItem.company_id == cid
+        ).delete(synchronize_session=False)
+        for position, (sku, item) in enumerate(catalog.items()):
+            session.add(
+                FeishuInventoryItem(
+                    company_id=cid,
+                    sku=str(sku),
+                    position=position,
+                    payload_json=json.dumps(item, ensure_ascii=False),
+                    updated_at=now,
+                )
+            )
+        session.flush()
+        return _feishu_snapshot_dict(snapshot)
+
+
+def get_feishu_inventory_snapshot(company_id: Optional[int]) -> Optional[dict]:
+    cid = _feishu_company_id(company_id)
+    with db_session() as session:
+        row = session.get(FeishuInventorySnapshot, cid)
+        return _feishu_snapshot_dict(row) if row else None
+
+
+def load_feishu_inventory(company_id: Optional[int]) -> tuple[Optional[dict], dict]:
+    cid = _feishu_company_id(company_id)
+    with db_session() as session:
+        snapshot = session.get(FeishuInventorySnapshot, cid)
+        if not snapshot:
+            return None, {}
+        rows = session.scalars(
+            select(FeishuInventoryItem)
+            .where(FeishuInventoryItem.company_id == cid)
+            .order_by(FeishuInventoryItem.position, FeishuInventoryItem.sku)
+        ).all()
+        catalog: dict[str, dict] = {}
+        for row in rows:
+            try:
+                item = json.loads(row.payload_json)
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if isinstance(item, dict):
+                catalog[row.sku] = item
+        return _feishu_snapshot_dict(snapshot), catalog
+
+
+def delete_feishu_inventory_snapshot(company_id: Optional[int] = None) -> int:
+    with db_session() as session:
+        query = session.query(FeishuInventoryItem)
+        snapshot_query = session.query(FeishuInventorySnapshot)
+        if company_id is not None:
+            cid = _feishu_company_id(company_id)
+            query = query.filter(FeishuInventoryItem.company_id == cid)
+            snapshot_query = snapshot_query.filter(FeishuInventorySnapshot.company_id == cid)
+        removed = query.delete(synchronize_session=False)
+        snapshot_query.delete(synchronize_session=False)
+        return int(removed or 0)
+
+
 def load_half_entries(company_id: int) -> dict:
     with db_session() as session:
         rows = session.scalars(select(HalfHeadcostSku).where(HalfHeadcostSku.company_id == int(company_id))).all()
@@ -2335,6 +2469,24 @@ def list_companies() -> list[dict]:
                 **_company_region_info(session, row.id),
             }
             for row in rows
+        ]
+
+
+def list_feishu_inventory_company_ids() -> list[int]:
+    from app.config import FEISHU_INVENTORY_COMPANY_CODE
+
+    with db_session() as session:
+        rows = session.scalars(
+            select(Company).where(Company.status == "active").order_by(Company.id)
+        ).all()
+        return [
+            int(row.id)
+            for row in rows
+            if str(row.inventory_profile or "").upper() == "FEISHU"
+            or (
+                FEISHU_INVENTORY_COMPANY_CODE
+                and str(row.code or "").lower() == FEISHU_INVENTORY_COMPANY_CODE
+            )
         ]
 
 

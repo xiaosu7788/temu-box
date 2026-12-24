@@ -99,6 +99,24 @@ CREDENTIAL_KEY = os.environ.get("CREDENTIAL_KEY", "").strip()
 # 会话有效期兜底（bridge 侧实测 22h+，这里只用于界面倒计时）
 STORE_SESSION_HOURS = max(1, int(os.environ.get("STORE_SESSION_HOURS", "22")))
 
+# 飞书 Wiki 多维表格库存源。目标公司通过公司 code 绑定，避免影响淼龙的 Excel 库存。
+FEISHU_APP_ID = os.environ.get("FEISHU_APP_ID", "").strip()
+FEISHU_APP_SECRET = os.environ.get("FEISHU_APP_SECRET", "").strip()
+FEISHU_USER_ACCESS_TOKEN = os.environ.get("FEISHU_USER_ACCESS_TOKEN", "").strip()
+FEISHU_REFRESH_TOKEN = os.environ.get("FEISHU_REFRESH_TOKEN", "").strip()
+FEISHU_USER_TOKEN_EXPIRES_AT = max(0, int(os.environ.get("FEISHU_USER_TOKEN_EXPIRES_AT", "0") or "0"))
+FEISHU_WIKI_URL = os.environ.get("FEISHU_WIKI_URL", "").strip()
+FEISHU_OAUTH_REDIRECT_URI = os.environ.get(
+    "FEISHU_OAUTH_REDIRECT_URI",
+    f"http://127.0.0.1:{API_PORT}/api/admin/feishu-oauth/callback",
+).strip()
+FEISHU_INVENTORY_COMPANY_CODE = os.environ.get("FEISHU_INVENTORY_COMPANY_CODE", "").strip().lower()
+FEISHU_INVENTORY_SOURCE_NAME = os.environ.get("FEISHU_INVENTORY_SOURCE_NAME", "SKU基础信息表").strip() or "SKU基础信息表"
+FEISHU_MAX_RECORDS = max(1, int(os.environ.get("FEISHU_MAX_RECORDS", "20000")))
+FEISHU_TOKEN_FILE = Path(
+    os.environ.get("FEISHU_TOKEN_FILE", DATA_DIR / "feishu_oauth_token.json")
+).resolve()
+
 
 def ensure_directories() -> None:
     for path in (DATA_DIR, INVENTORY_DIR, TASKS_DIR, LOGS_DIR, ACTIVITY_DIR, IMAGE_DIR, IMAGE_RESULTS_DIR, IMAGE_UPLOADS_DIR, IMAGE_THUMBNAILS_DIR, PDF_JOBS_DIR):

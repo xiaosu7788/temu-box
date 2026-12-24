@@ -45,6 +45,10 @@
 *::-webkit-scrollbar { display: none; width: 0; height: 0; }
 html { scrollbar-gutter: auto; }
 .el-scrollbar__bar { display: none !important; }
+/* 库存表需要常驻横向滚动条，避免被全局隐藏规则吃掉。 */
+.inventory-table-scroll .el-scrollbar__bar { display: block !important; }
+.inventory-table-scroll .el-scrollbar__bar.is-horizontal { height: 10px; bottom: 2px; }
+.inventory-table-scroll .el-scrollbar__thumb { background-color: rgba(102, 112, 133, 0.55); opacity: 1; }
 body { margin: 0; min-width: 320px; background: var(--surface-page); }
 button, input, textarea { font: inherit; }
 
@@ -244,6 +248,8 @@ a:focus-visible {
 .page-content--inventory { height: calc(100vh - var(--topbar-height)); padding-top: 18px; padding-bottom: 20px; }
 .page-content--admin-inventory { height: calc(100vh - var(--topbar-height)); padding-top: 18px; padding-bottom: 20px; }
 .page-content { width: 100%; max-width: none; padding: 20px 24px 44px; }
+.page-content.page-content--inventory,
+.page-content.page-content--admin-inventory { padding-bottom: 4px; }
 .page-content--fixed { height: calc(100vh - var(--topbar-height)); overflow: hidden; }
 .page-content--image { height: calc(100vh - var(--topbar-height)); padding: 8px 12px 10px; overflow: hidden; }
 
@@ -386,9 +392,9 @@ a:focus-visible {
   margin-bottom: 0;
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
-  padding: 16px 24px;
+  padding: 8px 14px;
   background: #fff;
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -403,28 +409,28 @@ a:focus-visible {
 }
 .inventory-toolbar__actions .el-upload { display: inline-flex; }
 
-.inventory-module--fixed { height: 100%; min-height: 0; display: flex; flex-direction: column; gap: 16px; overflow: hidden; }
+.inventory-module--fixed { height: 100%; min-height: 0; display: flex; flex-direction: column; gap: 8px; overflow: hidden; }
 .inventory-tabs--fixed { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
 .inventory-tabs--fixed > .el-tabs__content { min-height: 0; flex: 1 1 auto; overflow: hidden; }
 .inventory-tabs--fixed .el-tab-pane { height: 100%; min-height: 0; }
-.inventory-tabs--fixed .el-tab-pane:first-child { display: flex; flex-direction: column; gap: 16px; }
+.inventory-tabs--fixed .el-tab-pane:first-child { display: flex; flex-direction: column; gap: 8px; }
 .inventory-tabs--fixed .inventory-data-panel { min-height: 0; flex: 1 1 auto; display: flex; flex-direction: column; overflow: hidden; margin-bottom: 0; }
 .inventory-tabs--fixed .inventory-data-panel .section-heading { flex: 0 0 auto; }
 .inventory-tabs--fixed .inventory-search-row { flex: 0 0 auto; }
-.inventory-table-scroll { min-height: 0; flex: 1 1 auto; overflow: auto; }
-.inventory-pagination { flex: 0 0 auto; margin-bottom: 0; padding-top: 4px; background: white; }
+.inventory-table-scroll { min-height: 0; flex: 1 1 auto; overflow: hidden; }
+.inventory-pagination { flex: 0 0 auto; margin-bottom: 0; padding-top: 2px; background: white; }
 .inventory-tabs--fixed > .el-tabs__header { flex: 0 0 auto; }
-.admin-inventory-page--fixed { height: 100%; min-height: 0; display: flex; flex-direction: column; gap: 16px; overflow: hidden; }
+.admin-inventory-page--fixed { height: 100%; min-height: 0; display: flex; flex-direction: column; gap: 8px; overflow: hidden; }
 .admin-inventory-page--fixed > .section-band { margin-bottom: 0; }
 .admin-inventory-page--fixed .admin-inventory-data-panel { min-height: 0; flex: 1 1 auto; display: flex; flex-direction: column; overflow: hidden; }
 .admin-inventory-page--fixed .admin-inventory-data-panel .section-heading { flex: 0 0 auto; }
 .admin-inventory-page--fixed .admin-inventory-data-panel .inventory-search-row { flex: 0 0 auto; }
-.admin-inventory-page--fixed .admin-inventory-data-panel .inventory-table-scroll { min-height: 0; flex: 1 1 auto; overflow: auto; }
+.admin-inventory-page--fixed .admin-inventory-data-panel .inventory-table-scroll { min-height: 0; flex: 1 1 auto; overflow: hidden; }
 /* 后台库存管理复用标签结构：标签栏固定、内容区自适应，两个标签各自撑满可用高度 */
 .admin-inventory-tabs { flex: 1 1 auto; }
 .admin-inventory-tabs > .el-tabs__header { flex: 0 0 auto; }
 .admin-inventory-tabs > .el-tabs__content { min-height: 0; flex: 1 1 auto; overflow: hidden; }
-.admin-inventory-tabs .el-tab-pane { height: 100%; min-height: 0; display: flex; flex-direction: column; gap: 16px; }
+.admin-inventory-tabs .el-tab-pane { height: 100%; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
 .admin-inventory-tabs .admin-inventory-data-panel { min-height: 0; flex: 1 1 auto; margin-bottom: 0; }
 .admin-inventory-tabs .admin-half-headcost-panel,
 .admin-inventory-tabs .admin-weight-headcost-panel { min-height: 0; flex: 1 1 auto; }

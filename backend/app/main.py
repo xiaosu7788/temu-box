@@ -6,11 +6,12 @@ import logging
 import urllib.request
 import os
 from datetime import datetime
+from html import escape
 from pathlib import Path
 from typing import Optional
 
 from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -22,6 +23,7 @@ from app.config import (
     ADMIN_USERNAME,
     CLEANUP_INTERVAL_SECONDS,
     COOKIE_SECURE,
+    FEISHU_INVENTORY_COMPANY_CODE,
     INVENTORY_DIR,
     INVENTORY_PATH,
     MAX_UPLOAD_BYTES,
@@ -76,9 +78,9 @@ from app.database import (
     update_company_business_profile,
     get_activity_skc_rules,
 )
-from app.schemas import ActivitySkuRulesPayload, AdminUserBulkDeleteRequest, AdminUserBulkUpdateRequest, AdminUserUpdateRequest, CompanyBusinessProfileRequest, CompanyCreateRequest, CompanyUpdateRequest, HalfHeadcostCreateRequest, HalfHeadcostUpdateRequest, InventoryApplyRequest, InventoryItemCreateRequest, InventoryItemUpdateRequest, LoginRequest, PdfToolSettingsPayload, RegionCreateRequest, RegionUpdateRequest, RegisterRequest, SettingsPayload, SkuQueryRequest, StoreKefuActionRequest, StoreKefuBatchRequest, StoreKefuQueryBatchRequest, StoreKefuQueryRequest, StoreLoginRequest, SystemSettingsPayload, PermissionGroupCreateRequest, PermissionGroupUpdateRequest, UserApproveRequest, WeightHeadcostCreateRequest, WeightHeadcostUpdateRequest
+from app.schemas import ActivitySkuRulesPayload, AdminUserBulkDeleteRequest, AdminUserBulkUpdateRequest, AdminUserUpdateRequest, CompanyBusinessProfileRequest, CompanyCreateRequest, CompanyUpdateRequest, FeishuColumnOrderPayload, FeishuColumnWidthsPayload, FeishuSettingsPayload, HalfHeadcostCreateRequest, HalfHeadcostUpdateRequest, InventoryApplyRequest, InventoryItemCreateRequest, InventoryItemUpdateRequest, LoginRequest, PdfToolSettingsPayload, RegionCreateRequest, RegionUpdateRequest, RegisterRequest, SettingsPayload, SkuQueryRequest, StoreKefuActionRequest, StoreKefuBatchRequest, StoreKefuQueryBatchRequest, StoreKefuQueryRequest, StoreLoginRequest, SystemSettingsPayload, PermissionGroupCreateRequest, PermissionGroupUpdateRequest, UserApproveRequest, WeightHeadcostCreateRequest, WeightHeadcostUpdateRequest
 from app.services.auth import admin_access, admin_user, company_scope, current_user, hash_password, login_user, make_session, public_user, store_user, validate_username
-from app.services import audit, permissions, credential_cipher, product_create, product_templates, store_accounts, store_goods, store_kefu, store_kefu_actions, store_kefu_batch, store_kefu_retry, store_session, system, updater
+from app.services import audit, permissions, credential_cipher, feishu_settings, feishu_sync, product_create, product_templates, store_accounts, store_goods, store_kefu, store_kefu_actions, store_kefu_batch, store_kefu_retry, store_session, system, updater
 from app.services import image_brand_assets, image_ecom, image_studio
 from app.services import pdf_tools
 from app.services.pdf_jobs import pdf_job_manager
@@ -94,7 +96,8 @@ from app.services.activity import MAX_PREVIEW_PAGE_SIZE, MAX_PREVIEW_ROWS, PREVI
 from app.services.activity_tasks import activity_task_manager
 from app.services.monitoring import snapshot as monitoring_snapshot
 from app.services.regions import create_region, delete_region, get_region_profile, list_regions, region_snapshot, update_region
-from app.services.inventory import all_pending_uploads, apply_pending_upload, discard_pending_upload, filter_catalog_items, inventory_path_for, invalidate_cache, inventory_status, load_price_catalog, stage_pending_upload
+from app.services.inventory import all_pending_uploads, apply_pending_upload, discard_pending_upload, filter_catalog_items, inventory_path_for, inventory_source_available, invalidate_cache, inventory_status, load_price_catalog, stage_pending_upload
+from app.services.feishu_inventory import FeishuInventoryError
 from app.services.taskpool import QueueFullError
 from app.services.tasks import task_manager
 from app.version import info as version_info, version as app_version
@@ -234,6 +237,7 @@ def bootstrap_admin() -> None:
     pdf_tools.apply_settings(system.get())
     pdf_job_manager.apply_settings(system.get())
     cleanup_scheduler.start()
+    feishu_sync.feishu_sync_scheduler.start()
     # 线程只能 start 一次：多个 TestClient / 多次 startup 时保持幂等
     if not store_kefu_retry.scheduler.is_alive():
         store_kefu_retry.scheduler.start()
@@ -344,6 +348,10 @@ def status(user: dict = Depends(current_user), company: Optional[int] = Depends(
 
 def company_inventory_profile(company_id: Optional[int]) -> Optional[str]:
     """内部返回公司的库存 parser key；空值代表公司库存流程尚未启用。"""
+    if FEISHU_INVENTORY_COMPANY_CODE and company_id is not None:
+        company = get_company(company_id)
+        if company and str(company.get("code") or "").lower() == FEISHU_INVENTORY_COMPANY_CODE:
+            return "FEISHU"
     return get_company_inventory_profile(company_id)
 
 
@@ -1415,6 +1423,8 @@ def list_inventory_items(
         catalog = load_price_catalog(category=inventory_profile, company_id=company)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=f"{exc}，请联系管理员上传库存统计表") from exc
+    except FeishuInventoryError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     items = filter_catalog_items(
         catalog,
         query=query,
@@ -1433,6 +1443,8 @@ def list_inventory_items(
 async def stage_inventory_preview(request: Request, file: UploadFile = File(...), _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     from app.services.inventory import company_files_dir
     category = require_inventory_profile(company)
+    if category == "FEISHU":
+        raise HTTPException(status_code=409, detail="当前公司库存来自飞书，只读同步，不支持上传 Excel")
     # 候选文件放在本公司目录下：两家公司同时上传也不会互相覆盖
     base = company_files_dir(company) or INVENTORY_DIR
     base.mkdir(parents=True, exist_ok=True)
@@ -1460,6 +1472,8 @@ def get_pending_inventory(_admin: dict = Depends(admin_access), company: Optiona
 @app.post("/api/inventory/pending/apply")
 def apply_pending_inventory(payload: InventoryApplyRequest, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     category = require_inventory_profile(company)
+    if category == "FEISHU":
+        raise HTTPException(status_code=409, detail="当前公司库存来自飞书，只读同步，不支持应用 Excel 变更")
     keep_skus = sorted({sku.strip().upper() for sku in payload.keep_skus if sku.strip()})
     skip_skus = sorted({sku.strip().upper() for sku in payload.skip_skus if sku.strip()})
     try:
@@ -1496,6 +1510,8 @@ def discard_pending_inventory(request: Request, payload: Optional[InventoryApply
 async def upload_inventory(request: Request, file: UploadFile = File(...), _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     from app.services.inventory import inventory_path_for
     category = require_inventory_profile(company)
+    if category == "FEISHU":
+        raise HTTPException(status_code=409, detail="当前公司库存来自飞书，只读同步，不支持上传 Excel")
     destination = inventory_path_for(category, company)
     candidate = destination.with_name(f"库存统计表_{category}.candidate.xlsx")
     await save_upload(file, candidate)
@@ -1755,10 +1771,19 @@ def download_activity(job_id: str, user: dict = Depends(current_user)):
 @app.post("/api/inventory/rebuild")
 async def rebuild_inventory(request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     category = require_inventory_profile(company)
+    if category == "FEISHU":
+        from app.services.feishu_inventory import load_catalog
+
+        try:
+            catalog = await run_in_threadpool(lambda: load_catalog(company, force=True))
+        except FeishuInventoryError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        audit.record(_admin, "inventory.rebuild", "inventory", "SKU基础信息表", f"强制同步飞书库存，共 {len(catalog)} 个 SKU", request)
+        return {**inventory_status(category, company), "message": "飞书库存已同步", "sku_count": len(catalog)}
     invalidate_cache(category, company)
     catalog = await run_in_threadpool(lambda: load_price_catalog(category=category, company_id=company))
     audit.record(_admin, "inventory.rebuild", "inventory", "price_cache", f"重建公司库存缓存，共 {len(catalog)} 个 SKU", request)
-    return {"message": "库存缓存已重建", "sku_count": len(catalog), **inventory_status(category, company)}
+    return {**inventory_status(category, company), "message": "库存缓存已重建", "sku_count": len(catalog)}
 
 
 @app.get("/api/admin/inventory")
@@ -1792,6 +1817,8 @@ def admin_inventory_items(
         catalog = load_price_catalog(category=inventory_profile, company_id=company)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=f"{exc}，请先上传库存统计表") from exc
+    except FeishuInventoryError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     items = filter_catalog_items(
         catalog,
         query=query,
@@ -1812,6 +1839,8 @@ def admin_create_inventory_item(payload: InventoryItemCreateRequest, request: Re
     if not normalized:
         raise HTTPException(status_code=400, detail="SKU 不能为空")
     category = require_inventory_profile(company)
+    if category == "FEISHU":
+        raise HTTPException(status_code=409, detail="当前公司库存来自飞书，只读同步，不支持手工新增")
     try:
         item = create_inventory_item(normalized, payload.price, payload.set_type.strip() or "单品", category, payload.manual_combo, company)
     except ValueError as exc:
@@ -1827,6 +1856,8 @@ def admin_update_inventory_item(sku: str, payload: InventoryItemUpdateRequest, r
     if not old_sku or not normalized:
         raise HTTPException(status_code=400, detail="SKU 不能为空")
     category = require_inventory_profile(company)
+    if category == "FEISHU":
+        raise HTTPException(status_code=409, detail="当前公司库存来自飞书，只读同步，不支持手工编辑")
     try:
         item = update_inventory_item(old_sku, normalized, payload.price, payload.set_type.strip() or "单品", category, payload.manual_combo, company)
     except ValueError as exc:
@@ -1841,6 +1872,8 @@ def admin_update_inventory_item(sku: str, payload: InventoryItemUpdateRequest, r
 def admin_delete_inventory_item(sku: str, request: Request, _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     normalized = sku.strip().upper()
     category = require_inventory_profile(company)
+    if category == "FEISHU":
+        raise HTTPException(status_code=409, detail="当前公司库存来自飞书，只读同步，不支持删除")
     if not normalized or not delete_inventory_item(normalized, category, company):
         raise HTTPException(status_code=404, detail="库存 SKU 不存在")
     audit.record(_admin, "inventory.item_delete", "inventory_item", normalized, f"删除库存明细：{normalized}", request)
@@ -1853,9 +1886,12 @@ async def query_skus(request: SkuQueryRequest, _user: dict = Depends(current_use
     if not normalized:
         raise HTTPException(status_code=400, detail="请输入至少一个 SKU")
     profile = require_inventory_profile(company)
-    catalog = await run_in_threadpool(
-        lambda: load_price_catalog(category=profile, company_id=company)
-    )
+    try:
+        catalog = await run_in_threadpool(
+            lambda: load_price_catalog(category=profile, company_id=company)
+        )
+    except FeishuInventoryError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     results = []
     for sku in normalized:
         item = catalog.get(sku)
@@ -2046,8 +2082,8 @@ async def create_task(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     bound_inventory = require_inventory_profile(company)
-    if not inventory_path_for(bound_inventory, company).exists():
-        raise HTTPException(status_code=409, detail="服务器尚未配置公司库存统计表")
+    if not inventory_source_available(bound_inventory, company):
+        raise HTTPException(status_code=409, detail="服务器尚未配置公司库存数据源")
     task = task_manager.create(
         sales.filename or "销售订单.xlsx",
         delivery.filename or "派送订单.xlsx",
@@ -2787,6 +2823,7 @@ def admin_get_system_settings(_admin: dict = Depends(admin_access)):
             "last_run_at": cleanup_scheduler.last_run_at,
             "last_result": cleanup_scheduler.last_run,
         },
+        "feishu_sync": feishu_sync.feishu_sync_scheduler.status(),
     }
 
 
@@ -2807,7 +2844,149 @@ def admin_update_system_settings(payload: SystemSettingsPayload, request: Reques
             "orders": task_manager.pool_stats(),
             "activities": activity_task_manager.pool_stats(),
         },
+        "feishu_sync": feishu_sync.feishu_sync_scheduler.status(),
     }
+
+
+@app.get("/api/admin/feishu-settings")
+def admin_get_feishu_settings(_admin: dict = Depends(admin_access)):
+    return feishu_settings.get_admin_view()
+
+
+@app.put("/api/admin/feishu-settings")
+def admin_update_feishu_settings(
+    payload: FeishuSettingsPayload,
+    request: Request,
+    _admin: dict = Depends(admin_access),
+):
+    try:
+        result = feishu_settings.save_admin(payload.model_dump())
+    except feishu_settings.FeishuSettingsError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    from app.services import feishu_inventory
+
+    feishu_inventory.invalidate_all_caches()
+    audit.record(
+        _admin,
+        "feishu_settings.update",
+        "settings",
+        "feishu",
+        "更新飞书库存凭证",
+        request,
+    )
+    return result
+
+
+def _feishu_oauth_page(title: str, message: str, *, success: bool) -> str:
+    color = "#16855b" if success else "#c45656"
+    notify = (
+        "<script>if (window.opener) window.opener.postMessage('feishu-oauth-success', '*');</script>"
+        if success
+        else ""
+    )
+    return (
+        "<!doctype html><html lang='zh-CN'><meta charset='utf-8'>"
+        "<title>飞书授权</title>"
+        "<body style='margin:0;padding:48px 24px;font-family:system-ui,sans-serif;"
+        "color:#1d2939;text-align:center;background:#f7f9fc;'>"
+        f"<h2 style='color:{color};font-size:22px;'>{escape(title)}</h2>"
+        f"<p style='font-size:14px;color:#667085;'>{escape(message)}</p>"
+        f"{notify}</body></html>"
+    )
+
+
+@app.get("/api/admin/feishu-oauth/start")
+def admin_start_feishu_oauth(_admin: dict = Depends(admin_access)):
+    try:
+        authorization_url = feishu_settings.oauth_authorization_url()
+    except feishu_settings.FeishuSettingsError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return RedirectResponse(authorization_url, status_code=302)
+
+
+@app.get("/api/admin/feishu-oauth/callback")
+def admin_finish_feishu_oauth(
+    code: str = Query("", max_length=2048),
+    state: str = Query("", max_length=2048),
+    error: str = Query("", max_length=256),
+    error_description: str = Query("", max_length=2048),
+):
+    if error:
+        message = error_description or error
+        return HTMLResponse(
+            _feishu_oauth_page("飞书授权失败", message, success=False),
+            status_code=400,
+        )
+    try:
+        feishu_settings.complete_oauth(code, state)
+    except feishu_settings.FeishuSettingsError as exc:
+        return HTMLResponse(
+            _feishu_oauth_page("飞书授权失败", str(exc), success=False),
+            status_code=400,
+        )
+    return HTMLResponse(
+        _feishu_oauth_page(
+            "飞书授权成功",
+            "已保存授权凭证，可以关闭此页面并返回后台设置。",
+            success=True,
+        )
+    )
+
+
+@app.get("/api/admin/feishu-columns")
+def admin_get_feishu_columns(_admin: dict = Depends(admin_access)):
+    from app.services import feishu_inventory
+
+    return {"columns": feishu_inventory.available_columns()}
+
+
+@app.put("/api/admin/feishu-columns")
+def admin_update_feishu_columns(
+    payload: FeishuColumnOrderPayload,
+    request: Request,
+    _admin: dict = Depends(admin_access),
+):
+    from app.services import feishu_inventory
+
+    try:
+        saved = feishu_settings.save_column_order(payload.columns)
+    except feishu_settings.FeishuSettingsError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    audit.record(
+        _admin,
+        "feishu_columns.update",
+        "settings",
+        "feishu",
+        "更新飞书库存列顺序",
+        request,
+    )
+    return {"columns": feishu_inventory.available_columns(), "saved": saved}
+
+
+@app.get("/api/admin/feishu-column-widths")
+def admin_get_feishu_column_widths(_admin: dict = Depends(admin_access)):
+    return {"widths": feishu_settings.get_column_widths()}
+
+
+@app.put("/api/admin/feishu-column-widths")
+def admin_update_feishu_column_widths(
+    payload: FeishuColumnWidthsPayload,
+    request: Request,
+    _admin: dict = Depends(admin_access),
+):
+    try:
+        widths = feishu_settings.save_column_widths(payload.widths)
+    except feishu_settings.FeishuSettingsError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    audit.record(
+        _admin,
+        "feishu_column_widths.update",
+        "settings",
+        "feishu",
+        "更新飞书库存列宽",
+        request,
+    )
+    return {"widths": widths}
 
 
 # ==================== 工具箱 ====================

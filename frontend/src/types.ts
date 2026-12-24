@@ -5,6 +5,13 @@ export interface InventoryStatus {
   sku_count: number
   size: number | null
   modified_at: string | null
+  source_type?: 'excel' | 'feishu'
+  source_name?: string
+  read_only?: boolean
+  configured?: boolean
+  message?: string
+  columns?: string[]
+  column_widths?: Record<string, number>
   /** 公司未配置库存解析逻辑时为 false；解析器标识不向前端公开。 */
   inventory_enabled?: boolean
   /** 头程减半名单与克重计算头程仅适用于淼龙。 */
@@ -66,6 +73,18 @@ export interface SkuResult {
   source_row?: number
   source_column?: number
   manual_combo?: boolean
+  product_name?: string
+  parent_sku?: string
+  supplier?: string
+  brand?: string
+  model?: string
+  product_status?: string
+  product_stage?: string
+  material?: string
+  de_price?: string
+  cn_hs_code?: string
+  record_id?: string
+  fields?: Record<string, string>
 }
 
 export interface HalfHeadcostItem {
@@ -1073,6 +1092,8 @@ export interface SystemSettings {
   pdf_word_timeout_seconds: number
   pdf_image_dpi: number
   pdf_conversion_workers: number
+  feishu_sync_enabled: boolean
+  feishu_sync_interval_hours: number
 }
 
 export interface TaskPoolStats {
@@ -1085,11 +1106,50 @@ export interface TaskPoolStats {
 export interface SystemSettingsInfo {
   settings: SystemSettings
   pools: { orders: TaskPoolStats; activities: TaskPoolStats }
+  feishu_sync?: {
+    running: boolean
+    last_run_at: string | null
+    last_result: Record<string, unknown> | null
+    last_error: string
+  }
   cleanup: {
     interval_seconds: number
     last_run_at: string | null
     last_result: CleanupResult | null
   }
+}
+
+export type FeishuSettingsSource = 'database' | 'environment' | 'token_file' | 'none'
+
+export interface FeishuSettingsInfo {
+  app_id: string
+  app_id_source: FeishuSettingsSource
+  app_secret_configured: boolean
+  app_secret_source: FeishuSettingsSource
+  user_access_token_configured: boolean
+  user_access_token_source: FeishuSettingsSource
+  refresh_token_configured: boolean
+  refresh_token_source: FeishuSettingsSource
+  credential_key_available: boolean
+  oauth_redirect_uri: string
+  updated_at: string
+  error: string
+}
+
+export interface FeishuSettingsPayload {
+  app_id: string
+  app_secret: string
+  user_access_token: string
+  refresh_token: string
+}
+
+export interface FeishuColumnOrderInfo {
+  columns: string[]
+  saved?: string[]
+}
+
+export interface FeishuColumnWidthsPayload {
+  widths: Record<string, number>
 }
 
 export interface CleanupResult {

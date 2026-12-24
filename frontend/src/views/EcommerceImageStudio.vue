@@ -6,6 +6,7 @@ import { createImageGalleryZip, downloadBlob } from '../imageGalleryArchive'
 import { storeImageStudioEditHandoff } from '../imageStudioHandoff'
 import {
   controlEcommerceProject,
+  createAdminEcommerceTemplate,
   createEcommerceProject,
   createEcommerceAssistTask,
   decideEcommerceWorkflow,
@@ -33,8 +34,9 @@ import {
   uploadImageReference,
   uploadImageBrandAsset,
 } from '../api'
-import type { EcomAssistSuggestion, EcomAssistTask, EcomCatalog, EcomLibraries, EcomMissingInfo, EcomPackageSlot, EcomPlatformRule, EcomProject, EcomProjectSlot, EcomReferenceState, EcomSlotCopy, EcomTemplate, EcomWorkflowMode, EcomWorkflowReview, ImageBrandAsset, ImageJobAsset, ImageMaterial, ImageUsage } from '../api'
-import { confirmAction, notifyError, notifySuccess, notifyWarning } from '../feedback'
+import type { EcomAssistSuggestion, EcomAssistTask, EcomCatalog, EcomLibraries, EcomMissingInfo, EcomPackageSlot, EcomPlatformRule, EcomProject, EcomProjectSlot, EcomReferenceState, EcomSlotCopy, EcomStructureSpec, EcomTemplate, EcomVisualPlan, EcomWorkflowMode, EcomWorkflowReview, ImageBrandAsset, ImageJobAsset, ImageMaterial, ImageUsage } from '../api'
+import { confirmAction, notifyError, notifySuccess, notifyWarning, promptText } from '../feedback'
+import { canAdminModule } from '../permissions'
 
 const DEFAULT_STYLE = {
   visual_direction: '高级商业电商视觉系统',
@@ -50,6 +52,44 @@ const DEFAULT_STYLE = {
   negative: '水印、假 Logo、商品变形、重复商品、乱码文字',
 }
 const SECTION_LABELS: Record<string, string> = { hero: '主图', detail: '详情页', marketing: '营销图' }
+const CAMERA_ANGLE_OPTIONS = [
+  { value: '', label: '保持当前' },
+  { value: 'front', label: '正面' },
+  { value: 'side', label: '侧面' },
+  { value: 'top', label: '俯视' },
+  { value: 'rear', label: '背面' },
+  { value: 'low', label: '低角度' },
+  { value: 'macro', label: '微距' },
+  { value: 'scene', label: '场景' },
+  { value: 'model', label: '模特' },
+]
+const FRAMING_OPTIONS = [
+  { value: '', label: '保持当前' },
+  { value: 'full', label: '全景' },
+  { value: 'mid', label: '中景' },
+  { value: 'close', label: '近景' },
+  { value: 'macro', label: '特写' },
+]
+const PRESENTATION_OPTIONS = [
+  { value: 'none', label: '无文字' },
+  { value: 'poster', label: '海报' },
+  { value: 'comparison', label: '对比' },
+  { value: 'pain-points', label: '痛点' },
+  { value: 'infographic', label: '信息图' },
+  { value: 'callouts', label: '标注' },
+  { value: 'steps', label: '步骤' },
+  { value: 'social', label: '社媒' },
+  { value: 'benefits', label: '利益点' },
+  { value: 'badges', label: '徽标' },
+  { value: 'coverage', label: '场景覆盖' },
+  { value: 'dimensions', label: '尺寸' },
+  { value: 'closing', label: '收尾' },
+]
+const IDENTITY_MODE_OPTIONS = [
+  { value: 'same_product', label: '同一商品' },
+  { value: 'comparison_competitor', label: '对比商品' },
+  { value: 'multi_component', label: '多部件' },
+]
 const WORKFLOW_MODE_LABELS: Record<EcomWorkflowMode, string> = {
   batch: '整组批量',
   step: '逐张确认',
@@ -132,6 +172,10 @@ const savingDetailAsset = ref(false)
 const detailPromptExpanded = ref(false)
 const slotCopyDialogVisible = ref(false)
 const slotCopyIndex = ref(-1)
+const visualPlanDialogVisible = ref(false)
+const visualPlanIndex = ref(-1)
+const visualPlanHasStructure = ref(false)
+const savingStructureTemplate = ref(false)
 const slotCopyForm = reactive({
   headline: '',
   subtitle: '',
@@ -141,6 +185,37 @@ const slotCopyForm = reactive({
   labels: '',
   cta: '',
   price: '',
+})
+const visualPlanForm = reactive({
+  scene: '',
+  pose: '',
+  composition: '',
+  background: '',
+  lighting: '',
+  props: '',
+  focus: '',
+  copy_space: '',
+  creative_direction: '',
+  category_direction: '',
+  creative_prompt: '',
+  camera_angle: '',
+  framing: '',
+  subject_ratio_pct: undefined as number | undefined,
+  whitespace_pct: undefined as number | undefined,
+})
+const structurePlanForm = reactive({
+  name: '',
+  purpose: '',
+  required_elements: '',
+  information_elements: '',
+  quality_rubric: '',
+  layout: '',
+  allowed_camera_angles: [] as string[],
+  default_framing: 'full',
+  presentation: 'none',
+  identity_mode: 'same_product',
+  subject_ratio_pct: undefined as number | undefined,
+  whitespace_pct: undefined as number | undefined,
 })
 const referenceInput = ref<HTMLInputElement | null>(null)
 const references = ref<Array<{ id: string; url: string; filename: string; mime: string; readonly?: boolean }>>([])
@@ -359,6 +434,8 @@ const workflowIsLastSlot = computed(() => Boolean(
   && activeWorkflow.value.current_order_index + 1 >= activeProject.value.slot_total,
 ))
 const slotCopyTitle = computed(() => slots.value[slotCopyIndex.value]?.title || '槽位文案')
+const visualPlanTitle = computed(() => slots.value[visualPlanIndex.value]?.title || '视觉方案')
+const canManageImageTemplates = computed(() => canAdminModule('image'))
 
 function splitList(value: string) {
   return value.split(/[\n,，、]+/).map((item) => item.trim()).filter(Boolean)
@@ -456,6 +533,9 @@ function addTemplate(template: EcomTemplate, section?: 'hero' | 'detail' | 'mark
     ),
     enabled: true,
     use_reference: true,
+    structure_spec: template.structure_spec && Object.keys(template.structure_spec).length
+      ? { ...template.structure_spec }
+      : undefined,
   })
   templateDialogVisible.value = false
 }
@@ -524,6 +604,149 @@ function clearSlotCopy() {
   slotCopyForm.labels = ''
   slotCopyForm.cta = ''
   slotCopyForm.price = ''
+}
+
+function openVisualPlanDialog(index: number) {
+  const slot = slots.value[index]
+  if (!slot) return
+  visualPlanIndex.value = index
+  const plan = slot.visual_plan || {}
+  visualPlanForm.scene = plan.scene || ''
+  visualPlanForm.pose = plan.pose || ''
+  visualPlanForm.composition = plan.composition || ''
+  visualPlanForm.background = plan.background || ''
+  visualPlanForm.lighting = plan.lighting || ''
+  visualPlanForm.props = plan.props || ''
+  visualPlanForm.focus = plan.focus || ''
+  visualPlanForm.copy_space = plan.copy_space || ''
+  visualPlanForm.creative_direction = plan.creative_direction || ''
+  visualPlanForm.category_direction = plan.category_direction || ''
+  visualPlanForm.creative_prompt = plan.creative_prompt || ''
+  visualPlanForm.camera_angle = plan.camera_angle || ''
+  visualPlanForm.framing = plan.framing || ''
+  visualPlanForm.subject_ratio_pct = plan.subject_ratio_pct
+  visualPlanForm.whitespace_pct = plan.whitespace_pct
+  const structure = slot.structure_spec
+  visualPlanHasStructure.value = slot.template_id === 'ai-dynamic'
+    || Boolean(structure && Object.keys(structure).length)
+  structurePlanForm.name = structure?.name || ''
+  structurePlanForm.purpose = structure?.purpose || ''
+  structurePlanForm.required_elements = (structure?.required_elements || []).join('\n')
+  structurePlanForm.information_elements = (structure?.information_elements || []).join('\n')
+  structurePlanForm.quality_rubric = (structure?.quality_rubric || []).join('\n')
+  structurePlanForm.layout = structure?.layout || ''
+  structurePlanForm.allowed_camera_angles = [...(structure?.allowed_camera_angles || [])]
+  structurePlanForm.default_framing = structure?.default_framing || 'full'
+  structurePlanForm.presentation = structure?.presentation || 'none'
+  structurePlanForm.identity_mode = structure?.identity_mode || 'same_product'
+  structurePlanForm.subject_ratio_pct = structure?.subject_ratio_pct
+  structurePlanForm.whitespace_pct = structure?.whitespace_pct
+  visualPlanDialogVisible.value = true
+}
+
+function structureFromForm(existing?: EcomStructureSpec): EcomStructureSpec {
+  const next: EcomStructureSpec = {
+    ...(existing || {}),
+    version: 1,
+    name: structurePlanForm.name.trim(),
+    purpose: structurePlanForm.purpose.trim(),
+    required_elements: structurePlanForm.required_elements.split(/\n+/).map((item) => item.trim()).filter(Boolean),
+    information_elements: structurePlanForm.information_elements.split(/\n+/).map((item) => item.trim()).filter(Boolean),
+    quality_rubric: structurePlanForm.quality_rubric.split(/\n+/).map((item) => item.trim()).filter(Boolean),
+    layout: structurePlanForm.layout.trim(),
+    allowed_camera_angles: [...structurePlanForm.allowed_camera_angles],
+    default_framing: structurePlanForm.default_framing,
+    presentation: structurePlanForm.presentation,
+    identity_mode: structurePlanForm.identity_mode as EcomStructureSpec['identity_mode'],
+  }
+  for (const key of ['subject_ratio_pct', 'whitespace_pct'] as const) {
+    const value = structurePlanForm[key]
+    if (typeof value === 'number' && Number.isFinite(value)) next[key] = value
+    else delete next[key]
+  }
+  return next
+}
+
+function saveVisualPlanDialog() {
+  const index = visualPlanIndex.value
+  const slot = slots.value[index]
+  if (!slot) return
+  const original = JSON.stringify(slot.visual_plan || {})
+  const originalStructure = JSON.stringify(slot.structure_spec || {})
+  const nextPlan: Record<string, unknown> = { ...(slot.visual_plan || {}) }
+  const textValues: Record<string, string> = {
+    scene: visualPlanForm.scene.trim(),
+    pose: visualPlanForm.pose.trim(),
+    composition: visualPlanForm.composition.trim(),
+    background: visualPlanForm.background.trim(),
+    lighting: visualPlanForm.lighting.trim(),
+    props: visualPlanForm.props.trim(),
+    focus: visualPlanForm.focus.trim(),
+    copy_space: visualPlanForm.copy_space.trim(),
+    creative_direction: visualPlanForm.creative_direction.trim(),
+    category_direction: visualPlanForm.category_direction.trim(),
+    creative_prompt: visualPlanForm.creative_prompt.trim(),
+    camera_angle: visualPlanForm.camera_angle,
+    framing: visualPlanForm.framing,
+  }
+  for (const [key, value] of Object.entries(textValues)) {
+    if (value) nextPlan[key] = value
+    else delete nextPlan[key]
+  }
+  for (const key of ['subject_ratio_pct', 'whitespace_pct'] as const) {
+    const value = visualPlanForm[key]
+    if (typeof value === 'number' && Number.isFinite(value)) nextPlan[key] = value
+    else delete nextPlan[key]
+  }
+  const nextStructure = visualPlanHasStructure.value
+    ? structureFromForm(slot.structure_spec)
+    : undefined
+  if (JSON.stringify(nextPlan) !== original || (nextStructure && JSON.stringify(nextStructure) !== originalStructure)) {
+    const nextSlot = { ...slot }
+    if (Object.keys(nextPlan).length) {
+      nextPlan.origin = 'ai'
+      nextSlot.visual_plan = nextPlan as EcomVisualPlan
+    } else {
+      delete nextSlot.visual_plan
+    }
+    if (nextStructure) nextSlot.structure_spec = nextStructure
+    slots.value[index] = nextSlot
+    slotsManuallyEdited.value = true
+  }
+  visualPlanDialogVisible.value = false
+}
+
+async function saveStructureAsTemplate() {
+  const index = visualPlanIndex.value
+  const slot = slots.value[index]
+  if (!slot || savingStructureTemplate.value) return
+  const name = await promptText('模板名称', '保存为模板', {
+    initialValue: structurePlanForm.name || slot.title,
+  })
+  if (!name) return
+  const structure = structureFromForm(slot.structure_spec)
+  const suffix = Date.now().toString(36) + Math.random().toString(36).slice(2, 5)
+  savingStructureTemplate.value = true
+  try {
+    await createAdminEcommerceTemplate({
+      id: `ai-${suffix}`,
+      name,
+      groups: [slot.section],
+      keywords: [slot.title, structure.image_type || ''].filter(Boolean),
+      prompt_template: {
+        type: structure.image_type || name,
+        composition: structure.composition || structure.layout || name,
+      },
+      structure_spec: structure,
+      supports_image_reference: true,
+    })
+    catalog.value = await getEcommerceCatalog()
+    notifySuccess(`已保存模板「${name}」`)
+  } catch (error) {
+    notifyError(error)
+  } finally {
+    savingStructureTemplate.value = false
+  }
 }
 
 async function onReferenceFiles(files: FileList | null) {
@@ -993,7 +1216,10 @@ async function reuseProjectConfiguration() {
   const project = activeProject.value
   if (!project || reusingProject.value) return
   const availableTemplateIds = new Set((catalog.value?.templates || []).map((item) => item.id))
-  const reusableSlots = project.slots.filter((slot) => availableTemplateIds.has(slot.template_id))
+  const reusableSlots = project.slots.filter((slot) => (
+    availableTemplateIds.has(slot.template_id)
+    || (slot.template_id === 'ai-dynamic' && Boolean(slot.structure_spec))
+  ))
   const skippedCount = project.slots.length - reusableSlots.length
   if (!reusableSlots.length) {
     notifyError(new Error('该项目使用的电商模板均已停用，无法复制配置。'))
@@ -1069,6 +1295,8 @@ async function reuseProjectConfiguration() {
       use_reference: slot.use_reference !== false,
       copy: slot.copy && Object.keys(slot.copy).length ? { ...slot.copy } : undefined,
       visual_plan: slot.visual_plan ? { ...slot.visual_plan } : undefined,
+      structure_spec: slot.structure_spec ? { ...slot.structure_spec } : undefined,
+      template_basis: slot.template_basis ? [...slot.template_basis] : undefined,
     }))
     slotsManuallyEdited.value = true
     const referenceIds = Array.isArray(params.references)
@@ -1589,10 +1817,11 @@ onBeforeUnmount(() => {
             <div v-for="(slot, index) in slots" :key="slot.slot_key" class="ecom-slot-row" :class="{ off: slot.enabled === false }">
               <el-checkbox v-model="slot.enabled" />
               <div><strong>{{ slot.title }}</strong><small>{{ SECTION_LABELS[slot.section] }} · {{ slot.template_name }} · {{ slot.size }}</small></div>
-              <el-select v-model="slot.variant" size="small" placeholder="默认风格" @change="changeSlotVariant(slot)">
+              <el-select v-if="slot.template_id !== 'ai-dynamic'" v-model="slot.variant" size="small" placeholder="默认风格" @change="changeSlotVariant(slot)">
                 <el-option label="默认风格" value="" />
                 <el-option v-for="variant in variantsFor(slot.template_id)" :key="variant.key" :label="variant.description || variant.key" :value="variant.key" />
               </el-select>
+              <span v-else aria-hidden="true" />
               <el-input-number
                 :model-value="workflowMode === 'batch' ? slot.candidate_count : 1"
                 :min="1"
@@ -1603,6 +1832,14 @@ onBeforeUnmount(() => {
                 @update:model-value="(value: number | undefined) => setSlotCandidateCount(slot, value)"
               />
               <div class="ecom-slot-actions">
+                <el-button
+                  link
+                  :type="slot.visual_plan ? 'primary' : undefined"
+                  :icon="Picture"
+                  :aria-label="`编辑${slot.title}视觉方案`"
+                  :title="slot.visual_plan ? '编辑视觉方案' : '设置视觉方案'"
+                  @click="openVisualPlanDialog(index)"
+                />
                 <el-button
                   link
                   :type="slot.copy && Object.keys(slot.copy).length ? 'primary' : undefined"
@@ -1808,6 +2045,7 @@ onBeforeUnmount(() => {
     >
       <div class="ecom-missing-info">
         <label v-if="missingInfoKeys.has('category')">商品类目<el-input v-model="form.category" maxlength="80" placeholder="例如：母婴出行" /></label>
+        <label v-if="missingInfoKeys.has('description')">商品说明<el-input v-model="form.description" type="textarea" :rows="3" maxlength="2000" placeholder="补充商品结构、使用场景、包装内容或对比信息" /></label>
         <label v-if="missingInfoKeys.has('material')">材质与表面<el-input v-model="form.material" maxlength="500" placeholder="例如：磨砂铝合金、织物" /></label>
         <label v-if="missingInfoKeys.has('dimensions')">尺寸规格<el-input v-model="form.dimensions" maxlength="500" placeholder="例如：高 110cm，宽 58cm" /></label>
         <label v-if="missingInfoKeys.has('selling_points')">核心卖点<el-input v-model="form.sellingPointsText" type="textarea" :rows="3" placeholder="每行一条" /></label>
@@ -1990,6 +2228,88 @@ onBeforeUnmount(() => {
     </el-dialog>
 
     <el-dialog
+      v-model="visualPlanDialogVisible"
+      :title="`视觉方案 · ${visualPlanTitle}`"
+      width="min(720px, 95vw)"
+      append-to-body
+      :close-on-click-modal="false"
+    >
+      <div class="ecom-visual-plan-dialog">
+        <div class="ecom-field-grid">
+          <label>
+            镜头角度
+            <el-select v-model="visualPlanForm.camera_angle">
+              <el-option v-for="item in CAMERA_ANGLE_OPTIONS" :key="item.value" :label="item.label" :value="item.value" />
+            </el-select>
+          </label>
+          <label>
+            取景
+            <el-select v-model="visualPlanForm.framing">
+              <el-option v-for="item in FRAMING_OPTIONS" :key="item.value" :label="item.label" :value="item.value" />
+            </el-select>
+          </label>
+          <label>主体占比 %<el-input-number v-model="visualPlanForm.subject_ratio_pct" :min="20" :max="65" controls-position="right" /></label>
+          <label>留白 %<el-input-number v-model="visualPlanForm.whitespace_pct" :min="20" :max="60" controls-position="right" /></label>
+        </div>
+        <div class="ecom-field-grid">
+          <label>场景<el-input v-model="visualPlanForm.scene" maxlength="220" /></label>
+          <label>姿态<el-input v-model="visualPlanForm.pose" maxlength="220" /></label>
+          <label>背景<el-input v-model="visualPlanForm.background" maxlength="180" /></label>
+          <label>光线<el-input v-model="visualPlanForm.lighting" maxlength="180" /></label>
+          <label>道具<el-input v-model="visualPlanForm.props" maxlength="140" /></label>
+          <label>聚焦<el-input v-model="visualPlanForm.focus" maxlength="180" /></label>
+          <label>文字留白<el-input v-model="visualPlanForm.copy_space" maxlength="160" /></label>
+        </div>
+        <label class="ecom-textarea-field">构图<el-input v-model="visualPlanForm.composition" type="textarea" :rows="2" maxlength="260" /></label>
+        <div class="ecom-field-grid">
+          <label>创意方向<el-input v-model="visualPlanForm.creative_direction" maxlength="320" /></label>
+          <label>品类方向<el-input v-model="visualPlanForm.category_direction" maxlength="180" /></label>
+        </div>
+        <label class="ecom-textarea-field">AI 创意提示词<el-input v-model="visualPlanForm.creative_prompt" type="textarea" :rows="6" maxlength="1800" /></label>
+        <section v-if="visualPlanHasStructure" class="ecom-structure-editor">
+          <strong>动态结构</strong>
+          <div class="ecom-field-grid">
+            <label>结构名称<el-input v-model="structurePlanForm.name" maxlength="160" /></label>
+            <label>用途<el-input v-model="structurePlanForm.purpose" maxlength="500" /></label>
+            <label>文字布局
+              <el-select v-model="structurePlanForm.presentation">
+                <el-option v-for="item in PRESENTATION_OPTIONS" :key="item.value" :label="item.label" :value="item.value" />
+              </el-select>
+            </label>
+            <label>商品关系
+              <el-select v-model="structurePlanForm.identity_mode">
+                <el-option v-for="item in IDENTITY_MODE_OPTIONS" :key="item.value" :label="item.label" :value="item.value" />
+              </el-select>
+            </label>
+            <label>默认取景
+              <el-select v-model="structurePlanForm.default_framing">
+                <el-option v-for="item in FRAMING_OPTIONS.filter((item) => item.value)" :key="item.value" :label="item.label" :value="item.value" />
+              </el-select>
+            </label>
+            <label>允许镜头
+              <el-select v-model="structurePlanForm.allowed_camera_angles" multiple>
+                <el-option v-for="item in CAMERA_ANGLE_OPTIONS.filter((item) => item.value)" :key="item.value" :label="item.label" :value="item.value" />
+              </el-select>
+            </label>
+            <label>主体占比 %<el-input-number v-model="structurePlanForm.subject_ratio_pct" :min="20" :max="65" controls-position="right" /></label>
+            <label>留白 %<el-input-number v-model="structurePlanForm.whitespace_pct" :min="20" :max="60" controls-position="right" /></label>
+          </div>
+          <label class="ecom-textarea-field">布局<el-input v-model="structurePlanForm.layout" type="textarea" :rows="2" maxlength="500" /></label>
+          <div class="ecom-field-grid">
+            <label>必需元素<el-input v-model="structurePlanForm.required_elements" type="textarea" :rows="3" placeholder="每行一条" /></label>
+            <label>信息组件<el-input v-model="structurePlanForm.information_elements" type="textarea" :rows="3" placeholder="每行一条" /></label>
+            <label>验收标准<el-input v-model="structurePlanForm.quality_rubric" type="textarea" :rows="3" placeholder="每行一条" /></label>
+          </div>
+        </section>
+      </div>
+      <template #footer>
+        <el-button v-if="visualPlanHasStructure && canManageImageTemplates" :loading="savingStructureTemplate" @click="saveStructureAsTemplate">保存为模板</el-button>
+        <el-button @click="visualPlanDialogVisible = false">取消</el-button>
+        <el-button type="primary" @click="saveVisualPlanDialog">保存</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog
       v-model="submitConfirmVisible"
       title="确认生成"
       width="min(460px, 94vw)"
@@ -2100,6 +2420,10 @@ onBeforeUnmount(() => {
 .ecom-slot-row small { color: var(--text-muted); font-size: 9px; }
 .ecom-slot-row :deep(.el-input-number) { width: 82px; }
 .ecom-slot-copy-dialog { display: grid; gap: 12px; }
+.ecom-visual-plan-dialog { display: grid; gap: 12px; max-height: 68vh; overflow-y: auto; padding-right: 2px; }
+.ecom-structure-editor { display: grid; gap: 10px; padding-top: 12px; border-top: 1px solid var(--border); }
+.ecom-structure-editor > strong { color: var(--text-strong); font-size: 13px; }
+.ecom-structure-editor :deep(.el-input-number) { width: 100%; }
 .ecom-slot-copy-hint { margin: 0; color: var(--text-muted); font-size: 12px; line-height: 1.7; }
 .ecom-inline-warning { padding: 8px 10px; color: #92400e; background: #fff7e6; border-radius: 7px; font-size: 11px; }
 .ecom-workflow-mode-row { display: flex; align-items: center; gap: 8px; color: var(--text-muted); font-size: 11px; }

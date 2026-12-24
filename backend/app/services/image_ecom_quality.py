@@ -9,10 +9,11 @@ import io
 import json
 import logging
 import threading
+from collections import deque
 from datetime import timedelta
 from typing import Optional
 
-from PIL import Image, ImageOps, ImageStat
+from PIL import Image, ImageFilter, ImageOps, ImageStat
 from sqlalchemy import select
 
 from app.database import ImageAsset, ImageEcomProject, ImageEcomSlot, ImageJob, SessionLocal
@@ -138,12 +139,197 @@ def _expected_ratio(size: str) -> Optional[float]:
     return width / height if width > 0 and height > 0 else None
 
 
+def _color_distance_sq(first: tuple[int, int, int], second: tuple[int, int, int]) -> int:
+    return sum((first[index] - second[index]) ** 2 for index in range(3))
+
+
+def _median_channel(values: list[int]) -> int:
+    ordered = sorted(values)
+    return ordered[len(ordered) // 2]
+
+
+def _pixel_visual_metrics(
+    image: Image.Image,
+    platform_rule: Optional[dict] = None,
+) -> tuple[dict[str, int], list[dict]]:
+    """在均匀底色图片上测量内容占比、留白和平台预留区占用。"""
+    sample = image.copy()
+    sample.thumbnail((160, 160), Image.Resampling.LANCZOS)
+    width, height = sample.size
+    if width < 8 or height < 8:
+        return {}, []
+    pixels = list(sample.getdata())
+    thickness = max(2, int(min(width, height) * 0.06))
+    border: list[tuple[int, int, int]] = []
+    for x in range(width):
+        for y in range(thickness):
+            border.append(pixels[y * width + x])
+            border.append(pixels[(height - 1 - y) * width + x])
+    for y in range(thickness, height - thickness):
+        for x in range(thickness):
+            border.append(pixels[y * width + x])
+            border.append(pixels[y * width + width - 1 - x])
+    if not border:
+        return {}, []
+    background = (
+        _median_channel([pixel[0] for pixel in border]),
+        _median_channel([pixel[1] for pixel in border]),
+        _median_channel([pixel[2] for pixel in border]),
+    )
+    uniform_ratio = sum(
+        1 for pixel in border if _color_distance_sq(pixel, background) <= 34 ** 2
+    ) / len(border)
+    metrics = {
+        "pixel_background_uniform_pct": round(uniform_ratio * 100),
+    }
+    # 复杂场景无法靠全局底色稳定区分主体和背景，交给视觉模型判断。
+    if uniform_ratio < 0.64:
+        return metrics, []
+
+    raw_mask = [
+        255 if _color_distance_sq(pixel, background) > 42 ** 2 else 0
+        for pixel in pixels
+    ]
+    mask_image = Image.new("L", (width, height))
+    mask_image.putdata(raw_mask)
+    mask_image = mask_image.filter(ImageFilter.MedianFilter(3))
+    mask = [value > 127 for value in mask_image.getdata()]
+    foreground_total = sum(mask)
+    metrics["pixel_whitespace_pct"] = max(
+        0, min(100, round((1 - foreground_total / max(1, width * height)) * 100))
+    )
+
+    visited = [False] * len(mask)
+    components: list[dict] = []
+    for start, active in enumerate(mask):
+        if not active or visited[start]:
+            continue
+        queue = deque([start])
+        visited[start] = True
+        area = 0
+        min_x = width
+        max_x = 0
+        min_y = height
+        max_y = 0
+        while queue:
+            current = queue.popleft()
+            y, x = divmod(current, width)
+            area += 1
+            min_x, max_x = min(min_x, x), max(max_x, x)
+            min_y, max_y = min(min_y, y), max(max_y, y)
+            for next_x, next_y in (
+                (x - 1, y),
+                (x + 1, y),
+                (x, y - 1),
+                (x, y + 1),
+            ):
+                if not (0 <= next_x < width and 0 <= next_y < height):
+                    continue
+                next_index = next_y * width + next_x
+                if mask[next_index] and not visited[next_index]:
+                    visited[next_index] = True
+                    queue.append(next_index)
+        components.append({
+            "area": area,
+            "width": max_x - min_x + 1,
+            "height": max_y - min_y + 1,
+        })
+
+    minimum_area = max(4, int(width * height * 0.0018))
+    substantial = [
+        item for item in components
+        if item["area"] >= minimum_area
+    ]
+    non_text = [
+        item for item in substantial
+        if not (
+            (
+                item["width"] / max(1, item["height"]) > 5
+                and item["height"] < height * 0.12
+            )
+            or (
+                item["height"] / max(1, item["width"]) > 7
+                and item["width"] < width * 0.08
+            )
+        )
+    ]
+    if non_text:
+        largest = max(item["area"] for item in non_text)
+        subject_components = [
+            item for item in sorted(non_text, key=lambda entry: entry["area"], reverse=True)
+            if item["area"] >= max(minimum_area, int(largest * 0.12))
+        ][:4]
+        metrics["pixel_subject_ratio_pct"] = max(
+            0,
+            min(100, round(sum(item["area"] for item in subject_components) / (width * height) * 100)),
+        )
+
+    issues: list[dict] = []
+    zones = (
+        platform_rule.get("reserved_zones")
+        if isinstance(platform_rule, dict) and isinstance(platform_rule.get("reserved_zones"), list)
+        else []
+    )
+    canvas = (
+        platform_rule.get("reserved_canvas")
+        if isinstance(platform_rule, dict) and isinstance(platform_rule.get("reserved_canvas"), list)
+        else [1000, 1000]
+    )
+    try:
+        canvas_width = max(1, int(canvas[0]))
+        canvas_height = max(1, int(canvas[1]))
+    except (IndexError, TypeError, ValueError):
+        canvas_width, canvas_height = 1000, 1000
+    checked = 0
+    occupied = 0
+    for zone in zones[:12]:
+        if not isinstance(zone, dict):
+            continue
+        try:
+            x = float(zone.get("x", 0))
+            y = float(zone.get("y", 0))
+            zone_width = float(zone.get("width", 0))
+            zone_height = float(zone.get("height", 0))
+        except (TypeError, ValueError):
+            continue
+        left = max(0, min(width - 1, int(x / canvas_width * width)))
+        top = max(0, min(height - 1, int(y / canvas_height * height)))
+        right = max(left + 1, min(width, int((x + zone_width) / canvas_width * width)))
+        bottom = max(top + 1, min(height, int((y + zone_height) / canvas_height * height)))
+        zone_pixels = (right - left) * (bottom - top)
+        if zone_pixels <= 0:
+            continue
+        active = sum(
+            mask[row * width + column]
+            for row in range(top, bottom)
+            for column in range(left, right)
+        )
+        occupancy = active / zone_pixels
+        checked += 1
+        if occupancy > 0.04:
+            occupied += 1
+            name = image_studio._safe_text(zone.get("name"), 40) or image_studio._safe_text(
+                zone.get("id"), 40
+            ) or "平台预留区"
+            issues.append({
+                "code": "RESERVED_ZONE_OCCUPIED",
+                "severity": "error" if occupancy > 0.12 else "warning",
+                "message": f"预留区「{name}」被内容占用约 {round(occupancy * 100)}%",
+            })
+    if checked:
+        metrics["reserved_zone_checked"] = checked
+        metrics["reserved_zone_occupied_count"] = occupied
+    return metrics, issues
+
+
 def _local_asset_report(
     content: bytes,
     *,
     expected_size: str,
     slot_key: str,
     compiled_prompt: str,
+    visual_plan: Optional[dict] = None,
+    platform_rule: Optional[dict] = None,
 ) -> dict:
     issues: list[dict] = []
     try:
@@ -216,10 +402,30 @@ def _local_asset_report(
                 "message": f"白底主图边缘近白覆盖率仅 {round(white_ratio * 100)}%",
             })
 
+    metrics, pixel_issues = _pixel_visual_metrics(image, platform_rule)
+    issues.extend(pixel_issues)
+    if isinstance(visual_plan, dict):
+        target_whitespace = visual_plan.get("whitespace_pct")
+        observed_whitespace = metrics.get("pixel_whitespace_pct")
+        if (
+            isinstance(target_whitespace, (int, float))
+            and isinstance(observed_whitespace, (int, float))
+            and int(observed_whitespace) + 10 < int(target_whitespace)
+            and not any(item.get("code") == "COMPOSITION_WHITESPACE_LOW" for item in issues)
+        ):
+            issues.append({
+                "code": "COMPOSITION_WHITESPACE_LOW",
+                "severity": "warning",
+                "message": (
+                    f"像素检测有效留白约 {int(observed_whitespace)}%，"
+                    f"低于本槽位目标 {int(target_whitespace)}%"
+                ),
+            })
+
     score = 100
     for issue in issues:
         score -= 30 if issue["severity"] == "error" else 10
-    return {"score": max(0, score), "issues": issues}
+    return {"score": max(0, score), "issues": issues, "metrics": metrics}
 
 
 def _dhash64(image: Image.Image, *, center: bool = False) -> int:
@@ -387,7 +593,11 @@ def _vision_asset_report(
         "style_lock": project.get("style_lock"),
         "shot_plan": project.get("shot_plan"),
         "visual_plan": slot.get("visual_plan"),
+        "structure_spec": slot.get("structure_spec"),
+        "template_basis": slot.get("template_basis"),
+        "copy": slot.get("copy"),
         "reference_states": project.get("reference_states"),
+        "platform_rule": project.get("platform_rule"),
         "compiled_prompt": image_studio._safe_text(slot.get("compiled_prompt"), 3500),
         "copy_language": project.get("copy_language"),
         "text_render_mode": project.get("text_render_mode"),
@@ -413,11 +623,19 @@ def _vision_asset_report(
             "下面这张是待检查的生成图片。请重点检查："
             "1. 是否真正符合槽位标题和模板用途，例如白底、尺寸规格、同类对比、微距细节、包装展示、平铺、多角度等；"
             "2. 是否存在畸形、缺失关键部件、重复错误产品或商品被裁切；"
-            "3. 图片文字是否符合目标语言、是否清晰可读、是否有乱码或虚构认证/数据，任何 CTA、Shop Now、立即购买按钮都算错误；"
+            "3. 图片文字是否符合目标语言与 copy 中的预期文案、是否清晰可读、是否有乱码、遗漏、错译或虚构认证/数据，"
+            "任何 CTA、Shop Now、立即购买按钮都算错误；没有提供文案的槽位出现额外宣传文字也要报告；"
             "4. 是否符合给定视觉风格、镜头与构图要求。商品与参考图是否同一 SKU 由独立身份检测处理，本项不要重复判断。"
             "5. 是否遵守该槽位的 visual_plan；参考图含多种产品形态时，成图不得意外带入未选中的其他形态或多辆车/多件商品并排。"
             "6. 请目测估计商品主体占画面面积的比例 subject_ratio_pct，以及未被主体、文字或道具占据的干净留白比例 "
-            "whitespace_pct，并填在 metrics 中。无法可靠估计时填 null，不要猜测。"
+            "whitespace_pct，并填在 metrics 中。无法可靠估计时填 null，不要猜测；"
+            "7. platform_rule.reserved_zones 中的区域必须保持空白，出现商品、文字、图标或道具时报告 RESERVED_ZONE_OCCUPIED。"
+            "8. 存在 structure_spec 时，必须逐项检查 required_elements、information_elements 和 quality_rubric；"
+            "缺少必需视觉元素或只完成任务名称而结构不符时报告 TEMPLATE_STRUCTURE_MISMATCH。"
+            "issues.code 使用明确且稳定的代码：TEMPLATE_STRUCTURE_MISMATCH、CAMERA_ANGLE_MISMATCH、"
+            "COMPOSITION_SUBJECT_RATIO、COMPOSITION_WHITESPACE_LOW、TEXT_COPY_MISMATCH、TEXT_UNREADABLE、"
+            "FORBIDDEN_CTA、INVENTED_CLAIM、STYLE_LOCK_DRIFT、RESERVED_ZONE_OCCUPIED。"
+            "任何模板用途、禁用 CTA、虚构信息、语言错误、预留区被占或严重构图偏离都报告为 error，轻微偏差报告为 warning。"
             f"本次生成要求：{json.dumps(expected, ensure_ascii=False)}"
         ),
     })
@@ -603,6 +821,11 @@ def _combine_asset_report(
         summary = "本地规则检查通过" if not deduped else image_studio._safe_text(deduped[0].get("message"), 240)
     has_error = any(item.get("severity") == "error" for item in deduped)
     status = "failed" if has_error or score < 60 else "warning" if deduped or score < 80 else "passed"
+    metrics = {}
+    if isinstance(local.get("metrics"), dict):
+        metrics.update(local["metrics"])
+    if isinstance(vision, dict) and isinstance(vision.get("metrics"), dict):
+        metrics.update(vision["metrics"])
     return {
         "status": status,
         "score": max(0, min(100, score)),
@@ -610,7 +833,7 @@ def _combine_asset_report(
         "summary": summary,
         "issues": deduped[:10],
         "identity": identity,
-        "metrics": vision.get("metrics") if isinstance(vision, dict) else {},
+        "metrics": metrics,
     }
 
 
@@ -663,6 +886,19 @@ def evaluate_job(job_id: str) -> Optional[dict]:
         references = list(params.get("references") or [])[:image_studio.IMAGE_REFERENCE_MAX]
         render_state = image_studio._json(slot.render_json, {})
         visual_plan = render_state.get("visual_plan") if isinstance(render_state, dict) else {}
+        project_params = image_studio._json(project.params_json, {})
+        platform_rule = (
+            render_state.get("platform_rule")
+            if isinstance(render_state, dict)
+            and isinstance(render_state.get("platform_rule"), dict)
+            else {}
+        )
+        if not platform_rule and isinstance(project_params.get("platform_rule"), dict):
+            platform_rule = dict(project_params["platform_rule"])
+            platform_rule["reserved_zones"] = image_ecom._matching_reserved_zones(
+                platform_rule.get("reserved_zones"),
+                slot.section,
+            )
         slot_snapshot = {
             "slot_key": slot.slot_key,
             "title": slot.title,
@@ -672,10 +908,24 @@ def evaluate_job(job_id: str) -> Optional[dict]:
             "size": slot.size,
             "compiled_prompt": slot.compiled_prompt,
             "visual_plan": visual_plan if isinstance(visual_plan, dict) else {},
+            "structure_spec": (
+                render_state.get("structure_spec")
+                if isinstance(render_state, dict) and isinstance(render_state.get("structure_spec"), dict)
+                else {}
+            ),
+            "template_basis": (
+                render_state.get("template_basis")
+                if isinstance(render_state, dict) and isinstance(render_state.get("template_basis"), list)
+                else []
+            ),
+            "copy": (
+                render_state.get("slot_copy")
+                if isinstance(render_state, dict) and isinstance(render_state.get("slot_copy"), dict)
+                else {}
+            ),
         }
         style_lock = image_studio._json(project.style_lock_json, {})
         product = image_studio._json(project.product_json, {})
-        project_params = image_studio._json(project.params_json, {})
         shot_sequence = project_params.get("shot_sequence") if isinstance(project_params.get("shot_sequence"), dict) else {}
         order_index = slot.order_index
         project_snapshot = {
@@ -685,6 +935,7 @@ def evaluate_job(job_id: str) -> Optional[dict]:
             "copy_language": project_params.get("copy_language") or product.get("copy_language"),
             "text_render_mode": project_params.get("text_render_mode") or product.get("text_render_mode"),
             "reference_states": project_params.get("reference_states") or [],
+            "platform_rule": platform_rule,
             "shot_plan": {
                 "category": (
                     shot_sequence.get("categories", [])[order_index]
@@ -743,6 +994,8 @@ def evaluate_job(job_id: str) -> Optional[dict]:
             expected_size=item.get("size") or slot_snapshot["size"],
             slot_key=slot_snapshot["slot_key"],
             compiled_prompt=slot_snapshot["compiled_prompt"],
+            visual_plan=slot_snapshot["visual_plan"],
+            platform_rule=project_snapshot["platform_rule"],
         )
         closest = None
         for peer in peer_images:

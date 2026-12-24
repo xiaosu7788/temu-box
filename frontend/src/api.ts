@@ -1,6 +1,6 @@
 import axios from 'axios'
 import { activeCompanyId } from './companyState'
-import type { ActivityIdProfitRule, ActivitySkuPreview, ActivitySkuPreviewItem, ActivitySkuRules, ActivityTaskItem, AdminStoreSession, AppSettings, AuditLogPage, BulkActivityResult, CleanupResult, HalfHeadcostItem, InventoryDiffItem, InventoryPreview, InventoryStatus, MonitoringSnapshot, ProductCategoryChildren, ProductCategoryPathInfo, ProductConstants, ProductRegions, ProductSizeSpecConfig, ProductSizeTemplate, ProductCategorySuggest, ProductBatchState, ProductCreateForm, ProductCreateResult, ProductDescribeResult, ProductMaterialImage, ProductPreviewResult, PermissionCatalog, ProductStoreEnv, ProductTemplateInfo, RegionProfile, RegionSummary, SkuResult, AdminUserStoreAccounts, AdminUserStoreBinding, StoreAccount, StoreGoodsDetail, StoreGoodsFilters, StoreGoodsLifecycle, StoreGoodsPage, StoreKefuAction, StoreKefuActionPayload, StoreKefuBatchPayload, StoreKefuBatchView, StoreKefuCard, StoreKefuMessage, StoreKefuQueryBatchResult, StoreKefuQueryResult, StoreKefuTool, StoreLoginLog, StoreSession, StoreSite, SystemSettings, SystemSettingsInfo, TaskItem, User, UpdateJobResponse, UpdateStartResponse, UpdateStatusResponse, VersionInfo, WeightHeadcostItem } from './types'
+import type { ActivityIdProfitRule, ActivitySkuPreview, ActivitySkuPreviewItem, ActivitySkuRules, ActivityTaskItem, AdminStoreSession, AppSettings, AuditLogPage, BulkActivityResult, CleanupResult, FeishuColumnOrderInfo, FeishuColumnWidthsPayload, FeishuSettingsInfo, FeishuSettingsPayload, HalfHeadcostItem, InventoryDiffItem, InventoryPreview, InventoryStatus, MonitoringSnapshot, ProductCategoryChildren, ProductCategoryPathInfo, ProductConstants, ProductRegions, ProductSizeSpecConfig, ProductSizeTemplate, ProductCategorySuggest, ProductBatchState, ProductCreateForm, ProductCreateResult, ProductDescribeResult, ProductMaterialImage, ProductPreviewResult, PermissionCatalog, ProductStoreEnv, ProductTemplateInfo, RegionProfile, RegionSummary, SkuResult, AdminUserStoreAccounts, AdminUserStoreBinding, StoreAccount, StoreGoodsDetail, StoreGoodsFilters, StoreGoodsLifecycle, StoreGoodsPage, StoreKefuAction, StoreKefuActionPayload, StoreKefuBatchPayload, StoreKefuBatchView, StoreKefuCard, StoreKefuMessage, StoreKefuQueryBatchResult, StoreKefuQueryResult, StoreKefuTool, StoreLoginLog, StoreSession, StoreSite, SystemSettings, SystemSettingsInfo, TaskItem, User, UpdateJobResponse, UpdateStartResponse, UpdateStatusResponse, VersionInfo, WeightHeadcostItem } from './types'
 
 const http = axios.create({
   baseURL: '/api',
@@ -399,6 +399,7 @@ export interface EcomTemplate {
   trigger_phrases: string[]
   variants: Array<{ key: string; description: string }>
   supports_image_reference: boolean
+  structure_spec?: EcomStructureSpec
   version: string
 }
 
@@ -435,12 +436,44 @@ export interface EcomVisualPlan {
   props?: string
   focus?: string
   copy_space?: string
+  creative_direction?: string
+  category_direction?: string
+  creative_prompt?: string
   subject_ratio_pct?: number
   whitespace_pct?: number
   headline_pt?: number
   label_pt?: number
   reference_indexes?: number[]
   origin?: 'template' | 'ai'
+}
+
+export interface EcomStructureSpec {
+  version?: number
+  name?: string
+  purpose?: string
+  image_type?: string
+  required_elements?: string[]
+  information_elements?: string[]
+  layout?: string
+  composition?: string
+  scene?: string
+  background?: string
+  background_hex?: string
+  lighting?: string
+  props?: string
+  focus?: string
+  visual_direction?: string
+  allowed_camera_angles?: string[]
+  default_framing?: string
+  framing_flexible?: boolean
+  presentation?: string
+  subject_ratio_pct?: number
+  whitespace_pct?: number
+  headline_pt?: number
+  label_pt?: number
+  avoid?: string[]
+  quality_rubric?: string[]
+  identity_mode?: 'same_product' | 'comparison_competitor' | 'multi_component'
 }
 
 export interface EcomPackageSlot {
@@ -457,6 +490,8 @@ export interface EcomPackageSlot {
   purpose?: string
   copy?: EcomSlotCopy
   visual_plan?: EcomVisualPlan
+  structure_spec?: EcomStructureSpec
+  template_basis?: string[]
   reference_ids?: string[]
 }
 
@@ -573,6 +608,7 @@ export interface EcomCatalog {
 }
 
 export interface EcomQualityLearningItem {
+  template_name?: string
   quality_score: number | null
   learning_status: 'insufficient' | 'recommended' | 'stable' | 'watch'
   qa_checked: number
@@ -621,7 +657,7 @@ export interface EcomAssistSuggestion {
 }
 
 export interface EcomMissingInfo {
-  field: 'category' | 'material' | 'dimensions' | 'selling_points' | 'usage_steps'
+  field: 'category' | 'description' | 'material' | 'dimensions' | 'selling_points' | 'usage_steps'
   label: string
 }
 
@@ -653,6 +689,7 @@ export interface EcomAdminTemplate {
   examples: string[]
   anti_ai_tips: string
   supports_image_reference: boolean
+  structure_spec: EcomStructureSpec
   version: string
 }
 
@@ -2636,7 +2673,32 @@ export async function getAdminSystemSettings() {
 }
 
 export async function saveAdminSystemSettings(settings: SystemSettings) {
-  const { data } = await http.put<{ settings: SystemSettings; pools: SystemSettingsInfo['pools'] }>('/admin/system-settings', settings)
+  const { data } = await http.put<{ settings: SystemSettings; pools: SystemSettingsInfo['pools']; feishu_sync?: SystemSettingsInfo['feishu_sync'] }>('/admin/system-settings', settings)
+  return data
+}
+
+export async function getAdminFeishuSettings() {
+  const { data } = await http.get<FeishuSettingsInfo>('/admin/feishu-settings')
+  return data
+}
+
+export async function saveAdminFeishuSettings(payload: FeishuSettingsPayload) {
+  const { data } = await http.put<FeishuSettingsInfo>('/admin/feishu-settings', payload)
+  return data
+}
+
+export async function getAdminFeishuColumns() {
+  const { data } = await http.get<FeishuColumnOrderInfo>('/admin/feishu-columns')
+  return data
+}
+
+export async function saveAdminFeishuColumns(columns: string[]) {
+  const { data } = await http.put<FeishuColumnOrderInfo>('/admin/feishu-columns', { columns })
+  return data
+}
+
+export async function saveAdminFeishuColumnWidths(widths: Record<string, number>) {
+  const { data } = await http.put<FeishuColumnWidthsPayload>('/admin/feishu-column-widths', { widths })
   return data
 }
 

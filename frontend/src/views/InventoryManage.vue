@@ -10,6 +10,8 @@ import { hasModule } from '../permissions'
 import HalfHeadcost from './HalfHeadcost.vue'
 import WeightHeadcost from './WeightHeadcost.vue'
 import CopyableText from '../components/CopyableText.vue'
+import FeishuInventoryTable from '../components/FeishuInventoryTable.vue'
+import FeishuInventoryDetailDrawer from '../components/FeishuInventoryDetailDrawer.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -40,12 +42,18 @@ const activeTab = ref<InventoryTab>(normalizeTab(route.query.tab))
 const items = ref<SkuResult[]>([])
 const total = ref(0)
 const page = ref(1)
-const pageSize = 30
+const pageSize = ref(30)
 const loading = ref(false)
 const itemsLoading = ref(false)
 const isAdmin = ref(false)
 
 const inventoryEnabled = computed(() => status.value?.inventory_enabled !== false)
+const isFeishuSource = computed(() => status.value?.source_type === 'feishu')
+const feishuColumns = computed(() => status.value?.columns ?? [])
+const feishuColumnWidths = computed(() => status.value?.column_widths ?? {})
+const inventoryTabLabel = computed(() => isFeishuSource.value ? (status.value?.source_name || 'SKU基础信息表') : '库存数据')
+const detailVisible = ref(false)
+const detailItem = ref<SkuResult | null>(null)
 
 // query 为唯一搜索框：同时匹配 SKU 与类型
 const filters = ref<InventoryItemFilters>({ query: '' })
@@ -61,7 +69,10 @@ const knownSheets = ref<string[]>([])
 
 const activeFilterCount = computed(() => {
   const f = filters.value
-  return [f.sourceSheet, f.priceMin, f.priceMax, f.rowMin, f.rowMax]
+  const values = isFeishuSource.value
+    ? [f.priceMin, f.priceMax]
+    : [f.sourceSheet, f.priceMin, f.priceMax, f.rowMin, f.rowMax]
+  return values
     .filter((v) => v !== '' && v !== null && v !== undefined).length
 })
 
@@ -76,11 +87,12 @@ async function refresh() {
 async function loadItems() {
   itemsLoading.value = true
   try {
-    const data = await getInventoryItems(filters.value, page.value, pageSize)
+    const data = await getInventoryItems(filters.value, page.value, pageSize.value)
     items.value = data.items
     total.value = data.total
     const sheets = data.items.map((i) => i.source_sheet).filter((s): s is string => Boolean(s))
     knownSheets.value = [...new Set([...knownSheets.value, ...sheets])].sort()
+    if (isFeishuSource.value && status.value && !status.value.exists) await refresh()
   } catch (error) {
     notifyError(error)
   } finally {
@@ -89,6 +101,11 @@ async function loadItems() {
 }
 
 function searchItems() {
+  page.value = 1
+  void loadItems()
+}
+
+function handlePageSizeChange() {
   page.value = 1
   void loadItems()
 }
@@ -102,11 +119,11 @@ function clearSearch() {
 function applyAdvanced() {
   filters.value = {
     query: filters.value.query,
-    sourceSheet: advancedForm.value.sourceSheet.trim(),
+    sourceSheet: isFeishuSource.value ? '' : advancedForm.value.sourceSheet.trim(),
     priceMin: advancedForm.value.priceMin,
     priceMax: advancedForm.value.priceMax,
-    rowMin: advancedForm.value.rowMin,
-    rowMax: advancedForm.value.rowMax,
+    rowMin: isFeishuSource.value ? null : advancedForm.value.rowMin,
+    rowMax: isFeishuSource.value ? null : advancedForm.value.rowMax,
   }
   searchItems()
 }
@@ -115,6 +132,11 @@ function changeTab(value: string | number | boolean) {
   const tab = normalizeTab(value)
   activeTab.value = tab
   router.replace({ query: tab === 'inventory' ? {} : { tab } })
+}
+
+function openDetail(item: SkuResult) {
+  detailItem.value = item
+  detailVisible.value = true
 }
 
 watch(() => route.query.tab, (value) => {
@@ -130,28 +152,34 @@ onMounted(async () => {
   }
   await refresh()
   activeTab.value = normalizeTab(route.query.tab)
-  if (status.value?.exists && inventoryEnabled.value) await loadItems()
+  if (inventoryEnabled.value && (status.value?.exists || (isFeishuSource.value && status.value?.configured))) await loadItems()
 })
 </script>
 
 <template>
   <section class="inventory-module inventory-module--fixed">
     <el-tabs v-model="activeTab" class="inventory-tabs inventory-tabs--fixed" @tab-change="changeTab">
-      <el-tab-pane name="inventory" label="库存数据">
+      <el-tab-pane name="inventory" :label="inventoryTabLabel">
         <!-- 页面级库存操作 -->
         <div v-if="status && !inventoryEnabled" class="inventory-missing">
           <el-alert type="info" :closable="false" show-icon title="公司库存逻辑尚未启用" description="该公司尚未接入库存处理流程，库存页面暂不可用。" />
         </div>
         <div v-else-if="status && !status.exists" class="inventory-missing">
-          <el-alert type="warning" :closable="false" show-icon title="库存表尚未上传" description="请联系管理员在后台上传库存统计表后再查看。" />
+          <el-alert
+            :type="isFeishuSource ? (status.configured ? 'info' : 'error') : 'warning'"
+            :closable="false"
+            show-icon
+            :title="isFeishuSource ? (status.configured ? '飞书库存尚未同步' : '飞书库存尚未配置') : '库存表尚未上传'"
+            :description="isFeishuSource ? (status.configured ? '正在读取飞书数据；如未显示，请刷新页面或联系管理员同步。' : (status.message || '请联系管理员配置飞书 Wiki 链接和用户访问凭证。')) : '请联系管理员在后台上传库存统计表后再查看。'"
+          />
         </div>
 
         <div class="inventory-toolbar">
           <el-input
             v-model="filters.query"
             clearable
-            placeholder="搜索 SKU / 类型"
-            title="可按 SKU、类型搜索，如 MB131-100 或 6件套"
+            :placeholder="isFeishuSource ? '搜索任意字段' : '搜索 SKU / 类型'"
+            :title="isFeishuSource ? '可按飞书表格任意字段搜索，如子SKU编码、产品名、供应商' : '可按 SKU、类型搜索，如 MB131-100 或 6件套'"
             :prefix-icon="Search"
             @keyup.enter="searchItems"
             @clear="searchItems"
@@ -168,21 +196,21 @@ onMounted(async () => {
 
         <div v-show="advancedVisible" class="inventory-advanced-panel">
           <div class="advanced-fields">
-            <div class="advanced-field">
+            <div v-if="!isFeishuSource" class="advanced-field">
               <span>来源工作表</span>
               <el-select v-model="advancedForm.sourceSheet" clearable filterable allow-create default-first-option placeholder="选择或输入">
                 <el-option v-for="sheet in knownSheets" :key="sheet" :label="sheet" :value="sheet" />
               </el-select>
             </div>
             <div class="advanced-field">
-              <span>价格区间</span>
+              <span>{{ isFeishuSource ? '采购价区间' : '价格区间' }}</span>
               <div class="advanced-range">
                 <el-input-number v-model="advancedForm.priceMin" :min="0" :precision="2" :controls="false" placeholder="最低" />
                 <em>—</em>
                 <el-input-number v-model="advancedForm.priceMax" :min="0" :precision="2" :controls="false" placeholder="最高" />
               </div>
             </div>
-            <div class="advanced-field">
+            <div v-if="!isFeishuSource" class="advanced-field">
               <span>行号区间</span>
               <div class="advanced-range">
                 <el-input-number v-model="advancedForm.rowMin" :min="1" :controls="false" placeholder="起始" />
@@ -198,15 +226,16 @@ onMounted(async () => {
         </div>
 
         <section class="section-band inventory-data-panel">
-          <div class="section-heading">
-            <div>
-              <h2>库存明细</h2>
-              <p>共 {{ total }} 个 SKU，可按 SKU、类型、价格等条件查询</p>
-            </div>
-          </div>
-
           <div class="inventory-table-scroll">
-            <el-table v-loading="itemsLoading" :data="items" stripe>
+            <FeishuInventoryTable
+              v-if="isFeishuSource"
+              :items="items"
+              :columns="feishuColumns"
+              :loading="itemsLoading"
+              :column-widths="feishuColumnWidths"
+              @detail="openDetail"
+            />
+            <el-table v-else v-loading="itemsLoading" :data="items" height="100%" scrollbar-always-on stripe>
               <el-table-column label="SKU" min-width="200">
                 <template #default="scope">
                   <CopyableText :text="scope.row.sku" />
@@ -229,7 +258,18 @@ onMounted(async () => {
               <el-table-column prop="source_column" label="价格列" width="90" />
             </el-table>
           </div>
-          <el-pagination v-if="total > pageSize" v-model:current-page="page" class="pagination inventory-pagination" layout="prev, pager, next" :page-size="pageSize" :total="total" @current-change="loadItems" />
+          <div class="inventory-pagination-bar">
+            <span class="inventory-total">共 {{ total }} 条</span>
+            <el-pagination
+              v-model:current-page="page"
+              v-model:page-size="pageSize"
+              :page-sizes="[10, 20, 30, 50, 100]"
+              layout="sizes, prev, pager, next, jumper"
+              :total="total"
+              @size-change="handlePageSizeChange"
+              @current-change="loadItems"
+            />
+          </div>
         </section>
       </el-tab-pane>
       <el-tab-pane v-if="canHalf" name="half-headcost" label="头程减半名单">
@@ -245,6 +285,11 @@ onMounted(async () => {
         <WeightHeadcost />
       </el-tab-pane>
     </el-tabs>
+    <FeishuInventoryDetailDrawer
+      v-model="detailVisible"
+      :item="detailItem"
+      :columns="feishuColumns"
+    />
   </section>
 </template>
 
@@ -258,7 +303,7 @@ onMounted(async () => {
 
 .inventory-tabs :deep(.el-tabs__header) {
   /* 原来是 0 + 底边框，导致切换器紧贴下方内容；分段控件也不需要底边框 */
-  margin-bottom: 16px;
+  margin-bottom: 8px;
   border-bottom: 0;
 }
 
@@ -276,11 +321,12 @@ onMounted(async () => {
   min-height: 0;
   display: flex;
   flex-direction: column;
+  padding: 10px 14px 6px;
 }
 
 .inventory-data-panel .section-heading {
   align-items: center;
-  padding-bottom: 12px;
+  padding-bottom: 6px;
   margin-bottom: 0;
 }
 
@@ -302,10 +348,10 @@ onMounted(async () => {
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
-  gap: 16px 24px;
+  gap: 10px 16px;
   flex-wrap: wrap;
-  margin-bottom: 14px;
-  padding: 16px;
+  margin-bottom: 8px;
+  padding: 10px 12px;
   background: var(--el-fill-color-light);
   border: 1px solid var(--el-border-color-lighter);
   border-radius: 8px;
@@ -367,17 +413,33 @@ onMounted(async () => {
 .inventory-table-scroll {
   flex: 1;
   min-height: 0;
-  overflow: auto;
+  overflow: hidden;
 }
 
 .inventory-table-scroll :deep(.el-table) {
   font-size: 13px;
+  height: 100%;
 }
 
 .inventory-pagination {
   flex: 0 0 auto;
   display: flex;
   justify-content: flex-end;
-  padding-top: 12px;
+  padding-top: 2px;
+}
+
+.inventory-pagination-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  padding-top: 4px;
+}
+
+.inventory-total {
+  color: #667085;
+  font-size: 13px;
+  white-space: nowrap;
 }
 </style>

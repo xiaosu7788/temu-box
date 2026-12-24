@@ -231,10 +231,39 @@ def test_reference_template_structures_and_transformation_variant_compile():
     assert "same product or subject in its before-use state" in slot["compiled_prompt"]
     assert "Shop Now" not in slot["compiled_prompt"]
 
+    ai_payload = json.loads(json.dumps(payload))
+    ai_payload["slots"][0]["visual_plan"] = {
+        "origin": "ai",
+        "scene": "clean studio comparison",
+        "pose": "same product state on both sides",
+        "composition": "two aligned panels",
+        "background": "clean white studio",
+        "lighting": "even soft light",
+        "props": "none",
+        "focus": "before and after usage",
+    }
+    ai_slot = image_ecom.preview_project(ai_payload)["slots"][0]
+    assert "Template structure guardrails" in ai_slot["compiled_prompt"]
+    assert "both panels aligned side-by-side" in ai_slot["compiled_prompt"]
+
+
+def test_creative_prompt_sanitizer_removes_cta_and_unverified_claims():
+    cleaned = image_ecom._sanitize_creative_prompt(
+        "Warm editorial studio still life. Shop Now button. Certified dermatologist logo. "
+        "Avoid CTA and fake badges."
+    )
+    assert "Shop Now" not in cleaned
+    assert "Certified dermatologist" not in cleaned
+    assert "Warm editorial studio still life" in cleaned
+    assert "Avoid CTA and fake badges" in cleaned
+
 
 def test_director_plan_update_whitelists_fields_and_clamps_numeric_ranges():
     update = image_ecom._normalize_director_plan_update({
         "scene": "  clean studio  ",
+        "creative_direction": " editorial travel story ",
+        "category_direction": " show folded footprint ",
+        "creative_prompt": " Warm editorial studio still life. Shop Now button. ",
         "camera_angle": "top",
         "framing": "close",
         "background_hex": "#ABCDEF",
@@ -249,6 +278,9 @@ def test_director_plan_update_whitelists_fields_and_clamps_numeric_ranges():
     })
     assert update == {
         "scene": "clean studio",
+        "creative_direction": "editorial travel story",
+        "category_direction": "show folded footprint",
+        "creative_prompt": "Warm editorial studio still life.",
         "camera_angle": "top",
         "framing": "close",
         "background_hex": "#ABCDEF",
@@ -311,6 +343,24 @@ def test_composition_targets_follow_reference_density_for_hero_slots():
     scene_targets = image_ecom._composition_targets("lifestyle-scene", scene_profile, "hero-03")
     assert scene_targets["subject_ratio_pct"] == 24
     assert scene_targets["whitespace_pct"] == 50
+
+
+def test_default_domestic_platform_reserves_price_and_logo_zones():
+    payload = _payload("custom")
+    payload["platform"] = "国内电商"
+    payload["slots"] = [{
+        "slot_key": "hero-01",
+        "section": "hero",
+        "title": "白底主图",
+        "template_id": "hero-image",
+        "size": "1:1",
+        "candidate_count": 1,
+    }]
+    prompt = image_ecom.preview_project(payload)["slots"][0]["compiled_prompt"]
+    assert "Fixed reserved zones" in prompt
+    assert "平台价格叠加区" in prompt
+    assert "Logo 区" in prompt
+    assert "pixels x=400, y=0, w=200, h=100" in prompt
 
 
 def test_ai_image_recognition_reads_all_supported_reference_images(monkeypatch):
@@ -645,6 +695,9 @@ def test_ecom_assistant_plan_can_replace_templates_and_add_planned_slots():
                     "props": "one folded blanket and a small travel bag",
                     "focus": "compact unfolded frame and storage basket",
                     "copy_space": "clean upper-left corner",
+                    "creative_direction": "editorial travel story with a calm crescent light pattern",
+                    "category_direction": "show folded stroller footprint beside the open frame",
+                    "creative_prompt": "A calm editorial overhead travel still life with a compact stroller arranged on warm stone and soft directional daylight.",
                     "reference_indexes": [1],
                 },
             },
@@ -711,6 +764,10 @@ def test_ecom_assistant_plan_can_replace_templates_and_add_planned_slots():
     assert "seamless pure white #FFFFFF studio sweep" not in flat_lay["compiled_prompt"]
     assert "State control: depict only the 展开形态 version" in flat_lay["compiled_prompt"]
     assert "copy space clean upper-left corner" in flat_lay["compiled_prompt"]
+    assert "creative direction editorial travel story" in flat_lay["compiled_prompt"]
+    assert "category direction show folded stroller footprint" in flat_lay["compiled_prompt"]
+    assert "AI-authored creative prompt for this slot" in flat_lay["compiled_prompt"]
+    assert "editorial overhead travel still life" in flat_lay["compiled_prompt"]
     assert folded_size["slot_key"] == "detail-fold-size"
     assert folded_size["template_name"] == "尺寸规格图"
     assert "folded stroller side profile" in folded_size["compiled_prompt"]
@@ -785,6 +842,9 @@ def test_ecom_two_stage_plan_loads_selected_template_before_writing_prompt(monke
                         "props": "one folded blanket",
                         "focus": "compact unfolded frame and storage basket",
                         "copy_space": "clean upper-left corner",
+                        "creative_direction": "editorial travel story with a calm crescent light pattern",
+                        "category_direction": "show folded stroller footprint beside the open frame",
+                        "creative_prompt": "A calm editorial overhead travel still life with a compact stroller arranged on warm stone and soft directional daylight.",
                         "reference_indexes": [],
                     },
                 },
@@ -847,9 +907,15 @@ def test_ecom_two_stage_plan_loads_selected_template_before_writing_prompt(monke
         assert "required_structure" in second_call
         assert "composition_targets" in second_call
         assert "subject_ratio_pct" in second_call
+        assert "creative_direction" in second_call
+        assert "category_direction" in second_call
+        assert "creative_prompt" in second_call
         assert [slot["template_id"] for slot in suggestion["slots"]] == ["flat-lay", "size-spec"]
         assert suggestion["slots"][0]["visual_plan"]["origin"] == "ai"
         assert suggestion["slots"][0]["visual_plan"]["scene"] == "minimal editorial flat lay on warm stone"
+        assert suggestion["slots"][0]["visual_plan"]["creative_direction"].startswith("editorial travel story")
+        assert suggestion["slots"][0]["visual_plan"]["category_direction"].startswith("show folded stroller footprint")
+        assert suggestion["slots"][0]["visual_plan"]["creative_prompt"].startswith("A calm editorial")
         assert suggestion["slots"][1]["copy"]["headline"] == "折叠后更省空间"
         assert suggestion["slots"][0]["purpose"] == "俯拍展示整套出行装备"
     finally:
@@ -2749,6 +2815,101 @@ def test_ecom_step_workflow_confirms_retries_and_applies_next_direction(monkeypa
         _cleanup_adaptive_project(project, user["id"], [generation["id"], planner["id"]])
 
 
+def test_auto_workflow_propagates_suite_feedback_baseline_to_later_slots(monkeypatch):
+    user = create_user("ecom_auto_baseline", hash_password("AutoBaselineTest12345"), status="approved")
+    generation, planner = _adaptive_channels(user["id"])
+    monkeypatch.setattr(image_studio, "_spawn", lambda _job_id: None)
+    monkeypatch.setattr(image_studio, "_enqueue_ecom_quality_check", lambda _job_id, _params: None)
+    reviews = iter([
+        {
+            "decision": "accept",
+            "summary": "首张可用，统一后续光线。",
+            "issues": [],
+            "retry_instruction": "",
+            "next_instruction": "",
+            "next_plan": {
+                "lighting": "soft side lighting with neutral shadows",
+                "headline_pt": 30,
+                "label_pt": 14,
+            },
+        },
+        {
+            "decision": "accept",
+            "summary": "第二张可用。",
+            "issues": [],
+            "retry_instruction": "",
+            "next_instruction": "",
+            "next_plan": {},
+        },
+        {
+            "decision": "accept",
+            "summary": "整套完成。",
+            "issues": [],
+            "retry_instruction": "",
+            "next_instruction": "",
+            "next_plan": {},
+        },
+    ])
+
+    def fake_review_chat(_channel, _settings, _messages, **_kwargs):
+        return json.dumps(next(reviews), ensure_ascii=False)
+
+    monkeypatch.setattr(image_ecom, "_assistant_chat", fake_review_chat)
+    payload = _adaptive_payload("auto")
+    payload["slots"].append({
+        "slot_key": "detail-close",
+        "section": "detail",
+        "title": "工艺细节",
+        "template_id": "detail-macro",
+        "variant": "texture",
+        "size": "3:4",
+        "candidate_count": 1,
+    })
+    project = None
+    try:
+        project = image_ecom.create_project(user["id"], payload, "ecom-auto-baseline")
+        first_job_id = project["slots"][0]["job_id"]
+        image_studio._run_job(first_job_id)
+        first_report = _passed_quality_report()
+        first_report.update({
+            "status": "warning",
+            "score": 78,
+            "issues": [{
+                "code": "COMPOSITION_WHITESPACE_LOW",
+                "severity": "warning",
+                "message": "留白低于目标",
+            }],
+        })
+        image_ecom_quality.store_report(first_job_id, first_report)
+        second = image_ecom.get_project(project["id"], user["id"])
+        assert second["workflow"]["director_baseline"] == {
+            "lighting": "soft side lighting with neutral shadows",
+            "headline_pt": 30,
+            "label_pt": 14,
+        }
+        assert second["slots"][1]["visual_plan"]["lighting"] == "soft side lighting with neutral shadows"
+        learning = image_ecom.statistics()["quality_learning"]["templates"]["flat-lay"]
+        assert learning["feedback_issue_counts"]["COMPOSITION_WHITESPACE_LOW"] >= 1
+
+        second_job_id = second["slots"][1]["job_id"]
+        image_studio._run_job(second_job_id)
+        image_ecom_quality.store_report(second_job_id, _passed_quality_report())
+        third = image_ecom.get_project(project["id"], user["id"])
+        third_slot = third["slots"][2]
+        assert "Apply this suite-wide feedback baseline consistently" in third_slot["visual_plan"]["director_note"]
+        assert third_slot["visual_plan"].get("origin") == "template"
+        assert "soft side lighting with neutral shadows" in third_slot["compiled_prompt"]
+        assert "headlines around 30pt" in third_slot["compiled_prompt"]
+
+        third_job_id = third_slot["job_id"]
+        image_studio._run_job(third_job_id)
+        image_ecom_quality.store_report(third_job_id, _passed_quality_report())
+        completed = image_ecom.get_project(project["id"], user["id"])
+        assert completed["workflow"]["state"] == "completed"
+    finally:
+        _cleanup_adaptive_project(project, user["id"], [generation["id"], planner["id"]])
+
+
 def test_ecom_auto_workflow_retries_adapts_next_and_completes(monkeypatch):
     user = create_user("ecom_auto_workflow", hash_password("EcomAutoWorkflow12345"), status="approved")
     generation, planner = _adaptive_channels(user["id"])
@@ -2980,3 +3141,364 @@ def test_ecom_recover_adaptive_workflow_after_interrupted_review(monkeypatch):
         assert len(review_calls) == 1
     finally:
         _cleanup_adaptive_project(project, user["id"], [generation["id"], planner["id"]])
+
+
+def test_retry_plan_forces_a_new_camera_or_composition_signature():
+    current = {
+        "camera_angle": "front",
+        "framing": "mid",
+        "composition": "centered hero layout with the product in the middle",
+        "background_hex": "#F7F4EF",
+    }
+    current_signature = image_ecom._visual_plan_signature(current)
+    first = image_ecom._build_retry_variation(
+        "hero-04",
+        "before-after",
+        current,
+        [current_signature],
+    )
+    first_plan = {**current, **first}
+    first_signature = image_ecom._visual_plan_signature(first_plan)
+    assert first_signature != current_signature
+    assert first["camera_angle"] != current["camera_angle"]
+    assert "diagonal" in first["composition"]
+
+    second = image_ecom._build_retry_variation(
+        "hero-04",
+        "before-after",
+        first_plan,
+        [current_signature, first_signature],
+    )
+    second_signature = image_ecom._visual_plan_signature({**first_plan, **second})
+    assert second_signature != current_signature
+    assert second_signature != first_signature
+
+
+def test_prepare_retry_plan_records_failed_attempt_and_avoids_same_prompt():
+    from types import SimpleNamespace
+
+    current = {
+        "camera_angle": "top",
+        "framing": "full",
+        "composition": "neat centered flat lay",
+        "background_hex": "#FFFFFF",
+    }
+    slot = SimpleNamespace(
+        slot_key="hero-flat",
+        template_id="flat-lay",
+        render_json=json.dumps({"visual_plan": current}, ensure_ascii=False),
+    )
+    workflow: dict = {}
+    update = image_ecom._prepare_retry_plan(slot, workflow, {"whitespace_pct": 50})
+    assert workflow["failed_attempts"]["hero-flat"] == [
+        image_ecom._visual_plan_signature(current)
+    ]
+    assert update["whitespace_pct"] == 50
+    assert update["composition"] != current["composition"]
+    assert update["creative_direction"]
+
+
+def test_hard_qa_failures_override_ai_accept_but_warnings_remain_reviewable():
+    assert image_ecom._adaptive_qa_requires_retry({
+        "qa": {"status": "failed", "issues": []},
+    })
+    assert image_ecom._adaptive_qa_requires_retry({
+        "qa": {"status": "warning", "identity_status": "uncertain", "issues": []},
+    })
+    assert image_ecom._adaptive_qa_requires_retry({
+        "qa": {
+            "status": "warning",
+            "issues": [{"code": "FORBIDDEN_CTA", "severity": "error"}],
+        },
+    })
+    assert not image_ecom._adaptive_qa_requires_retry({
+        "qa": {
+            "status": "warning",
+            "issues": [{"code": "COMPOSITION_WHITESPACE_LOW", "severity": "warning"}],
+        },
+    })
+
+
+def test_missing_information_follows_template_instead_of_requiring_every_field():
+    material_and_points = {
+        "material": "磨砂铝合金",
+        "selling_points": ["一键折叠"],
+        "description": "",
+        "dimensions": "",
+        "usage_steps": "",
+    }
+    steps_only = image_ecom._missing_information(
+        material_and_points,
+        "母婴出行",
+        [{"slot_key": "detail-05", "template_id": "size-spec"}],
+    )
+    assert [item["field"] for item in steps_only] == ["usage_steps"]
+
+    dimensions_only = image_ecom._missing_information(
+        material_and_points,
+        "母婴出行",
+        [{"slot_key": "detail-custom-size", "template_id": "size-spec"}],
+    )
+    assert [item["field"] for item in dimensions_only] == ["dimensions"]
+
+    packaging = image_ecom._missing_information(
+        material_and_points,
+        "母婴出行",
+        [{"slot_key": "detail-custom-pack", "template_id": "packaging"}],
+    )
+    assert packaging == [{
+        "field": "description",
+        "label": "包装内容与商品说明",
+    }]
+
+
+def test_feedback_topics_are_classified_and_fed_into_template_directory():
+    assert image_ecom._feedback_topics(["TEXT_COPY_MISMATCH"], "") == {"text"}
+    assert "composition" in image_ecom._feedback_topics(
+        [],
+        "这张图和上一张构图重复，留白太少",
+    )
+    directory = image_ecom._assistant_template_directory(
+        {"before-after"},
+        quality_hints={
+            "before-after": {
+                "feedback_issue_counts": {"COMPOSITION_SUBJECT_RATIO": 2},
+                "feedback_topic_counts": {"composition": 3},
+            },
+        },
+    )
+    assert "人工审片高频方向" in directory
+    assert "composition×3" in directory
+
+
+def test_dynamic_structure_survives_assistant_plan_and_compiles_into_prompt():
+    payload = _payload("hero")
+    structure = {
+        "name": "三阶段折叠结构拆解",
+        "purpose": "用连续画面说明折叠机构如何收纳，不依赖虚构参数",
+        "image_type": "technical folding sequence infographic",
+        "required_elements": [
+            "transparent fold-lock hinge highlighted",
+            "three visible folding stages",
+            "Shop Now overlay",
+        ],
+        "information_elements": ["three numbered stage captions"],
+        "layout": "three vertical panels connected by directional arrows",
+        "composition": "stroller shown progressively folded from left to right",
+        "scene": "clean warm gray studio",
+        "background": "warm gray seamless background",
+        "background_hex": "#ECEAE6",
+        "lighting": "soft even studio lighting",
+        "props": "none",
+        "focus": "fold-lock hinge and compact folded footprint",
+        "visual_direction": "precise technical editorial",
+        "presentation": "steps",
+        "allowed_camera_angles": ["side", "top", "invalid-angle"],
+        "default_framing": "full",
+        "subject_ratio_pct": 96,
+        "whitespace_pct": 5,
+        "quality_rubric": [
+            "three distinct folding stages are visibly different",
+            "Shop Now button appears",
+        ],
+        "identity_mode": "same_product",
+    }
+    raw = {
+        "package_key": "hero",
+        "product": payload["product"],
+        "style_lock": payload["style_lock"],
+        "slots": [{
+            "slot_key": "hero-fold-sequence",
+            "template_id": "ai-dynamic",
+            "template_basis": ["flat-lay", "disabled-template"],
+            "title": "三阶段折叠",
+            "section": "hero",
+            "size": "1:1",
+            "candidate_count": 1,
+            "enabled": True,
+            "use_reference": False,
+            "copy": {
+                "headline": "Three-Step Fold",
+                "labels": ["Unfolded", "Half Folded", "Compact"],
+            },
+            "structure_spec": structure,
+        }],
+    }
+    with SessionLocal() as session:
+        settings = image_ecom._read_ecom_settings(session)
+    enabled = set(image_ecom._templates()) - {"model-showcase"}
+    planned = image_ecom._normalize_assistant_plan(payload, raw, settings, enabled)
+    slot = planned["slots"][0]
+    assert slot["template_id"] == "ai-dynamic"
+    assert slot["template_name"] == "三阶段折叠结构拆解"
+    assert slot["template_basis"] == ["flat-lay"]
+    spec = slot["structure_spec"]
+    assert spec["presentation"] == "steps"
+    assert spec["allowed_camera_angles"] == ["side", "top"]
+    assert spec["subject_ratio_pct"] == 65
+    assert spec["whitespace_pct"] == 20
+    assert "Shop Now overlay" not in spec["required_elements"]
+    assert "Shop Now button appears" not in spec["quality_rubric"]
+    assert "three visible folding stages" in spec["required_elements"]
+
+    preview = image_ecom.preview_project({
+        **payload,
+        "package_key": planned["package_key"],
+        "product": planned["product"],
+        "style_lock": planned["style_lock"],
+        "slots": planned["slots"],
+    })
+    rendered = preview["slots"][0]
+    prompt = rendered["compiled_prompt"]
+    assert "mandatory elements: transparent fold-lock hinge highlighted; three visible folding stages" in prompt
+    assert "information elements: three numbered stage captions" in prompt
+    assert "acceptance criteria: three distinct folding stages are visibly different" in prompt
+    assert "Shop Now" not in prompt
+    assert "CTA button" in rendered["negative_prompt"]
+    assert rendered["render_spec"]["structure_spec"]["name"] == "三阶段折叠结构拆解"
+
+
+def test_dynamic_structure_can_override_existing_template_while_keeping_identity():
+    payload = _payload("hero")
+    structure = {
+        "name": "礼盒开箱层次演示",
+        "purpose": "展示礼盒从闭合到展开的层次",
+        "image_type": "premium gift unboxing sequence",
+        "required_elements": ["closed gift box", "open lid", "revealed stroller"],
+        "information_elements": ["three stage markers"],
+        "composition": "three boxes arranged diagonally from back-left to front-right",
+        "presentation": "steps",
+        "allowed_camera_angles": ["front", "top"],
+        "default_framing": "full",
+        "quality_rubric": ["three stages are readable", "product remains identical"],
+    }
+    payload["slots"] = [{
+        "slot_key": "hero-gift-open",
+        "section": "hero",
+        "title": "礼盒开箱",
+        "template_id": "packaging",
+        "variant": "",
+        "size": "1:1",
+        "structure_spec": structure,
+        "use_reference": False,
+    }]
+    preview = image_ecom.preview_project(payload)
+    rendered = preview["slots"][0]
+    assert rendered["template_id"] == "packaging"
+    assert rendered["template_name"] == "包装设计展示"
+    assert "mandatory elements: closed gift box; open lid; revealed stroller" in rendered["compiled_prompt"]
+    assert rendered["render_spec"]["structure_spec"]["name"] == "礼盒开箱层次演示"
+
+
+def test_dynamic_structure_requires_content_and_can_be_saved_as_reusable_template():
+    payload = _payload("hero")
+    payload["slots"] = [{
+        "slot_key": "hero-invalid",
+        "section": "hero",
+        "template_id": "ai-dynamic",
+        "size": "1:1",
+        "structure_spec": {},
+    }]
+    with pytest.raises(image_studio.ImageStudioError) as raised:
+        image_ecom.preview_project(payload)
+    assert raised.value.code == "IMAGE_ECOM_STRUCTURE_INVALID"
+
+    structure = {
+        "name": "可复用折叠演示",
+        "purpose": "展示折叠前后对比",
+        "image_type": "foldable product demonstration",
+        "required_elements": ["unfolded product", "folded product"],
+        "quality_rubric": ["both states show the same product"],
+        "presentation": "none",
+        "allowed_camera_angles": ["side"],
+        "default_framing": "full",
+    }
+    saved = image_ecom.save_admin_template({
+        "id": "fold-demo-custom",
+        "name": "折叠演示模板",
+        "groups": ["hero"],
+        "prompt_template": {
+            "type": "foldable product demonstration",
+            "composition": "unfolded and folded product presented together",
+        },
+        "structure_spec": structure,
+    })
+    template = next(item for item in saved["templates"] if item["id"] == "fold-demo-custom")
+    assert template["structure_spec"]["name"] == "可复用折叠演示"
+
+    payload = _payload("custom")
+    payload["slots"] = [{
+        "slot_key": "hero-fold-reuse",
+        "section": "hero",
+        "title": "折叠演示",
+        "template_id": "fold-demo-custom",
+        "size": "1:1",
+        "use_reference": False,
+    }]
+    preview = image_ecom.preview_project(payload)
+    rendered = preview["slots"][0]
+    assert rendered["template_id"] == "fold-demo-custom"
+    assert "mandatory elements: unfolded product; folded product" in rendered["compiled_prompt"]
+    assert "Strictly no visible text" in rendered["compiled_prompt"]
+
+
+def test_dynamic_structure_record_statistics_and_history_hints(monkeypatch):
+    _clear_ecom_settings()
+    user = create_user("ecom_dynamic_stats_owner", hash_password("{{SECRET_y6k3p9da}}"), status="approved")
+    channels = _adaptive_channels(user["id"])
+    monkeypatch.setattr(image_studio, "_spawn", lambda _job_id: None)
+    project = None
+    try:
+        payload = _adaptive_payload("batch")
+        structure = {
+            "name": "折叠步骤图",
+            "purpose": "展示折叠过程",
+            "image_type": "folding sequence",
+            "required_elements": ["open stroller", "folded stroller"],
+            "information_elements": ["three stage captions"],
+            "composition": "three panels from left to right",
+            "presentation": "steps",
+            "allowed_camera_angles": ["side"],
+            "default_framing": "full",
+            "quality_rubric": ["three stages are visibly distinct"],
+        }
+        payload["slots"] = [{
+            "slot_key": "hero-fold-flow",
+            "section": "hero",
+            "title": "折叠步骤",
+            "template_id": "ai-dynamic",
+            "template_basis": ["flat-lay"],
+            "variant": "",
+            "size": "1:1",
+            "candidate_count": 1,
+            "structure_spec": structure,
+        }]
+        project = image_ecom.create_project(user["id"], payload, "dynamic-structure-stats")
+        detail = image_ecom.get_project(project["id"], user["id"])
+        with SessionLocal.begin() as session:
+            slot = session.get(ImageEcomSlot, detail["slots"][0]["id"])
+            render_spec = json.loads(slot.render_json)
+            render_spec["structure_spec"] = structure
+            render_spec["template_basis"] = ["flat-lay"]
+            slot.render_json = json.dumps(render_spec, ensure_ascii=False)
+            job = session.get(ImageJob, slot.job_id)
+            job.status = "failed"
+
+        retried = image_ecom.retry_slot(project["id"], detail["slots"][0]["id"], user["id"])
+        retried_slot = retried["slots"][0]
+        assert retried_slot["structure_spec"]["name"] == "折叠步骤图"
+        assert "mandatory elements: open stroller; folded stroller" in retried_slot["compiled_prompt"]
+        assert "Shop Now" not in retried_slot["compiled_prompt"]
+
+        stats = image_ecom.statistics()
+        key = image_ecom._dynamic_structure_key(structure)
+        entry = next(item for item in stats["templates"] if item["template_id"] == key)
+        assert entry["template_name"] == "折叠步骤图"
+        assert entry["runs"] >= 2
+        hint = stats["quality_learning"]["templates"][key]
+        assert hint["template_name"] == "折叠步骤图"
+        lines = image_ecom._assistant_dynamic_structure_hints({key: hint})
+        assert "折叠步骤图" in lines
+        assert key not in lines
+    finally:
+        _cleanup_adaptive_project(project or {}, user["id"], [item["id"] for item in channels])

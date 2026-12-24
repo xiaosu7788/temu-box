@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { Brush, Delete, Refresh, Setting } from '@element-plus/icons-vue'
-import { getAdminSystemSettings, runAdminCleanup, runAdminPurge, saveAdminSystemSettings } from '../api'
+import { getAdminFeishuSettings, getAdminSystemSettings, runAdminCleanup, runAdminPurge, saveAdminFeishuSettings, saveAdminSystemSettings } from '../api'
 import { confirmAction, notifyError, notifySuccess } from '../feedback'
-import type { CleanupResult, SystemSettings, TaskPoolStats } from '../types'
+import type { CleanupResult, FeishuSettingsInfo, FeishuSettingsPayload, SystemSettings, SystemSettingsInfo, TaskPoolStats } from '../types'
 import AdminPageHeader from '../components/AdminPageHeader.vue'
 
 const loading = ref(false)
@@ -12,6 +12,8 @@ const cleaning = ref(false)
 const purging = ref(false)
 const pools = ref<{ orders: TaskPoolStats; activities: TaskPoolStats } | null>(null)
 const cleanupInfo = ref<{ interval_seconds: number; last_run_at: string | null; last_result: CleanupResult | null } | null>(null)
+const feishuInfo = ref<FeishuSettingsInfo | null>(null)
+const feishuSyncInfo = ref<SystemSettingsInfo['feishu_sync'] | null>(null)
 
 const form = reactive<SystemSettings>({
   task_workers: 2,
@@ -36,13 +38,25 @@ const form = reactive<SystemSettings>({
   pdf_word_timeout_seconds: 120,
   pdf_image_dpi: 150,
   pdf_conversion_workers: 2,
+  feishu_sync_enabled: true,
+  feishu_sync_interval_hours: 24,
 })
 
-/** 设置分组：通用（任务/清理）与店铺（写操作/日志审计） */
-const activeTab = ref<'general' | 'store'>('general')
+const feishuForm = reactive<FeishuSettingsPayload>({
+  app_id: '',
+  app_secret: '',
+  user_access_token: '',
+  refresh_token: '',
+})
+
+/** 设置分组：通用（任务/清理）、店铺（写操作/日志审计）与飞书凭证 */
+const activeTab = ref<'general' | 'store' | 'feishu'>('general')
 
 const baseline = ref('')
-const dirty = computed(() => !!baseline.value && JSON.stringify(form) !== baseline.value)
+const feishuBaseline = ref('')
+const systemDirty = computed(() => !!baseline.value && JSON.stringify(form) !== baseline.value)
+const feishuDirty = computed(() => !!feishuBaseline.value && JSON.stringify(feishuForm) !== feishuBaseline.value)
+const dirty = computed(() => activeTab.value === 'feishu' ? (feishuDirty.value || systemDirty.value) : systemDirty.value)
 
 async function reload() {
   if (dirty.value && !await confirmAction('当前设置有未保存的修改，刷新后会丢失。确定刷新吗？', '未保存的修改')) return
@@ -57,6 +71,14 @@ async function load() {
     baseline.value = JSON.stringify(form)
     pools.value = info.pools
     cleanupInfo.value = info.cleanup
+    feishuSyncInfo.value = info.feishu_sync ?? null
+    const feishu = await getAdminFeishuSettings()
+    feishuInfo.value = feishu
+    feishuForm.app_id = feishu.app_id || ''
+    feishuForm.app_secret = ''
+    feishuForm.user_access_token = ''
+    feishuForm.refresh_token = ''
+    feishuBaseline.value = JSON.stringify(feishuForm)
   } catch (error) {
     notifyError(error)
   } finally {
@@ -67,14 +89,66 @@ async function load() {
 async function save() {
   saving.value = true
   try {
-    const result = await saveAdminSystemSettings({ ...form })
-    pools.value = result.pools
-    baseline.value = JSON.stringify(form)
+    if (activeTab.value === 'feishu') {
+      let credentialChanged = false
+      let settingsChanged = false
+      if (feishuDirty.value) {
+        const result = await saveAdminFeishuSettings({ ...feishuForm })
+        feishuInfo.value = result
+        feishuForm.app_id = result.app_id || ''
+        feishuForm.app_secret = ''
+        feishuForm.user_access_token = ''
+        feishuForm.refresh_token = ''
+        feishuBaseline.value = JSON.stringify(feishuForm)
+        credentialChanged = true
+      }
+      if (systemDirty.value) {
+        await persistSystemSettings()
+        settingsChanged = true
+      }
+      if (credentialChanged) {
+        notifySuccess('飞书凭证已保存，库存缓存已清理，刷新库存页会重新同步')
+      } else if (settingsChanged) {
+        notifySuccess('飞书定时同步设置已保存')
+      }
+      return
+    }
+    await persistSystemSettings()
     notifySuccess('系统设置已保存，并发与队列限制已实时生效')
   } catch (error) {
     notifyError(error)
   } finally {
     saving.value = false
+  }
+}
+
+async function persistSystemSettings() {
+  const result = await saveAdminSystemSettings({ ...form })
+  pools.value = result.pools
+  if (result.feishu_sync) feishuSyncInfo.value = result.feishu_sync
+  baseline.value = JSON.stringify(form)
+}
+
+function sourceLabel(source?: string) {
+  if (source === 'database') return '后台已保存'
+  if (source === 'environment') return '环境变量'
+  if (source === 'token_file') return 'OAuth token 文件'
+  return '未配置'
+}
+
+function startFeishuOAuth() {
+  if (!feishuInfo.value?.app_id || !feishuInfo.value.app_secret_configured) {
+    notifyError('请先配置 App ID 和 App Secret，再发起飞书授权')
+    return
+  }
+  const opened = window.open('/api/admin/feishu-oauth/start', '_blank')
+  if (!opened) notifyError('浏览器拦截了授权窗口，请允许弹窗后重试')
+}
+
+function handleFeishuOAuthMessage(event: MessageEvent) {
+  if (event.data === 'feishu-oauth-success') {
+    notifySuccess('飞书授权成功，凭证已保存')
+    void load()
   }
 }
 
@@ -118,19 +192,28 @@ function poolLine(stats: TaskPoolStats | undefined) {
   return `并发 ${stats.workers} · 队列上限 ${stats.queue_limit} · 排队+运行中 ${stats.queued} · 执行中 ${stats.active}`
 }
 
-onMounted(load)
+onMounted(() => {
+  window.addEventListener('message', handleFeishuOAuthMessage)
+  void load()
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('message', handleFeishuOAuthMessage)
+})
 </script>
 
 <template>
   <div class="admin-page admin-system-page">
     <section class="section-band">
-      <AdminPageHeader title="系统设置" description="后台任务并发、队列限制与自动清理策略">
+      <AdminPageHeader title="系统设置" description="后台任务并发、队列限制、飞书凭证与自动清理策略">
         <template #actions>
           <el-button :icon="Refresh" :loading="loading" @click="reload">刷新</el-button>
           <el-button :icon="Brush" :loading="cleaning" @click="cleanupNow">立即清理</el-button>
           <el-button type="danger" plain :icon="Delete" :loading="purging" @click="purgeNow">清空全部</el-button>
           <el-tag v-if="dirty" type="warning" size="small" effect="plain">有未保存修改</el-tag>
-          <el-button type="primary" :icon="Setting" :loading="saving" :disabled="!dirty" @click="save">保存设置</el-button>
+          <el-button type="primary" :icon="Setting" :loading="saving" :disabled="!dirty" @click="save">
+            {{ activeTab === 'feishu' ? '保存飞书凭证' : '保存设置' }}
+          </el-button>
         </template>
       </AdminPageHeader>
 
@@ -210,6 +293,95 @@ onMounted(load)
             </p>
           </el-form>
         </el-tab-pane>
+
+        <el-tab-pane label="飞书设置" name="feishu">
+          <el-form v-loading="loading" label-width="180px" class="system-form">
+            <el-alert
+              v-if="feishuInfo?.error"
+              type="error"
+              :closable="false"
+              show-icon
+              title="飞书凭证读取异常"
+              :description="feishuInfo.error"
+            />
+            <el-alert
+              v-else-if="feishuInfo && !feishuInfo.credential_key_available"
+              type="warning"
+              :closable="false"
+              show-icon
+              title="当前未配置 CREDENTIAL_KEY，无法在后台保存飞书密钥"
+              description="请先在服务器环境变量中配置 CREDENTIAL_KEY，或继续使用环境变量提供飞书凭证。"
+            />
+            <h3>飞书库存凭证</h3>
+            <el-form-item label="App ID">
+              <el-input v-model="feishuForm.app_id" maxlength="128" placeholder="请输入飞书应用 App ID" />
+              <span class="form-hint">{{ sourceLabel(feishuInfo?.app_id_source) }}</span>
+            </el-form-item>
+            <el-form-item label="App Secret">
+              <el-input
+                v-model="feishuForm.app_secret"
+                type="password"
+                show-password
+                maxlength="2048"
+                :placeholder="feishuInfo?.app_secret_configured ? '已配置，留空保持不变' : '请输入 App Secret'"
+              />
+              <span class="form-hint">{{ sourceLabel(feishuInfo?.app_secret_source) }}</span>
+            </el-form-item>
+            <el-form-item label="user_access_token">
+              <el-input
+                v-model="feishuForm.user_access_token"
+                type="password"
+                show-password
+                maxlength="4096"
+                :placeholder="feishuInfo?.user_access_token_configured ? '已配置，留空保持不变' : '请输入 user_access_token'"
+              />
+              <span class="form-hint">{{ sourceLabel(feishuInfo?.user_access_token_source) }}</span>
+            </el-form-item>
+            <el-form-item label="refresh_token">
+              <el-input
+                v-model="feishuForm.refresh_token"
+                type="password"
+                show-password
+                maxlength="4096"
+                :placeholder="feishuInfo?.refresh_token_configured ? '已配置，留空保持不变' : '请输入 refresh_token'"
+              />
+              <span class="form-hint">{{ sourceLabel(feishuInfo?.refresh_token_source) }}</span>
+            </el-form-item>
+            <h3>用户授权</h3>
+            <el-form-item label="飞书用户授权">
+              <el-button type="primary" @click="startFeishuOAuth">跳转飞书授权</el-button>
+              <span class="form-hint">App ID / App Secret 不会自动完成用户授权，授权成功后会自动保存凭证</span>
+            </el-form-item>
+            <p class="pool-status">
+              回调地址（需添加到飞书开发者后台「安全设置 → 重定向 URL」）：
+              <code>{{ feishuInfo?.oauth_redirect_uri || '加载中...' }}</code>
+            </p>
+            <h3>定时同步</h3>
+            <el-form-item label="启用定时同步">
+              <el-switch v-model="form.feishu_sync_enabled" active-text="开启" inactive-text="关闭" />
+              <span class="form-hint">关闭后库存页仍读取数据库快照，但不会自动请求飞书更新</span>
+            </el-form-item>
+            <el-form-item label="同步间隔（小时）">
+              <el-input-number v-model="form.feishu_sync_interval_hours" :min="1" :max="168" />
+              <span class="form-hint">默认 24 小时同步一次；修改后下一轮调度生效</span>
+            </el-form-item>
+            <p class="pool-status">
+              最近一次定时同步：{{ feishuSyncInfo?.last_run_at || '尚未执行' }}
+              <span v-if="feishuSyncInfo?.last_error" class="form-error">失败信息：{{ feishuSyncInfo.last_error }}</span>
+            </p>
+            <p class="pool-status">列顺序和列宽请在「后台管理 → 库存管理」直接拖拽表头调整；用户端只读展示。</p>
+            <p class="pool-status">
+              密钥会使用 CREDENTIAL_KEY 加密保存，页面不会回显明文；留空表示保持已保存的值。保存后立即生效，无需重启后端。
+            </p>
+            <p class="pool-status">
+              user_access_token 过期后会自动使用 refresh_token 刷新；刷新后的新凭证也会写回后台配置。
+            </p>
+            <p class="pool-status">
+              修改 App ID / App Secret 时，请确保下面的 token 属于同一个飞书应用，否则刷新会失败。
+            </p>
+            <p v-if="feishuInfo?.updated_at" class="pool-status">最近更新时间：{{ feishuInfo.updated_at }}</p>
+          </el-form>
+        </el-tab-pane>
       </el-tabs>
     </section>
   </div>
@@ -232,5 +404,9 @@ onMounted(load)
   margin: 4px 0 12px;
   color: #667085;
   font-size: 13px;
+}
+.form-error {
+  margin-left: 12px;
+  color: #c45656;
 }
 </style>

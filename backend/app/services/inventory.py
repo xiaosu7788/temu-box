@@ -91,6 +91,15 @@ CODE_RE = re.compile(EXTRACTION_PROFILES["A"]["code_pattern"])
 def resolve_profile(category: Optional[str]) -> dict:
     """公司当前唯一库存解析档案；保留 A/B 的解析器实现但不再按用户请求切换。"""
     requested = (category or "A").strip().upper()
+    if requested == "FEISHU":
+        return {
+            "key": "FEISHU",
+            "source_type": "feishu",
+            "code_pattern": "",
+            "sheet_rules": {},
+            "priority": [],
+            "price_max": 1_000_000.0,
+        }
     if requested not in EXTRACTION_PROFILES:
         raise ValueError(f"库存解析档案尚未实现：{requested}")
     return {"key": requested, **dict(EXTRACTION_PROFILES[requested])}
@@ -110,6 +119,11 @@ def company_files_dir(company_id: Optional[int]) -> Optional[Path]:
 
 def inventory_path_for(category: Optional[str] = "A", company_id: Optional[int] = None) -> Path:
     key = resolve_profile(category)["key"]
+    if key == "FEISHU":
+        base = company_files_dir(company_id)
+        directory = (base / "inventories") if base is not None else (DATA_DIR / "inventories")
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory / "SKU基础信息表.feishu.json"
     base = company_files_dir(company_id)
     if base is None:
         # 兼容路径：公司目录尚未启用时仍读旧位置（升级后由 ensure_company_files 迁移）
@@ -123,6 +137,8 @@ def inventory_path_for(category: Optional[str] = "A", company_id: Optional[int] 
 
 def price_cache_path_for(category: Optional[str] = "A", company_id: Optional[int] = None) -> Path:
     key = resolve_profile(category)["key"]
+    if key == "FEISHU":
+        return inventory_path_for(key, company_id)
     base = company_files_dir(company_id)
     if base is None:
         if key == "A":
@@ -299,6 +315,8 @@ def normalize_sheet_name(name: str) -> str:
 
 def build_price_catalog(source: WorkbookInput, log: LogFn = None, category: Optional[str] = "A") -> Dict[str, dict]:
     profile = resolve_profile(category)
+    if profile["key"] == "FEISHU":
+        raise ValueError("飞书库存源不能通过 Excel 解析")
     code_re = re.compile(profile["code_pattern"])
     price_max = float(profile.get("price_max", 100.0))
     sheet_rules: dict = profile["sheet_rules"]
@@ -411,6 +429,11 @@ def inventory_signature(path: Path = INVENTORY_PATH) -> dict:
 
 def invalidate_cache(category: Optional[str] = "A", company_id: Optional[int] = None) -> None:
     key = resolve_profile(category)["key"]
+    if key == "FEISHU":
+        from app.services.feishu_inventory import invalidate_cache as invalidate_feishu_cache
+
+        invalidate_feishu_cache(company_id)
+        return
     invalidate_inventory_catalog(key, company_id)
     try:
         price_cache_path_for(key, company_id).unlink()
@@ -420,6 +443,10 @@ def invalidate_cache(category: Optional[str] = "A", company_id: Optional[int] = 
 
 def load_price_catalog(path: Optional[Path] = None, log: LogFn = None, category: Optional[str] = "A", company_id: Optional[int] = None) -> Dict[str, dict]:
     key = resolve_profile(category)["key"]
+    if key == "FEISHU":
+        from app.services.feishu_inventory import load_catalog
+
+        return load_catalog(company_id, log=log)
     inventory_path = path or inventory_path_for(key, company_id)
     cache_path = price_cache_path_for(key, company_id)
     if not inventory_path.exists():
@@ -471,10 +498,18 @@ def load_price_catalog(path: Optional[Path] = None, log: LogFn = None, category:
 
 def inventory_status(category: Optional[str] = "A", company_id: Optional[int] = None) -> dict:
     key = resolve_profile(category)["key"]
+    if key == "FEISHU":
+        from app.services.feishu_inventory import status as feishu_status
+
+        return feishu_status(company_id)
     inventory_path = inventory_path_for(key, company_id)
     cache_path = price_cache_path_for(key, company_id)
     metadata = current_inventory_metadata(key, company_id)
     status = {
+        "source_type": "excel",
+        "source_name": "库存统计表",
+        "read_only": False,
+        "configured": True,
         "exists": inventory_path.exists(),
         "cache_exists": cache_path.exists(),
         "legacy_cache_valid": False,
@@ -501,6 +536,15 @@ def inventory_status(category: Optional[str] = "A", company_id: Optional[int] = 
     except (FileNotFoundError, json.JSONDecodeError, OSError, TypeError):
         pass
     return status
+
+
+def inventory_source_available(category: Optional[str] = "A", company_id: Optional[int] = None) -> bool:
+    key = resolve_profile(category)["key"]
+    if key == "FEISHU":
+        from app.services.feishu_inventory import source_available
+
+        return source_available(company_id)
+    return inventory_path_for(key, company_id).exists()
 
 def _pending_paths(category: str, company_id: Optional[int] = None) -> Tuple[Path, Path]:
     """按解析格式返回 (暂存 Excel, 暂存解析结果 JSON) 路径。"""
@@ -717,8 +761,31 @@ def filter_catalog_items(
 
     def matches(sku: str, item: dict) -> bool:
         item_type = str(item.get("set_type") or "")
-        if keyword and keyword not in sku.upper() and keyword not in item_type.upper():
-            return False
+        if keyword:
+            field_values = item.get("fields")
+            field_text = (
+                " ".join(str(value) for value in field_values.values() if value not in (None, ""))
+                if isinstance(field_values, dict)
+                else ""
+            )
+            searchable = " ".join(
+                [
+                    field_text,
+                    *(
+                        str(item.get(key) or "")
+                        for key in (
+                            "product_name",
+                            "parent_sku",
+                            "supplier",
+                            "brand",
+                            "model",
+                            "product_status",
+                        )
+                    ),
+                ]
+            ).upper()
+            if keyword not in sku.upper() and keyword not in item_type.upper() and keyword not in searchable:
+                return False
         if type_keyword and type_keyword not in item_type.upper():
             return False
         if sheet_keyword and sheet_keyword not in str(item.get("source_sheet") or "").upper():

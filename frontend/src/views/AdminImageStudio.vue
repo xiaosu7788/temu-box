@@ -201,6 +201,7 @@ const ecomTemplateForm = reactive({
   variantsJson: '{}',
   defaultsJson: '{}',
   categoryTipsJson: '{}',
+  structureSpecJson: '{}',
   examplesText: '',
   antiAiTips: '',
 })
@@ -430,6 +431,7 @@ function resetEcomTemplateForm() {
   ecomTemplateForm.variantsJson = '{}'
   ecomTemplateForm.defaultsJson = '{}'
   ecomTemplateForm.categoryTipsJson = '{}'
+  ecomTemplateForm.structureSpecJson = '{}'
   ecomTemplateForm.examplesText = ''
   ecomTemplateForm.antiAiTips = ''
 }
@@ -448,6 +450,7 @@ function openEcomTemplateDialog(template?: EcomAdminTemplate) {
     ecomTemplateForm.variantsJson = JSON.stringify(template.variants || {}, null, 2)
     ecomTemplateForm.defaultsJson = JSON.stringify(template.defaults || {}, null, 2)
     ecomTemplateForm.categoryTipsJson = JSON.stringify(template.category_tips || {}, null, 2)
+    ecomTemplateForm.structureSpecJson = JSON.stringify(template.structure_spec || {}, null, 2)
     ecomTemplateForm.examplesText = (template.examples || []).join('\n')
     ecomTemplateForm.antiAiTips = template.anti_ai_tips || ''
   } else {
@@ -512,6 +515,7 @@ async function saveEcomTemplate() {
       variants: parseEcomJsonObject(ecomTemplateForm.variantsJson, '风格变体'),
       defaults: parseEcomJsonObject(ecomTemplateForm.defaultsJson, '默认字段'),
       category_tips: parseEcomJsonObject(ecomTemplateForm.categoryTipsJson, '类目提示'),
+      structure_spec: parseEcomJsonObject(ecomTemplateForm.structureSpecJson, '动态结构'),
       examples: ecomTemplateForm.examplesText.split(/\n+/).map((item) => item.trim()).filter(Boolean),
       anti_ai_tips: ecomTemplateForm.antiAiTips.trim(),
     }
@@ -2005,6 +2009,9 @@ onMounted(() => { void loadSummary() })
           </el-form-item>
           <el-form-item label="类目提示（JSON）">
             <el-input v-model="ecomTemplateForm.categoryTipsJson" type="textarea" :rows="4" class="ecom-json-input" />
+          </el-form-item>
+          <el-form-item label="动态结构（JSON）">
+            <el-input v-model="ecomTemplateForm.structureSpecJson" type="textarea" :rows="5" class="ecom-json-input" />
           </el-form-item>
           <el-form-item label="示例（每行一条）">
             <el-input v-model="ecomTemplateForm.examplesText" type="textarea" :rows="4" />

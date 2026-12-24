@@ -469,3 +469,63 @@ def test_visual_quality_metrics_are_sanitized_and_compared_with_composition_targ
     codes = {item["code"] for item in report["issues"]}
     assert codes == {"COMPOSITION_SUBJECT_RATIO", "COMPOSITION_WHITESPACE_LOW"}
     assert report["score"] <= 78
+
+
+def test_pixel_visual_metrics_measure_whitespace_and_occupied_reserved_zone():
+    platform_rule = {
+        "reserved_canvas": [1000, 1000],
+        "reserved_zones": [{
+            "id": "price-zone",
+            "name": "平台价格叠加区",
+            "x": 0,
+            "y": 0,
+            "width": 250,
+            "height": 160,
+        }],
+    }
+    clean = Image.new("RGB", (1000, 1000), (255, 255, 255))
+    clean_draw = ImageDraw.Draw(clean)
+    clean_draw.rectangle((350, 300, 650, 700), fill=(30, 30, 30))
+    clean_metrics, clean_issues = image_ecom_quality._pixel_visual_metrics(
+        clean,
+        platform_rule,
+    )
+    assert clean_metrics["pixel_background_uniform_pct"] >= 95
+    assert 55 <= clean_metrics["pixel_whitespace_pct"] <= 95
+    assert clean_metrics["reserved_zone_occupied_count"] == 0
+    assert clean_issues == []
+
+    occupied = clean.copy()
+    occupied_draw = ImageDraw.Draw(occupied)
+    occupied_draw.rectangle((20, 20, 220, 130), fill=(20, 20, 20))
+    occupied_metrics, occupied_issues = image_ecom_quality._pixel_visual_metrics(
+        occupied,
+        platform_rule,
+    )
+    assert occupied_metrics["reserved_zone_occupied_count"] == 1
+    assert any(
+        item["code"] == "RESERVED_ZONE_OCCUPIED"
+        for item in occupied_issues
+    )
+
+
+def test_local_report_flags_pixel_whitespace_below_slot_target():
+    content = io.BytesIO()
+    Image.new("RGB", (1000, 1000), (255, 255, 255)).save(content, format="PNG")
+    image = Image.new("RGB", (1000, 1000), (255, 255, 255))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((40, 40, 960, 960), fill=(25, 25, 25))
+    content = io.BytesIO()
+    image.save(content, format="PNG")
+    report = image_ecom_quality._local_asset_report(
+        content.getvalue(),
+        expected_size="1:1",
+        slot_key="hero-custom",
+        compiled_prompt="",
+        visual_plan={"whitespace_pct": 48},
+    )
+    assert any(
+        item["code"] == "COMPOSITION_WHITESPACE_LOW"
+        for item in report["issues"]
+    )
+    assert report["metrics"]["pixel_whitespace_pct"] < 20

@@ -46,6 +46,9 @@ const ACTION_LABELS: Record<string, string> = {
   'activity.delete': '删除活动任务',
   'activity.admin_delete': '管理员删除活动',
   'system_settings.update': '更新系统设置',
+  'feishu_settings.update': '更新飞书凭证',
+  'feishu_columns.update': '更新飞书列顺序',
+  'feishu_column_widths.update': '更新飞书列宽',
   'maintenance.cleanup': '手动清理',
   'maintenance.purge': '清空历史数据',
 }

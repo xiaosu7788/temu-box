@@ -31,9 +31,12 @@ DEFAULTS = {
     "pdf_word_timeout_seconds": 120,
     "pdf_image_dpi": 150,
     "pdf_conversion_workers": 2,
+    # 飞书库存快照定时同步
+    "feishu_sync_enabled": True,
+    "feishu_sync_interval_hours": 24,
 }
 
-BOOL_KEYS = {"cleanup_enabled", "kefu_writes_enabled", "kefu_auto_retry_enabled", "show_company_badge"}
+BOOL_KEYS = {"cleanup_enabled", "kefu_writes_enabled", "kefu_auto_retry_enabled", "show_company_badge", "feishu_sync_enabled"}
 
 LIMITS = {
     "store_login_log_retention_days": (7, 3650),
@@ -54,6 +57,7 @@ LIMITS = {
     "pdf_word_timeout_seconds": (10, 600),
     "pdf_image_dpi": (72, 600),
     "pdf_conversion_workers": (1, 4),
+    "feishu_sync_interval_hours": (1, 168),
 }
 
 

@@ -58,6 +58,37 @@ ECOM_SETTINGS_DEFAULTS = {
         "Amazon": {"hero_size": "1:1", "detail_size": "3:4", "safe_margin_pct": 4, "whitespace_pct": 22, "reserved_canvas": [1000, 1000], "reserved_zones": []},
         "Shopify": {"hero_size": "1:1", "detail_size": "3:4", "safe_margin_pct": 5, "whitespace_pct": 20, "reserved_canvas": [1000, 1000], "reserved_zones": []},
         "社媒内容": {"hero_size": "1:1", "detail_size": "3:4", "safe_margin_pct": 6, "whitespace_pct": 18, "reserved_canvas": [1000, 1000], "reserved_zones": []},
+        "国内电商": {
+            "hero_size": "1:1",
+            "detail_size": "3:4",
+            "safe_margin_pct": 4,
+            "whitespace_pct": 45,
+            "reserved_canvas": [1000, 1000],
+            "reserved_zones": [
+                {
+                    "id": "platform-price-top-center",
+                    "name": "平台价格叠加区",
+                    "section": "hero",
+                    "position": "top_center",
+                    "x": 400,
+                    "y": 0,
+                    "width": 200,
+                    "height": 100,
+                    "kind": "platform",
+                },
+                {
+                    "id": "brand-logo-top-left",
+                    "name": "Logo 区",
+                    "section": "hero",
+                    "position": "top_left",
+                    "x": 0,
+                    "y": 0,
+                    "width": 200,
+                    "height": 100,
+                    "kind": "logo",
+                },
+            ],
+        },
         "通用电商": {"hero_size": "1:1", "detail_size": "3:4", "safe_margin_pct": 4, "whitespace_pct": 20, "reserved_canvas": [1000, 1000], "reserved_zones": []},
     },
 }
@@ -69,11 +100,26 @@ ECOM_AI_IMAGE_QUALITY = 80
 ECOM_AI_IMAGE_MAX_COUNT = image_studio.IMAGE_REFERENCE_MAX
 ECOM_AI_DEFAULT_MAX_TOKENS = 1600
 ECOM_AI_ANALYZE_MAX_TOKENS = 2400
-ECOM_AI_BLUEPRINT_MAX_TOKENS = 2400
+ECOM_AI_BLUEPRINT_MAX_TOKENS = 4096
 ECOM_AI_PLAN_MAX_TOKENS = 4096
 ECOM_WORKFLOW_MODES = {"batch", "step", "auto"}
 ECOM_WORKFLOW_DEFAULT_MAX_RETRIES = 2
 ECOM_WORKFLOW_REVIEW_MAX_TOKENS = 1800
+_ADAPTIVE_RETRY_CODES = frozenset({
+    "CAMERA_ANGLE_MISMATCH",
+    "COMPOSITION_SUBJECT_RATIO",
+    "COMPOSITION_WHITESPACE_LOW",
+    "FORBIDDEN_CTA",
+    "INVENTED_CLAIM",
+    "PRODUCT_IDENTITY_MISMATCH",
+    "PRODUCT_IDENTITY_UNCERTAIN",
+    "RESERVED_ZONE_OCCUPIED",
+    "SET_COMPOSITION_SIMILAR",
+    "STYLE_LOCK_DRIFT",
+    "TEMPLATE_STRUCTURE_MISMATCH",
+    "TEXT_COPY_MISMATCH",
+    "TEXT_UNREADABLE",
+})
 _ADAPTIVE_RECOVERY_RUNNING: set[str] = set()
 _ADAPTIVE_RECOVERY_LOCK = threading.Lock()
 ECOM_ASSIST_TASK_RETENTION = timedelta(hours=1)
@@ -495,6 +541,8 @@ COPY_LANGUAGE_OPTIONS = (
 )
 COPY_LANGUAGE_KEYS = {item["key"] for item in COPY_LANGUAGE_OPTIONS}
 TEXT_RENDER_MODES = {"overlay", "ai"}
+DYNAMIC_TEMPLATE_ID = "ai-dynamic"
+DYNAMIC_TEMPLATE_NAME = "AI 动态结构"
 OVERLAY_LAYOUTS = {
     "poster-banner": "poster",
     "before-after": "comparison",
@@ -769,6 +817,12 @@ def _normalize_template_definition(
             "description": _text(variant.get("description"), 160),
             "overrides": _normalize_string_map(overrides),
         }
+    raw_structure = merged.get("structure_spec")
+    structure_spec = (
+        _normalize_structure_spec(raw_structure)
+        if _structure_spec_has_content(raw_structure)
+        else {}
+    )
     return {
         "id": slug,
         "name": name,
@@ -782,6 +836,7 @@ def _normalize_template_definition(
         "examples": _text_list(merged.get("examples"), 20, 4000),
         "anti_ai_tips": _text(merged.get("anti_ai_tips"), 4000),
         "supports_image_reference": merged.get("supports_image_reference", True) is not False,
+        "structure_spec": structure_spec,
     }
 
 
@@ -791,7 +846,7 @@ def _template_version(template: dict) -> str:
         for key in (
             "id", "name", "groups", "keywords", "trigger_phrases", "prompt_template",
             "defaults", "variants", "category_tips", "examples", "anti_ai_tips",
-            "supports_image_reference",
+            "supports_image_reference", "structure_spec",
         )
     }
     encoded = json.dumps(core, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -863,12 +918,16 @@ def _resolve_template_config(stored: dict, strict: bool = False) -> tuple[dict, 
         current["version"] = _template_version(current)
         current["_custom"] = False
         current["_overridden"] = template_id in overrides
+        if _structure_spec_has_content(current.get("structure_spec")):
+            current["_structure_spec"] = deepcopy(_normalize_structure_spec(current.get("structure_spec")))
         effective[template_id] = current
     for raw_template in custom_templates:
         current = deepcopy(raw_template)
         current["version"] = _template_version(current)
         current["_custom"] = True
         current["_overridden"] = False
+        if _structure_spec_has_content(current.get("structure_spec")):
+            current["_structure_spec"] = deepcopy(_normalize_structure_spec(current.get("structure_spec")))
         effective[current["id"]] = current
     return overrides, custom_templates, effective
 
@@ -1158,6 +1217,11 @@ def get_admin_settings() -> dict:
             "examples": list(template.get("examples") or []),
             "anti_ai_tips": template.get("anti_ai_tips") or "",
             "supports_image_reference": template.get("supports_image_reference", True) is not False,
+            "structure_spec": deepcopy(
+                template.get("structure_spec")
+                if isinstance(template.get("structure_spec"), dict)
+                else {}
+            ),
             "version": template["version"],
         })
     templates.sort(key=lambda item: (item["groups"][0], item["name"]))
@@ -1433,6 +1497,276 @@ def _template(template_id: str) -> dict:
     return template
 
 
+_STRUCTURE_TEXT_LIMITS = {
+    "name": 160,
+    "purpose": 500,
+    "image_type": 160,
+    "layout": 500,
+    "composition": 500,
+    "scene": 220,
+    "background": 220,
+    "lighting": 180,
+    "props": 220,
+    "focus": 240,
+    "visual_direction": 320,
+    "presentation": 32,
+}
+_STRUCTURE_PRESENTATIONS = {
+    "poster",
+    "comparison",
+    "pain-points",
+    "infographic",
+    "callouts",
+    "steps",
+    "social",
+    "benefits",
+    "badges",
+    "coverage",
+    "dimensions",
+    "closing",
+}
+
+
+def _structure_spec_has_content(value: object) -> bool:
+    if not isinstance(value, dict):
+        return False
+    text_fields = sum(
+        1
+        for key in ("image_type", "purpose", "layout", "composition")
+        if _text(value.get(key), 500)
+    )
+    list_fields = sum(
+        1
+        for key in ("required_elements", "information_elements", "quality_rubric")
+        if _text_list(value.get(key), 8, 240)
+    )
+    return text_fields + list_fields >= 2
+
+
+def _normalize_structure_spec(
+    value: object,
+    *,
+    template_basis: Optional[list[str]] = None,
+    category: str = "",
+) -> dict:
+    raw = value if isinstance(value, dict) else {}
+    basis = [
+        item for item in (template_basis or [])
+        if item and item != DYNAMIC_TEMPLATE_ID
+    ]
+    fallback_targets = _TEMPLATE_COMPOSITION_TARGETS.get(basis[0], (38, 45, 32, 14)) if basis else (38, 45, 32, 14)
+    fallback_angles = (
+        list(_TEMPLATE_ALLOWED_CATEGORIES.get(basis[0], ("front", "side")))
+        if basis else ["front", "side"]
+    )
+    raw_angles = raw.get("allowed_camera_angles")
+    if isinstance(raw_angles, str):
+        raw_angles = re.split(r"[\s,，]+", raw_angles)
+    allowed_angles: list[str] = []
+    for item in raw_angles if isinstance(raw_angles, list) else []:
+        normalized_angle = _visual_key(item)
+        if normalized_angle in _VISUAL_CATEGORIES and normalized_angle not in allowed_angles:
+            allowed_angles.append(normalized_angle)
+    if not allowed_angles:
+        allowed_angles = fallback_angles
+    default_framing = _visual_key(raw.get("default_framing"))
+    if default_framing not in _VISUAL_FRAMINGS:
+        default_framing = _TEMPLATE_FRAMING.get(basis[0], "full") if basis else "full"
+    raw_presentation = _visual_key(raw.get("presentation"))
+    if raw_presentation == "none":
+        presentation = ""
+    elif raw_presentation in _STRUCTURE_PRESENTATIONS:
+        presentation = raw_presentation
+    else:
+        intent_text = " ".join(str(value or "") for value in (
+            raw.get("image_type"),
+            raw.get("purpose"),
+            raw.get("layout"),
+            raw.get("composition"),
+            *(_text_list(raw.get("information_elements"), 8, 240)),
+        )).casefold()
+        if raw.get("identity_mode") == "comparison_competitor" or any(
+            token in intent_text for token in ("comparison", "before after", "对比")
+        ):
+            presentation = "comparison"
+        elif any(token in intent_text for token in ("size spec", "dimension", "measure", "尺寸")):
+            presentation = "dimensions"
+        elif any(token in intent_text for token in ("step", "instruction", "how to", "步骤")):
+            presentation = "steps"
+        elif any(token in intent_text for token in ("social", "ugc", "livestream", "社媒", "买家秀")):
+            presentation = "social"
+        elif any(token in intent_text for token in ("poster", "banner", "campaign", "海报")):
+            presentation = "poster"
+        elif _text_list(raw.get("information_elements"), 8, 240):
+            presentation = "infographic"
+        else:
+            presentation = ""
+
+    def clean_text(key: str, limit: Optional[int] = None) -> str:
+        return _text(
+            _sanitize_creative_prompt(raw.get(key)),
+            limit or _STRUCTURE_TEXT_LIMITS[key],
+        )
+
+    def clean_list(key: str, limit: int, max_items: int = 8) -> list[str]:
+        result: list[str] = []
+        for item in _text_list(raw.get(key), max_items, limit):
+            cleaned = _text(_sanitize_creative_prompt(item), limit)
+            if cleaned and cleaned not in result:
+                result.append(cleaned)
+        return result
+
+    spec: dict = {
+        "version": 1,
+        "name": clean_text("name") or DYNAMIC_TEMPLATE_NAME,
+        "purpose": clean_text("purpose"),
+        "image_type": clean_text("image_type"),
+        "required_elements": clean_list("required_elements", 240),
+        "information_elements": clean_list("information_elements", 240),
+        "layout": clean_text("layout"),
+        "composition": clean_text("composition"),
+        "scene": clean_text("scene", 220),
+        "background": clean_text("background", 220),
+        "background_hex": _normalize_hex(str(raw.get("background_hex") or "")),
+        "lighting": _text(_sanitize_creative_prompt(raw.get("lighting")), 180),
+        "props": clean_text("props", _STRUCTURE_TEXT_LIMITS["props"]),
+        "focus": clean_text("focus"),
+        "visual_direction": clean_text("visual_direction"),
+        "presentation": presentation,
+        "allowed_camera_angles": allowed_angles,
+        "default_framing": default_framing,
+        "framing_flexible": raw.get("framing_flexible") is True,
+        "subject_ratio_pct": fallback_targets[0],
+        "whitespace_pct": fallback_targets[1],
+        "headline_pt": fallback_targets[2],
+        "label_pt": fallback_targets[3],
+        "avoid": clean_list("avoid", 200),
+        "quality_rubric": clean_list("quality_rubric", 240),
+        "identity_mode": (
+            _text(raw.get("identity_mode"), 40)
+            if _text(raw.get("identity_mode"), 40) in {"same_product", "comparison_competitor", "multi_component"}
+            else "same_product"
+        ),
+    }
+    for key, (low, high) in _VISUAL_PLAN_NUMERIC_LIMITS.items():
+        raw_number = raw.get(key)
+        if raw_number in (None, ""):
+            continue
+        try:
+            number = int(round(float(raw_number)))
+        except (TypeError, ValueError):
+            continue
+        spec[key] = max(low, min(high, number))
+    return spec
+
+
+def _dynamic_template_from_structure(
+    structure_spec: dict,
+    basis_templates: Optional[list[dict]] = None,
+    *,
+    template_id: str = DYNAMIC_TEMPLATE_ID,
+    name: str = "",
+    groups: Optional[list[str]] = None,
+    variants: Optional[dict] = None,
+    category_tips: Optional[dict] = None,
+) -> dict:
+    basis = [item for item in (basis_templates or []) if isinstance(item, dict)]
+    spec = structure_spec if isinstance(structure_spec, dict) else {}
+    prompt_template = {
+        "type": spec.get("image_type") or "custom e-commerce visual structure",
+    }
+    category_map = dict(category_tips or {})
+    anti_ai_tips = []
+    for item in basis:
+        if not category_map and isinstance(item.get("category_tips"), dict):
+            category_map.update(item["category_tips"])
+        tip = _text(item.get("anti_ai_tips"), 1000)
+        if tip:
+            anti_ai_tips.append(tip)
+    return {
+        "id": template_id,
+        "name": name or _text(spec.get("name"), 160) or DYNAMIC_TEMPLATE_NAME,
+        "groups": list(groups or ["hero", "detail", "marketing"]),
+        "keywords": [],
+        "trigger_phrases": [],
+        "prompt_template": prompt_template,
+        "defaults": {
+            "background": _text(spec.get("background"), 220),
+        },
+        "variants": deepcopy(variants or {}),
+        "category_tips": category_map,
+        "examples": [],
+        "anti_ai_tips": " ".join(dict.fromkeys(anti_ai_tips))[:2000],
+        "supports_image_reference": True,
+        "version": "1",
+        "_structure_spec": deepcopy(spec),
+        "identity_mode": _text(spec.get("identity_mode"), 40) or "same_product",
+    }
+
+
+def _resolve_template_with_structure(
+    template_id: str,
+    structure_spec: object,
+    template_basis: list[str],
+    enabled_template_ids: set[str],
+) -> Optional[dict]:
+    """返回普通模板或带自定义结构的模板副本；动态模板不进入公共模板目录。"""
+    if template_id == DYNAMIC_TEMPLATE_ID:
+        if not _structure_spec_has_content(structure_spec):
+            return None
+        all_templates = _templates()
+        basis_templates = [
+            all_templates[item]
+            for item in template_basis
+            if item in all_templates and item in enabled_template_ids
+        ]
+        spec = _normalize_structure_spec(
+            structure_spec,
+            template_basis=[item["id"] for item in basis_templates],
+        )
+        return _dynamic_template_from_structure(spec, basis_templates)
+    if template_id not in enabled_template_ids:
+        return None
+    template = _template(template_id)
+    if not _structure_spec_has_content(structure_spec):
+        return template
+    all_templates = _templates()
+    basis_ids = template_basis or [template_id]
+    basis_templates = [
+        all_templates[item]
+        for item in basis_ids
+        if item in all_templates and item in enabled_template_ids
+    ]
+    spec = _normalize_structure_spec(
+        structure_spec,
+        template_basis=[item["id"] for item in basis_templates] or [template_id],
+    )
+    return _dynamic_template_from_structure(
+        spec,
+        basis_templates or [template],
+        template_id=template_id,
+        name=template["name"],
+        groups=list(template.get("groups") or []),
+        variants=template.get("variants") or {},
+        category_tips=template.get("category_tips") or {},
+    )
+
+
+def _normalize_template_basis(
+    value: object,
+    valid_ids: set[str],
+    fallback: str = "",
+) -> list[str]:
+    result = [
+        item
+        for item in _text_list(value, 6, 80)
+        if item in valid_ids and item != DYNAMIC_TEMPLATE_ID
+    ]
+    if not result and fallback in valid_ids and fallback != DYNAMIC_TEMPLATE_ID:
+        result = [fallback]
+    return list(dict.fromkeys(result))
+
+
 def _normalize_style_lock(value: object, brand_colors: list[str]) -> dict:
     raw = value if isinstance(value, dict) else {}
     palette_raw = raw.get("palette")
@@ -1587,7 +1921,10 @@ _VISUAL_PLAN_TEXT_LIMITS = {
     "props": 140,
     "focus": 180,
     "copy_space": 160,
-    "director_note": 360,
+    "creative_direction": 320,
+    "category_direction": 180,
+    "creative_prompt": 1800,
+    "director_note": 520,
 }
 _VISUAL_PLAN_NUMERIC_LIMITS = {
     "subject_ratio_pct": (20, 65),
@@ -1604,6 +1941,9 @@ _DIRECTOR_VISUAL_TEXT_FIELDS = {
     "props": 140,
     "focus": 180,
     "copy_space": 160,
+    "creative_direction": 320,
+    "category_direction": 180,
+    "creative_prompt": 1800,
 }
 _SLOT_COMPOSITION_TARGETS = {
     "hero-01": {"subject_ratio_pct": 38, "whitespace_pct": 45, "headline_pt": 32, "label_pt": 14},
@@ -1611,14 +1951,14 @@ _SLOT_COMPOSITION_TARGETS = {
     "hero-03": {"subject_ratio_pct": 24, "whitespace_pct": 50, "headline_pt": 32, "label_pt": 14},
     "hero-04": {"subject_ratio_pct": 40, "whitespace_pct": 45, "headline_pt": 30, "label_pt": 13},
     "hero-05": {"subject_ratio_pct": 38, "whitespace_pct": 45, "headline_pt": 38, "label_pt": 15},
-    "detail-01": {"subject_ratio_pct": 35, "whitespace_pct": 45, "headline_pt": 32, "label_pt": 14},
-    "detail-02": {"subject_ratio_pct": 30, "whitespace_pct": 45, "headline_pt": 30, "label_pt": 13},
-    "detail-03": {"subject_ratio_pct": 40, "whitespace_pct": 40, "headline_pt": 32, "label_pt": 14},
-    "detail-04": {"subject_ratio_pct": 35, "whitespace_pct": 45, "headline_pt": 32, "label_pt": 14},
-    "detail-05": {"subject_ratio_pct": 30, "whitespace_pct": 45, "headline_pt": 32, "label_pt": 14},
+    "detail-01": {"subject_ratio_pct": 35, "whitespace_pct": 48, "headline_pt": 32, "label_pt": 14},
+    "detail-02": {"subject_ratio_pct": 30, "whitespace_pct": 48, "headline_pt": 30, "label_pt": 13},
+    "detail-03": {"subject_ratio_pct": 40, "whitespace_pct": 45, "headline_pt": 32, "label_pt": 14},
+    "detail-04": {"subject_ratio_pct": 35, "whitespace_pct": 48, "headline_pt": 32, "label_pt": 14},
+    "detail-05": {"subject_ratio_pct": 30, "whitespace_pct": 48, "headline_pt": 32, "label_pt": 14},
     "detail-06": {"subject_ratio_pct": 60, "whitespace_pct": 25, "headline_pt": 32, "label_pt": 13},
-    "detail-07": {"subject_ratio_pct": 40, "whitespace_pct": 40, "headline_pt": 32, "label_pt": 14},
-    "detail-08": {"subject_ratio_pct": 32, "whitespace_pct": 45, "headline_pt": 38, "label_pt": 15},
+    "detail-07": {"subject_ratio_pct": 40, "whitespace_pct": 45, "headline_pt": 32, "label_pt": 14},
+    "detail-08": {"subject_ratio_pct": 32, "whitespace_pct": 48, "headline_pt": 38, "label_pt": 15},
 }
 _TEMPLATE_COMPOSITION_TARGETS = {
     "hero-image": (38, 45, 32, 14),
@@ -1631,7 +1971,7 @@ _TEMPLATE_COMPOSITION_TARGETS = {
     "model-showcase": (35, 42, 32, 14),
     "before-after": (40, 45, 30, 13),
     "packaging": (45, 35, 32, 14),
-    "infographic": (35, 45, 32, 14),
+    "infographic": (35, 48, 32, 14),
     "creative-concept": (38, 42, 34, 14),
     "size-spec": (38, 38, 30, 13),
     "multi-product": (60, 25, 32, 13),
@@ -1871,6 +2211,26 @@ def _required_template_structure(template: dict, profile: Optional[dict]) -> str
     layout_rule = _LAYOUT_STRUCTURE_RULES.get(layout)
     if layout_rule:
         rules.append(layout_rule)
+    structure_spec = template.get("_structure_spec") if isinstance(template.get("_structure_spec"), dict) else {}
+    if structure_spec:
+        purpose = _text(structure_spec.get("purpose"), 500)
+        if purpose:
+            rules.append(f"purpose: {purpose}")
+        required_elements = _text_list(structure_spec.get("required_elements"), 8, 240)
+        if required_elements:
+            rules.append("mandatory elements: " + "; ".join(required_elements))
+        information_elements = _text_list(structure_spec.get("information_elements"), 8, 240)
+        if information_elements:
+            rules.append("information elements: " + "; ".join(information_elements))
+        layout_text = _text(structure_spec.get("layout") or structure_spec.get("composition"), 500)
+        if layout_text:
+            rules.append(f"layout: {layout_text}")
+        avoid = _text_list(structure_spec.get("avoid"), 8, 200)
+        if avoid:
+            rules.append("avoid: " + "; ".join(avoid))
+        rubric = _text_list(structure_spec.get("quality_rubric"), 8, 240)
+        if rubric:
+            rules.append("acceptance criteria: " + "; ".join(rubric))
     return "; ".join(rules)
 
 
@@ -1884,23 +2244,55 @@ def _default_visual_plan(
     reference_count: int,
 ) -> dict:
     slot_key = _text(item.get("slot_key"), 80)
+    structure_spec = item.get("structure_spec") if isinstance(item.get("structure_spec"), dict) else {}
     defaults = dict((_VISUAL_PLAN_DEFAULTS.get(slot_key) if profile else None) or {
         "subject_state": "primary",
         "instances": 1,
-        "scene": _text(template.get("defaults", {}).get("background"), 220) or "clean commercial product setting",
-        "composition": f"single clear product presentation for {template['name']}",
-        "background": _scene_background(style_lock) if shot_category == "scene" else "clean commercial studio background",
-        "lighting": style_lock.get("lighting") or DEFAULT_STYLE_LOCK["lighting"],
-        "props": "only props explicitly required by the template",
-        "focus": "exact product identity and the primary purpose of this slot",
+        "scene": (
+            _text(structure_spec.get("scene"), 220)
+            or _text(template.get("defaults", {}).get("background"), 220)
+            or "clean commercial product setting"
+        ),
+        "composition": (
+            _text(structure_spec.get("composition"), 500)
+            or _text(structure_spec.get("layout"), 500)
+            or f"single clear product presentation for {template['name']}"
+        ),
+        "background": (
+            _text(structure_spec.get("background"), 220)
+            or (_scene_background(style_lock) if shot_category == "scene" else "clean commercial studio background")
+        ),
+        "lighting": (
+            _text(structure_spec.get("lighting"), 180)
+            or style_lock.get("lighting")
+            or DEFAULT_STYLE_LOCK["lighting"]
+        ),
+        "props": (
+            _text(structure_spec.get("props"), 220)
+            or "only props explicitly required by the template"
+        ),
+        "focus": (
+            _text(structure_spec.get("focus"), 240)
+            or "exact product identity and the primary purpose of this slot"
+        ),
     })
+    if structure_spec:
+        if structure_spec.get("background_hex"):
+            defaults["background_hex"] = structure_spec["background_hex"]
+        if structure_spec.get("visual_direction"):
+            defaults["creative_direction"] = structure_spec["visual_direction"]
     if profile and slot_key == "hero-03":
         defaults["scene"] = _scene_background(style_lock)
         defaults["background"] = _scene_background(style_lock)
     if slot_key.startswith("detail-custom-") and template["id"] == "infographic":
         defaults["subject_state"] = "primary"
         defaults["instances"] = 1
-    defaults.update(_composition_targets(template["id"], profile, slot_key))
+    targets = _composition_targets(template["id"], profile, slot_key)
+    if structure_spec:
+        for key in _VISUAL_PLAN_NUMERIC_LIMITS:
+            if structure_spec.get(key) not in (None, ""):
+                targets[key] = structure_spec[key]
+    defaults.update(targets)
     plan = {
         **defaults,
         "camera_angle": shot_category,
@@ -1911,7 +2303,11 @@ def _default_visual_plan(
         plan["reference_indexes"] = list(range(1, min(reference_count, 8) + 1))
     else:
         plan["reference_indexes"] = []
-    plan["origin"] = "template"
+    plan["origin"] = (
+        "ai"
+        if template.get("id") == DYNAMIC_TEMPLATE_ID or isinstance(template.get("_structure_spec"), dict)
+        else "template"
+    )
     return plan
 
 
@@ -1929,11 +2325,18 @@ def _normalize_visual_plan(
     preserve_template = declared_origin == "template"
     changed = declared_origin == "ai"
     for field, limit in _VISUAL_PLAN_TEXT_LIMITS.items():
+        if field == "creative_prompt":
+            continue
         candidate = _text(raw.get(field), limit)
         if candidate:
             plan[field] = candidate
             if not preserve_template and field != "director_note":
                 changed = True
+    creative_prompt = _sanitize_creative_prompt(raw.get("creative_prompt"))
+    if creative_prompt:
+        plan["creative_prompt"] = creative_prompt
+        if not preserve_template:
+            changed = True
     for field, (low, high) in _VISUAL_PLAN_NUMERIC_LIMITS.items():
         raw_value = raw.get(field)
         if raw_value in (None, ""):
@@ -2011,6 +2414,8 @@ def _visual_plan_rule(plan: dict) -> str:
         ("props", "props"),
         ("focus", "focus"),
         ("copy_space", "copy space"),
+        ("creative_direction", "creative direction"),
+        ("category_direction", "category direction"),
         ("director_note", "adaptive director note"),
     )
     parts = []
@@ -2032,6 +2437,54 @@ def _visual_plan_rule(plan: dict) -> str:
     return (
         "Slot visual plan (unique to this image; highest-priority composition direction, "
         "do not reuse another slot's pose, grouping or layout): "
+        + "; ".join(parts)
+        + "."
+    )
+
+
+def _sanitize_creative_prompt(value: object) -> str:
+    text = _text(value, 1800)
+    if not text:
+        return ""
+    segments = re.split(r"(?<=[.!?。！？])\s+|\n+", text)
+    forbidden = re.compile(
+        r"\b(?:shop now|buy now|cta|call[- ]to[- ]action|guaranteed|certified|"
+        r"clinically proven|fda approved|ce mark)\b|立即购买|马上抢购|购物车|保证认证",
+        re.IGNORECASE,
+    )
+    negative = re.compile(r"\b(?:no|without|avoid|never|do not)\b|不要|禁止|无", re.IGNORECASE)
+    kept = [
+        segment.strip()
+        for segment in segments
+        if segment.strip()
+        and (not forbidden.search(segment) or negative.search(segment))
+    ]
+    return " ".join(kept)[:1800].strip()
+
+
+def _creative_prompt_rule(plan: dict) -> str:
+    prompt_text = _text(plan.get("creative_prompt"), 1800) if isinstance(plan, dict) else ""
+    if not prompt_text:
+        return ""
+    return (
+        "AI-authored creative prompt for this slot (apply it together with all mandatory identity, "
+        f"template, text, platform and exclusion rules): {prompt_text}"
+    )
+
+
+_TEMPLATE_STRUCTURE_GUARD_FIELDS = ("composition", "camera", "focus_area")
+
+
+def _template_structure_guardrail(fields: dict, context: dict[str, str]) -> str:
+    parts = []
+    for key in _TEMPLATE_STRUCTURE_GUARD_FIELDS:
+        resolved = _resolve_placeholders(fields.get(key) or "", context)
+        if resolved:
+            parts.append(f"{key.replace('_', ' ')} {resolved}")
+    if not parts:
+        return ""
+    return (
+        "Template structure guardrails (preserve these template cues alongside the slot visual plan): "
         + "; ".join(parts)
         + "."
     )
@@ -2596,6 +3049,18 @@ _FRAMING_DIRECTIONS = {
 
 
 def _slot_allowed_categories(item: dict) -> tuple[str, ...]:
+    structure_spec = item.get("structure_spec")
+    if isinstance(structure_spec, dict):
+        configured = [
+            item for item in _text_list(
+                structure_spec.get("allowed_camera_angles"),
+                8,
+                40,
+            )
+            if _visual_key(item) in _VISUAL_CATEGORIES
+        ]
+        if configured:
+            return tuple(dict.fromkeys(_visual_key(entry) for entry in configured))
     slot_key = _text(item.get("slot_key"), 80)
     template_id = _text(item.get("template_id"), 80)
     if _active_slot_profile(slot_key, template_id) and slot_key in _SLOT_ALLOWED_CATEGORIES:
@@ -2604,6 +3069,11 @@ def _slot_allowed_categories(item: dict) -> tuple[str, ...]:
 
 
 def _slot_initial_framing(item: dict) -> str:
+    structure_spec = item.get("structure_spec")
+    if isinstance(structure_spec, dict):
+        configured = _visual_key(structure_spec.get("default_framing"))
+        if configured in _VISUAL_FRAMINGS:
+            return configured
     slot_key = _text(item.get("slot_key"), 80)
     template_id = _text(item.get("template_id"), 80)
     if _active_slot_profile(slot_key, template_id) and slot_key in _SLOT_FRAMING:
@@ -2612,6 +3082,9 @@ def _slot_initial_framing(item: dict) -> str:
 
 
 def _slot_is_framing_flexible(item: dict) -> bool:
+    structure_spec = item.get("structure_spec")
+    if isinstance(structure_spec, dict) and structure_spec.get("framing_flexible") is True:
+        return True
     slot_key = _text(item.get("slot_key"), 80)
     template_id = _text(item.get("template_id"), 80)
     return (
@@ -3702,6 +4175,39 @@ _PLAN_OWNED_PROMPT_FIELDS = {
 }
 
 
+def _dynamic_profile_from_template(template: dict) -> Optional[dict]:
+    spec = template.get("_structure_spec")
+    if not isinstance(spec, dict):
+        return None
+    presentation = _visual_key(spec.get("presentation"))
+    if presentation not in _STRUCTURE_PRESENTATIONS:
+        presentation = ""
+    background_hex = _normalize_hex(str(spec.get("background_hex") or ""))
+    background_text = str(spec.get("background") or "").casefold()
+    if background_hex:
+        luminance = _hex_luminance(background_hex)
+        if luminance >= 0.97:
+            background_mode = "white"
+        elif luminance <= 0.35:
+            background_mode = "dark"
+        elif luminance >= 0.72:
+            background_mode = "light"
+        else:
+            background_mode = "scene"
+    elif any(token in background_text for token in ("pure white", "白底", "纯白", "#ffffff")):
+        background_mode = "white"
+    elif any(token in background_text for token in ("black background", "dark background", "深色", "黑底")):
+        background_mode = "dark"
+    else:
+        background_mode = "scene"
+    return {
+        "layout": presentation,
+        "presentation": presentation,
+        "background_mode": background_mode,
+        "content_fields": (),
+    }
+
+
 def _compile_prompt(
     template: dict,
     variant_key: str,
@@ -3719,7 +4225,8 @@ def _compile_prompt(
     visual_plan: Optional[dict] = None,
     reference_states: Optional[list[dict]] = None,
 ) -> tuple[str, str, dict]:
-    profile = _active_slot_profile(slot_key, _text(template.get("id"), 80))
+    profile = _active_slot_profile(slot_key, _text(template.get("id"), 80)) or _dynamic_profile_from_template(template)
+    identity_mode = _text(template.get("identity_mode"), 40)
     visual_plan = visual_plan if isinstance(visual_plan, dict) else {}
     reference_states = reference_states if isinstance(reference_states, list) else []
     context = _placeholder_context(product, style_lock, platform, category, use_reference)
@@ -3741,11 +4248,25 @@ def _compile_prompt(
     brand_asset_rule = _brand_asset_prompt_rule(brand_assets)
     template_guidance = _template_guidance(template, category)
     variant_rule = _variant_direction_rule(template, variant_key, context, profile)
-    ai_planned = visual_plan.get("origin") == "ai"
+    ai_planned = (
+        visual_plan.get("origin") == "ai"
+        or template.get("id") == DYNAMIC_TEMPLATE_ID
+        or isinstance(template.get("_structure_spec"), dict)
+    )
     if ai_planned:
         variant_rule = ""
     plan_rule = _visual_plan_rule(visual_plan) if ai_planned else ""
     director_rule = "" if ai_planned else _director_note_rule(visual_plan)
+    creative_prompt_rule = _creative_prompt_rule(visual_plan)
+    template_guard_fields = dict(template.get("prompt_template") or {})
+    template_variant = (template.get("variants") or {}).get(variant_key) if variant_key else None
+    if isinstance(template_variant, dict):
+        template_guard_fields.update(template_variant.get("overrides") or {})
+    template_guardrail = (
+        _template_structure_guardrail(template_guard_fields, context)
+        if ai_planned
+        else ""
+    )
     structure_text = _required_template_structure(template, profile) if ai_planned or not profile else ""
     structure_rule = f"Required template structure: {structure_text}." if structure_text else ""
     composition_rule = (
@@ -3833,7 +4354,7 @@ def _compile_prompt(
             use_reference,
             slot_key,
             category,
-            comparison_competitor=slot_key == "hero-04",
+            comparison_competitor=slot_key == "hero-04" or identity_mode == "comparison_competitor",
             visual_plan=visual_plan,
             reference_states=reference_states,
         )
@@ -3843,12 +4364,14 @@ def _compile_prompt(
             slot_key,
             rendered_text_values,
             language,
-            comparison_competitor=slot_key == "hero-04",
+            comparison_competitor=slot_key == "hero-04" or identity_mode == "comparison_competitor",
         )
-        prompt = "\n".join(part for part in (
+        parts = (
             "Commercial e-commerce product image.",
             _campaign_style_rule(style_lock, language),
             plan_rule,
+            creative_prompt_rule,
+            template_guardrail,
             director_rule,
             structure_rule,
             composition_rule,
@@ -3862,7 +4385,10 @@ def _compile_prompt(
             brand_asset_rule,
             platform_rule_text,
             _inline_negative_rule(negative),
-        ) if part)
+        )
+        prompt = "\n".join(part for part in parts if part)
+        if len(prompt) > image_studio.IMAGE_PROMPT_MAX and creative_prompt_rule:
+            prompt = "\n".join(part for part in parts if part and part != creative_prompt_rule)
         if len(prompt) > image_studio.IMAGE_PROMPT_MAX:
             raise image_studio.ImageStudioError(f"模板「{template['name']}」编译后的提示词过长。", "IMAGE_ECOM_PROMPT_TOO_LONG")
         return prompt, negative, render_spec
@@ -3940,7 +4466,10 @@ def _compile_prompt(
         text_rule = _exact_text_rule(rendered_text_values, language)
     else:
         text_rule = _exact_text_rule([], language)
-    comparison_competitor = template["id"] == "before-after" and slot_key != "detail-02"
+    comparison_competitor = (
+        (template["id"] == "before-after" and slot_key != "detail-02")
+        or identity_mode == "comparison_competitor"
+    )
     identity_rule = _identity_lock(
         product,
         use_reference,
@@ -3959,10 +4488,12 @@ def _compile_prompt(
         language=language,
         comparison_competitor=comparison_competitor,
     )
-    prompt = "\n".join(part for part in (
+    parts = (
         "Commercial e-commerce product image.",
         _campaign_style_rule(style_lock, language),
         plan_rule,
+        creative_prompt_rule,
+        template_guardrail,
         structure_rule,
         composition_rule,
         _conversion_driver_rule(conversion_driver),
@@ -3974,7 +4505,10 @@ def _compile_prompt(
         brand_asset_rule,
         platform_rule_text,
         _inline_negative_rule(negative),
-    ) if part)
+    )
+    prompt = "\n".join(part for part in parts if part)
+    if len(prompt) > image_studio.IMAGE_PROMPT_MAX and creative_prompt_rule:
+        prompt = "\n".join(part for part in parts if part and part != creative_prompt_rule)
     if len(prompt) > image_studio.IMAGE_PROMPT_MAX:
         raise image_studio.ImageStudioError(f"模板「{template['name']}」编译后的提示词过长。", "IMAGE_ECOM_PROMPT_TOO_LONG")
     return prompt, negative, render_spec
@@ -4142,14 +4676,37 @@ def _normalize_slot(
 ) -> dict:
     slot_key = _text(item.get("slot_key"), 80) or uuid.uuid4().hex[:12]
     template_id = _text(item.get("template_id"), 80)
-    if template_id not in enabled_template_ids:
+    raw_structure_spec = item.get("structure_spec")
+    template_basis = _normalize_template_basis(
+        item.get("template_basis"),
+        enabled_template_ids,
+        fallback="" if template_id == DYNAMIC_TEMPLATE_ID else template_id,
+    )
+    if template_id == DYNAMIC_TEMPLATE_ID and not _structure_spec_has_content(raw_structure_spec):
+        raise image_studio.ImageStudioError(
+            "AI 动态槽位缺少可执行的结构定义。",
+            "IMAGE_ECOM_STRUCTURE_INVALID",
+        )
+    template = _resolve_template_with_structure(
+        template_id,
+        raw_structure_spec,
+        template_basis,
+        enabled_template_ids,
+    )
+    if template is None:
         raise image_studio.ImageStudioError(
             f"电商模板已停用：{template_id or '未填写'}",
             "IMAGE_ECOM_TEMPLATE_DISABLED",
         )
-    template = _template(template_id)
+    structure_spec = (
+        deepcopy(template.get("_structure_spec"))
+        if isinstance(template.get("_structure_spec"), dict)
+        else {}
+    )
     profile = _active_slot_profile(slot_key, template_id)
     variant = _text(item.get("variant"), 80)
+    if template_id == DYNAMIC_TEMPLATE_ID:
+        variant = ""
     try:
         size = image_studio._normalize_size(item.get("size") or "1:1")
     except image_studio.ImageStudioError as exc:
@@ -4185,7 +4742,12 @@ def _normalize_slot(
     shot_category = _text(shot_metadata.get("category"), 24) or _shot_category(template_id)
     framing = _text(shot_metadata.get("framing"), 24) or _slot_initial_framing(item)
     default_plan = _default_visual_plan(
-        {**item, "slot_key": slot_key, "use_reference": use_reference},
+        {
+            **item,
+            "slot_key": slot_key,
+            "use_reference": use_reference,
+            "structure_spec": structure_spec,
+        },
         template,
         profile,
         style_lock,
@@ -4199,7 +4761,11 @@ def _normalize_slot(
         reference_states,
         len(references),
         use_reference,
-        set(_slot_allowed_categories({"slot_key": slot_key, "template_id": template_id})),
+        set(_slot_allowed_categories({
+            "slot_key": slot_key,
+            "template_id": template_id,
+            "structure_spec": structure_spec,
+        })),
     )
     reference_ids = [
         references[index - 1]
@@ -4225,6 +4791,12 @@ def _normalize_slot(
     )
     if effective_copy:
         render_spec = {**render_spec, "slot_copy": effective_copy}
+    if structure_spec:
+        render_spec = {
+            **render_spec,
+            "structure_spec": structure_spec,
+            "template_basis": template_basis,
+        }
     render_spec = _attach_brand_render_spec(
         render_spec,
         brand_assets,
@@ -4240,6 +4812,8 @@ def _normalize_slot(
             SLOT_TEMPLATE_LABELS.get(slot_key)
             if profile else None
         ) or template["name"],
+        "template_basis": template_basis,
+        "structure_spec": structure_spec,
         "template_version": template["version"],
         "variant": variant,
         "size": size,
@@ -4608,6 +5182,22 @@ def _assistant_template_directory(
             f"关键词：{keywords}",
             f"触发短语：{triggers}",
         ]
+        structure_spec = (
+            template.get("structure_spec")
+            if isinstance(template.get("structure_spec"), dict)
+            else {}
+        )
+        if _structure_spec_has_content(structure_spec):
+            structure_bits = [
+                _text(structure_spec.get("purpose"), 160),
+                _text(structure_spec.get("composition") or structure_spec.get("layout"), 200),
+            ]
+            required_elements = _text_list(structure_spec.get("required_elements"), 4, 100)
+            if required_elements:
+                structure_bits.append("必需元素：" + "、".join(required_elements))
+            structure_summary = "；".join(item for item in structure_bits if item)
+            if structure_summary:
+                pieces.append(f"动态结构：{structure_summary}")
         if category_tip:
             pieces.append(f"类目方向：{category_tip}")
         if example:
@@ -4621,6 +5211,86 @@ def _assistant_template_directory(
                     f"历史质量：{status}，评分 {score if score is not None else '—'}，"
                     f"质检样本 {int(hint.get('qa_checked') or 0)}"
                 )
+            feedback_counts = hint.get("feedback_issue_counts")
+            if isinstance(feedback_counts, dict) and feedback_counts:
+                top_feedback = sorted(
+                    (
+                        (_text(code, 80).upper(), int(count))
+                        for code, count in feedback_counts.items()
+                        if _text(code, 80)
+                    ),
+                    key=lambda item: (-item[1], item[0]),
+                )[:3]
+                if top_feedback:
+                    pieces.append(
+                        "历史审片高频问题："
+                        + "、".join(f"{code}×{count}" for code, count in top_feedback)
+                    )
+            topic_counts = hint.get("feedback_topic_counts")
+            if isinstance(topic_counts, dict) and topic_counts:
+                top_topics = sorted(
+                    (
+                        (_text(topic, 80), int(count))
+                        for topic, count in topic_counts.items()
+                        if _text(topic, 80)
+                    ),
+                    key=lambda item: (-item[1], item[0]),
+                )[:3]
+                if top_topics:
+                    pieces.append(
+                        "人工审片高频方向："
+                        + "、".join(f"{topic}×{count}" for topic, count in top_topics)
+                    )
+        lines.append(" | ".join(pieces))
+    return "\n".join(lines)
+
+
+def _assistant_dynamic_structure_hints(quality_hints: Optional[dict]) -> str:
+    if not isinstance(quality_hints, dict):
+        return ""
+    lines: list[str] = []
+    ranked = sorted(
+        (
+            (key, value)
+            for key, value in quality_hints.items()
+            if str(key).startswith(f"{DYNAMIC_TEMPLATE_ID}:") and isinstance(value, dict)
+        ),
+        key=lambda item: (
+            -int(item[1].get("qa_checked") or 0),
+            str(item[0]),
+        ),
+    )
+    for key, hint in ranked[:6]:
+        name = _text(hint.get("template_name"), 120) or key
+        pieces = [f"- {name}"]
+        status = _text(hint.get("learning_status"), 24)
+        if status in {"recommended", "stable", "watch"}:
+            score = hint.get("quality_score")
+            pieces.append(f"历史质量：{status} {score if score is not None else '—'}")
+        feedback_counts = hint.get("feedback_issue_counts")
+        if isinstance(feedback_counts, dict) and feedback_counts:
+            top_feedback = sorted(
+                (
+                    (_text(code, 80).upper(), int(count))
+                    for code, count in feedback_counts.items()
+                    if _text(code, 80)
+                ),
+                key=lambda item: (-item[1], item[0]),
+            )[:3]
+            if top_feedback:
+                pieces.append("高频问题：" + "、".join(f"{code}×{count}" for code, count in top_feedback))
+        topic_counts = hint.get("feedback_topic_counts")
+        if isinstance(topic_counts, dict) and topic_counts:
+            top_topics = sorted(
+                (
+                    (_text(topic, 80), int(count))
+                    for topic, count in topic_counts.items()
+                    if _text(topic, 80)
+                ),
+                key=lambda item: (-item[1], item[0]),
+            )[:3]
+            if top_topics:
+                pieces.append("高频方向：" + "、".join(f"{topic}×{count}" for topic, count in top_topics))
         lines.append(" | ".join(pieces))
     return "\n".join(lines)
 
@@ -5027,12 +5697,45 @@ def _normalize_assistant_plan(
             or _text(existing.get("template_id"), 80)
             or _text(base.get("template_id"), 80)
         )
-        if requested_template_id not in enabled_template_ids:
+        raw_structure_spec = item.get("structure_spec")
+        if not isinstance(raw_structure_spec, dict) and isinstance(existing.get("structure_spec"), dict):
+            raw_structure_spec = existing.get("structure_spec")
+        if (
+            not requested_template_id
+            and _structure_spec_has_content(raw_structure_spec)
+        ):
+            requested_template_id = DYNAMIC_TEMPLATE_ID
+        template_basis = _normalize_template_basis(
+            item.get("template_basis")
+            or existing.get("template_basis")
+            or (
+                [requested_template_id]
+                if requested_template_id in enabled_template_ids
+                else []
+            ),
+            enabled_template_ids,
+            fallback=requested_template_id if requested_template_id in enabled_template_ids else "",
+        )
+        template = _resolve_template_with_structure(
+            requested_template_id,
+            raw_structure_spec,
+            template_basis,
+            enabled_template_ids,
+        )
+        if template is None and requested_template_id not in enabled_template_ids:
             fallback_template_id = _text(base.get("template_id"), 80)
-            if fallback_template_id not in enabled_template_ids:
-                continue
-            requested_template_id = fallback_template_id
-        template = _template(requested_template_id)
+            if fallback_template_id in enabled_template_ids:
+                requested_template_id = fallback_template_id
+                template_basis = [fallback_template_id]
+                template = _template(fallback_template_id)
+        if template is None:
+            continue
+        requested_template_id = template["id"]
+        normalized_structure = (
+            deepcopy(template.get("_structure_spec"))
+            if isinstance(template.get("_structure_spec"), dict)
+            else {}
+        )
         section = _text(item.get("section"), 24)
         if section not in {"hero", "detail", "marketing"}:
             section = _text(base.get("section"), 24)
@@ -5056,6 +5759,8 @@ def _normalize_assistant_plan(
         variant = _text(item.get("variant"), 80)
         if variant not in variants:
             variant = ""
+        if requested_template_id == DYNAMIC_TEMPLATE_ID:
+            variant = ""
         try:
             candidate_count = int(item.get("candidate_count", settings["default_candidate_count"]))
         except (TypeError, ValueError):
@@ -5072,6 +5777,11 @@ def _normalize_assistant_plan(
                 reference_states,
                 reference_count,
                 use_reference,
+                set(_slot_allowed_categories({
+                    "slot_key": slot_key,
+                    "template_id": requested_template_id,
+                    "structure_spec": normalized_structure,
+                })),
             )
             if raw_plan else {}
         )
@@ -5089,6 +5799,8 @@ def _normalize_assistant_plan(
                 SLOT_TEMPLATE_LABELS.get(slot_key)
                 if profile else None
             ) or template["name"],
+            "template_basis": template_basis,
+            "structure_spec": normalized_structure,
             "variant": variant,
             "size": size,
             "candidate_count": max(1, min(image_studio.IMAGE_COUNT_MAX, candidate_count)),
@@ -5168,19 +5880,54 @@ def _normalize_assistant_plan(
 def _planning_template_bundle(slot_blueprints: list[dict], category: str) -> list[dict]:
     """只加载模型已经选中的模板，模拟参考项目 get_template 后再写 Prompt。"""
     templates = _templates()
+    result = []
+    seen_template_ids: set[str] = set()
     selected_variants: dict[str, set[str]] = {}
     for slot in slot_blueprints:
         template_id = _text(slot.get("template_id"), 80)
         variant = _text(slot.get("variant"), 80)
         if template_id and variant:
             selected_variants.setdefault(template_id, set()).add(variant)
-    result = []
-    for template_id in dict.fromkeys(_text(slot.get("template_id"), 80) for slot in slot_blueprints):
-        template = templates.get(template_id)
+    for slot in slot_blueprints:
+        template_id = _text(slot.get("template_id"), 80)
+        structure_spec = (
+            slot.get("structure_spec")
+            if isinstance(slot.get("structure_spec"), dict)
+            else {}
+        )
+        if template_id == DYNAMIC_TEMPLATE_ID or _structure_spec_has_content(structure_spec):
+            basis_ids = _text_list(slot.get("template_basis"), 6, 80)
+            basis_templates = [
+                templates[item]
+                for item in basis_ids
+                if item in templates and item != DYNAMIC_TEMPLATE_ID
+            ]
+            base = templates.get(template_id) if template_id != DYNAMIC_TEMPLATE_ID else None
+            template = _dynamic_template_from_structure(
+                structure_spec,
+                basis_templates or ([base] if base else []),
+                template_id=template_id,
+                name=_text(slot.get("template_name"), 160) or _text(structure_spec.get("name"), 160),
+                groups=list((base or {}).get("groups") or []),
+                variants=(base or {}).get("variants") or {},
+                category_tips=(base or {}).get("category_tips") or {},
+            )
+            unique_key = f"{template_id}:{_text(slot.get('slot_key'), 80)}"
+        else:
+            if template_id in seen_template_ids:
+                continue
+            seen_template_ids.add(template_id)
+            template = templates.get(template_id)
+            unique_key = template_id
         if not template:
             continue
         variants = template.get("variants") if isinstance(template.get("variants"), dict) else {}
-        used_variants = selected_variants.get(template_id) or set()
+        requested_variant = _text(slot.get("variant"), 80)
+        used_variants = (
+            {requested_variant}
+            if template_id == DYNAMIC_TEMPLATE_ID or _structure_spec_has_content(structure_spec)
+            else selected_variants.get(template_id, set())
+        )
         selected = {
             key: deepcopy(value)
             for key, value in variants.items()
@@ -5188,10 +5935,12 @@ def _planning_template_bundle(slot_blueprints: list[dict], category: str) -> lis
         }
         examples = template.get("examples") if isinstance(template.get("examples"), list) else []
         result.append({
+            "bundle_key": unique_key,
             "id": template["id"],
             "name": template["name"],
             "groups": template.get("groups") or [],
             "prompt_template": deepcopy(template.get("prompt_template") or {}),
+            "structure_spec": deepcopy(template.get("_structure_spec") or {}),
             "defaults": deepcopy(template.get("defaults") or {}),
             "variants": selected,
             "category_tip": _matched_category_tip(template, category),
@@ -5263,16 +6012,44 @@ def _missing_information(
     if not product.get("selling_points"):
         add("selling_points", "核心卖点")
     if slots is not None:
-        needs_size_spec = any(
-            _text(slot.get("template_id"), 80) == "size-spec"
-            for slot in slots
-            if isinstance(slot, dict)
-        )
-        if needs_size_spec:
-            if not _text(product.get("dimensions"), 500):
-                add("dimensions", "尺寸规格")
-            if not _text(product.get("usage_steps"), 800):
-                add("usage_steps", "使用步骤")
+        description_label = ""
+        needs_dimensions = False
+        needs_usage_steps = False
+        for slot in slots:
+            if not isinstance(slot, dict):
+                continue
+            template_id = _text(slot.get("template_id"), 80)
+            slot_key = _text(slot.get("slot_key"), 80)
+            if template_id == "size-spec":
+                if slot_key == "detail-05":
+                    needs_usage_steps = True
+                elif slot_key:
+                    needs_dimensions = True
+                else:
+                    needs_dimensions = True
+                    needs_usage_steps = True
+            if template_id == "packaging":
+                description_label = description_label or "包装内容与商品说明"
+            elif template_id == "before-after":
+                description_label = description_label or "商品与对比说明"
+            elif template_id in {
+                "lifestyle-scene",
+                "social-media",
+                "ugc-style",
+                "model-showcase",
+                "livestream",
+                "try-on-virtual",
+                "storefront",
+                "seasonal-campaign",
+                "sports-campaign",
+            }:
+                description_label = description_label or "使用场景与目标用户"
+        if description_label and not _text(product.get("description"), 2000):
+            add("description", description_label)
+        if needs_dimensions and not _text(product.get("dimensions"), 500):
+            add("dimensions", "尺寸规格")
+        if needs_usage_steps and not _text(product.get("usage_steps"), 800):
+            add("usage_steps", "使用步骤")
     return gaps
 
 
@@ -5463,6 +6240,7 @@ def assist_project(owner_id: int, payload: dict) -> dict:
     planning_driver = requested_driver if requested_driver != "auto" else _resolve_conversion_driver(payload, planning_product)["key"]
     packages = _effective_packages(settings)
     template_quality_hints = quality_learning_hints().get("templates") or {}
+    dynamic_structure_hints = _assistant_dynamic_structure_hints(template_quality_hints)
     reference_states = _normalize_reference_states(
         payload.get("reference_states"),
         len(references),
@@ -5483,6 +6261,13 @@ def assist_project(owner_id: int, payload: dict) -> dict:
                 '{"package_key":"hero|detail|full","slots":[{"slot_key":"","template_id":"","title":"",'
                 '"section":"hero|detail|marketing","size":"1:1|3:4|4:3|3:2|2:3|16:9|9:16","variant":"",'
                 '"candidate_count":1,"enabled":true,"use_reference":true,"purpose":"",'
+                '"template_basis":[""],"structure_spec":{"name":"","purpose":"","image_type":"","required_elements":[""],'
+                '"information_elements":[""],"layout":"","composition":"","scene":"","background":"","background_hex":"#FFFFFF",'
+                '"lighting":"","props":"","focus":"","visual_direction":"","allowed_camera_angles":["front|side|top|rear|low|macro|scene|model"],'
+                '"default_framing":"full|mid|close|macro","framing_flexible":false,'
+                '"presentation":"none|poster|comparison|pain-points|infographic|callouts|steps|social|benefits|badges|coverage|dimensions|closing",'
+                '"subject_ratio_pct":38,"whitespace_pct":45,'
+                '"headline_pt":32,"label_pt":14,"avoid":[""],"quality_rubric":[""],"identity_mode":"same_product|comparison_competitor|multi_component"},'
                 '"visual_plan":{"subject_state":"primary","instances":1,"reference_indexes":[1]}}],"reason":""}。'
                 "slots 是本次实际生成的完整计划，数量 3–16 个；package_key 只选择起始参考方案。"
                 "preferred_package 是用户当前选择的起始方案，可沿用也可按商品适配度替换。"
@@ -5490,7 +6275,18 @@ def assist_project(owner_id: int, payload: dict) -> dict:
                 "不要机械保留起始方案里的固定槽位。每个槽位必须给出 slot_key、template_id、title、section、size、purpose。"
                 "slot_key 使用 2–80 位小写字母数字连字符下划线；沿用默认角色时可保留 hero-xx/detail-xx，新增槽位用有语义的英文 key。"
                 "section 只取 hero、detail、marketing；size 只能选模板允许的常用比例，未指定时主图 1:1、详情页 3:4。"
-                "template_id 必须来自模板目录，不得编造；变体必须来自该模板支持的 variants，留空表示默认。"
+                "模板目录中的模板是经验库和可复用结构。结构完全匹配时选择现有 template_id 及其合法 variant，structure_spec 留空。"
+                f"需要新画面、特殊卖点拆解或组合多个模板时，template_id 固定填写 {DYNAMIC_TEMPLATE_ID}，"
+                "在 template_basis 中列出 0–4 个实际参考的模板 ID，并完整填写 structure_spec。"
+                "动态结构要解决当前商品独有的表达问题，不得只给模板换名字。"
+                "structure_spec.name、purpose、quality_rubric 使用简体中文；image_type、required_elements、information_elements、"
+                "layout、composition、scene、background、lighting、props、focus、visual_direction、avoid 使用精炼英文。"
+                "required_elements 写必须实际出现在画面中的 1–6 个视觉元素，information_elements 写需要表达的信息组件；"
+                "allowed_camera_angles 只取给定枚举，default_framing 只能取 full|mid|close|macro；"
+                "presentation 决定文字信息如何组织，纯视觉图填 none，其余按画面目的选择给定枚举；"
+                "subject_ratio_pct 取 20–65，whitespace_pct 取 20–60，headline_pt 取 24–48，label_pt 取 10–18。"
+                "quality_rubric 写 2–6 条可以直接从成图中判断是否满足的验收标准，不能要求虚构数据、认证或 CTA。"
+                "同一套图不要大量重复使用 ai-dynamic，只有现有模板无法准确表达时才创建动态结构。"
                 "purpose 用简体中文说明这张图解决什么问题，不要写空泛营销词。"
                 "若商品资料给出 reference_states（参考图同时含多个商品形态/配置），"
                 "每个槽位先在 visual_plan 中选一个 subject_state，通常不要选 both；"
@@ -5505,6 +6301,10 @@ def assist_project(owner_id: int, payload: dict) -> dict:
                 f"商品资料：{json.dumps({'product_name': product_input['product_name'], 'product': raw_product, 'platform': platform, 'category': payload.get('category'), 'copy_language': copy_language, 'brief': payload.get('brief'), 'conversion_driver': planning_driver, 'reference_states': reference_states, 'reference_count': len(references), 'preferred_package': payload.get('package_key') or ''}, ensure_ascii=False)}\n"
                 f"起始参考方案：\n{_assistant_package_directory(enabled_template_ids, packages)}\n"
                 f"模板目录：\n{_assistant_template_directory(enabled_template_ids, payload.get('category') or '', template_quality_hints)}"
+                + (
+                    f"\n历史动态结构经验（可作为设计参考，不要求机械复刻）：\n{dynamic_structure_hints}"
+                    if dynamic_structure_hints else ""
+                )
             ),
         },
     ]
@@ -5546,13 +6346,23 @@ def assist_project(owner_id: int, payload: dict) -> dict:
         detail_blueprints = []
         for slot in blueprint_plan["slots"]:
             profile = _active_slot_profile(slot["slot_key"], slot["template_id"])
-            template = _templates().get(slot["template_id"]) or {}
+            template = _resolve_template_with_structure(
+                slot["template_id"],
+                slot.get("structure_spec"),
+                list(slot.get("template_basis") or []),
+                enabled_template_ids,
+            ) or {}
+            targets = _composition_targets(slot["template_id"], profile, slot["slot_key"])
+            structure_spec = template.get("_structure_spec") if isinstance(template.get("_structure_spec"), dict) else {}
+            for key in _VISUAL_PLAN_NUMERIC_LIMITS:
+                if structure_spec.get(key) not in (None, ""):
+                    targets[key] = structure_spec[key]
             detail_blueprints.append({
                 **slot,
                 "allowed_camera_angles": list(_slot_allowed_categories(slot)),
                 "default_framing": _slot_initial_framing(slot),
                 "required_structure": _required_template_structure(template, profile),
-                "composition_targets": _composition_targets(slot["template_id"], profile, slot["slot_key"]),
+                "composition_targets": targets,
             })
         detail_messages = [
             {
@@ -5576,13 +6386,18 @@ def assist_project(owner_id: int, payload: dict) -> dict:
                     '"visual_plan":{"subject_state":"primary","instances":1,"scene":"","pose":"",'
                     '"camera_angle":"front|side|top|rear|low|macro|scene|model","framing":"full|mid|close|macro",'
                     '"composition":"","background":"","background_hex":"#FFFFFF","lighting":"","props":"","focus":"",'
-                    '"copy_space":"","subject_ratio_pct":38,"whitespace_pct":42,"headline_pt":32,"label_pt":14,'
+                    '"copy_space":"","creative_direction":"","category_direction":"","creative_prompt":"",'
+                    '"subject_ratio_pct":38,"whitespace_pct":42,"headline_pt":32,"label_pt":14,'
                     '"reference_indexes":[1]}}],"reason":""}。'
                     "slots 必须与蓝图逐项对应，slot_key、template_id、section、size 和顺序保持不变；只补充 copy、visual_plan 和文案。"
                     "visual_plan 是给生图模型执行的逐图方案，必须用精炼英文填写："
                     "scene 写具体新场景，pose 写产品状态与姿态，composition 写主体位置和构图，focus 写本图聚焦点，"
                     "props 写允许的少量道具或 none，copy_space 写文字区域的干净位置；不要把同一套 scene/composition/focus 复制给多个槽位。"
-                    "visual_plan 每个字段用不超过 20 个英文词的短语，不要写长段落。"
+                    "visual_plan 除 creative_direction 外，每个字段用不超过 20 个英文词的短语，不要写长段落。"
+                    "creative_direction 用一句不超过 25 个英文词的具体创意方向，让本槽位围绕商品实际特点展开，不能只重复模板名称，且必须服从 required_structure、Campaign Style Lock 和商品身份。"
+                    "category_direction 只在模板配置 category_tip 为空时填写，用一句不超过 20 个英文词给出安全可执行的品类视觉规则；已有 category_tip 时留空，不得编造参数、认证、功效或数据。"
+                    "creative_prompt 用 70–130 个英文词写本槽位可直接执行的完整视觉提示，具体描述场景、产品呈现、镜头、构图、光线、材质和视觉叙事，保持商品真实且不改变商品身份。"
+                    "creative_prompt 不要写 CTA、Shop Now、价格、虚构认证或未确认功效，也不要重复负面清单，编译器会自动附加统一的身份、文字、平台和禁止项规则。"
                     "subject_ratio_pct 取 20–65 的整数，whitespace_pct 取 20–60 的整数，headline_pt 取 24–48，label_pt 取 10–18；"
                     "优先参考蓝图 composition_targets，并根据模板必需结构微调。required_structure 必须落实到 composition、focus 和 props。"
                     "camera_angle 只能取该槽位 allowed_camera_angles 中的值；framing 只能取 full|mid|close|macro，默认参考 default_framing；相邻图不要重复同一组合，"
@@ -5801,6 +6616,11 @@ def catalog() -> dict:
                 for key, value in variants.items()
             ],
             "supports_image_reference": template.get("supports_image_reference", True) is not False,
+            "structure_spec": deepcopy(
+                template.get("structure_spec")
+                if isinstance(template.get("structure_spec"), dict)
+                else {}
+            ),
             "version": template["version"],
         })
     templates.sort(key=lambda item: (item["groups"][0], item["name"]))
@@ -5809,14 +6629,19 @@ def catalog() -> dict:
     for key, value in package_map.items():
         if key == "custom":
             continue
-        slots = [
-            {
+        slots = []
+        for slot in _package_slots(key, enabled_template_ids, package_map):
+            template = _template(slot["template_id"])
+            slots.append({
                 **slot,
-                "template_name": SLOT_TEMPLATE_LABELS.get(slot["slot_key"]) or _template(slot["template_id"])["name"],
+                "template_name": SLOT_TEMPLATE_LABELS.get(slot["slot_key"]) or template["name"],
                 "candidate_count": settings["default_candidate_count"],
-            }
-            for slot in _package_slots(key, enabled_template_ids, package_map)
-        ]
+                "structure_spec": deepcopy(
+                    template.get("structure_spec")
+                    if isinstance(template.get("structure_spec"), dict)
+                    else {}
+                ),
+            })
         if slots:
             packages.append({
                 "key": key,
@@ -5844,6 +6669,32 @@ def catalog() -> dict:
         "section_labels": MODULE_LABELS,
         "assistant": assistant,
         "quality_learning": learning,
+    }
+
+
+_FEEDBACK_TOPIC_RULES = (
+    ("identity", ("IDENTITY", "商品不一致", "变形", "轮廓", "部件", "参考商品")),
+    ("template", ("TEMPLATE", "STRUCTURE", "模板", "白底", "平铺", "包装", "尺寸", "对比", "微距", "用途")),
+    ("text", ("TEXT", "COPY", "CTA", "FORBIDDEN", "文字", "文案", "乱码", "语言", "字体", "标题", "Shop Now")),
+    ("camera", ("CAMERA", "ANGLE", "VIEW", "角度", "俯视", "仰视", "侧面", "镜头", "特写")),
+    ("consistency", ("STYLE", "LOCK", "PALETTE", "LIGHTING", "BACKGROUND", "风格", "色板", "颜色", "背景", "光线", "一致")),
+    ("evidence", ("INVENTED", "CLAIM", "CERT", "虚构", "认证", "数据", "功效", "夸大")),
+    ("composition", ("COMPOSITION", "WHITESPACE", "SUBJECT", "SIMILAR", "构图", "留白", "占比", "相似", "重复", "裁切")),
+)
+
+
+def _feedback_topics(codes: object = (), text: object = "") -> set[str]:
+    code_values = codes if isinstance(codes, (list, tuple, set)) else []
+    haystack = " ".join([
+        *(_text(item, 120).upper() for item in code_values),
+        _text(text, 1000),
+    ]).casefold()
+    if not haystack.strip():
+        return set()
+    return {
+        topic
+        for topic, keywords in _FEEDBACK_TOPIC_RULES
+        if any(keyword.casefold() in haystack for keyword in keywords)
     }
 
 
@@ -5897,6 +6748,29 @@ def _apply_quality_learning(entry: dict, kind: str) -> None:
         entry["learning_status"] = "stable"
 
 
+def _dynamic_structure_key(structure_spec: dict) -> str:
+    if not _structure_spec_has_content(structure_spec):
+        return DYNAMIC_TEMPLATE_ID
+    normalized = _normalize_structure_spec(structure_spec)
+    core = {
+        key: normalized.get(key)
+        for key in (
+            "required_elements",
+            "information_elements",
+            "layout",
+            "composition",
+            "presentation",
+            "allowed_camera_angles",
+            "quality_rubric",
+            "identity_mode",
+        )
+    }
+    digest = hashlib.sha256(
+        json.dumps(core, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:10]
+    return f"{DYNAMIC_TEMPLATE_ID}:{digest}"
+
+
 def statistics() -> dict:
     """汇总电商套图的模板、模型与人工重做表现，供管理端判断默认方案。"""
     templates = _templates()
@@ -5943,11 +6817,16 @@ def statistics() -> dict:
     job_model_ids: dict[str, str] = {}
     model_slot_ids: dict[str, set[str]] = {}
 
-    def template_entry(template_id: str) -> dict:
+    def template_entry(template_id: str, template_name: str = "") -> dict:
         if template_id not in template_stats:
             template_stats[template_id] = {
                 "template_id": template_id,
-                "template_name": _text((templates.get(template_id) or {}).get("name"), 160) or template_id,
+                "template_name": (
+                    template_name
+                    or _text((templates.get(template_id) or {}).get("name"), 160)
+                    or (DYNAMIC_TEMPLATE_NAME if template_id == DYNAMIC_TEMPLATE_ID else "")
+                    or template_id
+                ),
                 "runs": 0,
                 "succeeded": 0,
                 "images": 0,
@@ -5963,8 +6842,29 @@ def statistics() -> dict:
                 "identity_failed": 0,
                 "vision_checked": 0,
                 "qa_issue_counts": {},
+                "feedback_issue_counts": {},
+                "feedback_topic_counts": {},
             }
         return template_stats[template_id]
+
+    def slot_stat_identity(slot: ImageEcomSlot) -> tuple[str, str]:
+        render_spec = _json(slot.render_json, {})
+        structure_spec = (
+            render_spec.get("structure_spec")
+            if isinstance(render_spec, dict) and isinstance(render_spec.get("structure_spec"), dict)
+            else {}
+        )
+        if slot.template_id == DYNAMIC_TEMPLATE_ID and _structure_spec_has_content(structure_spec):
+            return (
+                _dynamic_structure_key(structure_spec),
+                _text(structure_spec.get("name"), 160) or slot.template_name or DYNAMIC_TEMPLATE_NAME,
+            )
+        return slot.template_id, slot.template_name
+
+    slot_stat_identities = {
+        slot.id: slot_stat_identity(slot)
+        for slot in slots
+    }
 
     def model_entry(model_id: str) -> dict:
         if model_id not in model_stats:
@@ -6018,10 +6918,14 @@ def statistics() -> dict:
         params = _json(job.params_json, {})
         slot_id = _text(params.get("ecom_slot_id"), 64)
         slot = slot_by_id.get(slot_id)
-        template_id = _text(params.get("ecom_template_id"), 80) or (slot.template_id if slot else "")
+        if slot is not None:
+            template_id, template_name = slot_stat_identities.get(slot.id, (slot.template_id, slot.template_name))
+        else:
+            template_id = _text(params.get("ecom_template_id"), 80)
+            template_name = ""
         image_count = int(asset_counts.get(job.id, 0))
         if template_id:
-            entry = template_entry(template_id)
+            entry = template_entry(template_id, template_name)
             entry["runs"] += 1
             entry["images"] += image_count
             if job.status == "succeeded" and image_count:
@@ -6048,7 +6952,8 @@ def statistics() -> dict:
             model["duration_count"] += 1
 
     for slot in slots:
-        entry = template_entry(slot.template_id)
+        stat_template_id, stat_template_name = slot_stat_identities.get(slot.id, (slot.template_id, slot.template_name))
+        entry = template_entry(stat_template_id, stat_template_name)
         current_model_id = job_model_ids.get(slot.job_id) if slot.job_id else ""
         if current_model_id:
             model = model_entry(current_model_id)
@@ -6084,6 +6989,46 @@ def statistics() -> dict:
         usage["selected"] += 1
         if slot.selected_asset_id and explicit_position is not None:
             usage["explicit_selections"] += 1
+
+    for project in projects:
+        project_params = _json(project.params_json, {})
+        workflow = project_params.get("workflow") if isinstance(project_params, dict) else {}
+        history = workflow.get("history") if isinstance(workflow, dict) else []
+        if not isinstance(history, list):
+            continue
+        slot_templates = {
+            slot.slot_key: slot_stat_identities.get(slot.id, (slot.template_id, slot.template_name))
+            for slot in slots
+            if slot.project_id == project.id
+        }
+        for event in history:
+            if not isinstance(event, dict):
+                continue
+            template_identity = slot_templates.get(_text(event.get("slot_key"), 80))
+            if not template_identity:
+                continue
+            codes = event.get("issue_codes") if isinstance(event.get("issue_codes"), list) else []
+            entry = template_entry(*template_identity)
+            for code in codes[:8]:
+                normalized_code = _text(code, 80).upper()
+                if normalized_code:
+                    counts = entry["feedback_issue_counts"]
+                    counts[normalized_code] = counts.get(normalized_code, 0) + 1
+            if _text(event.get("event"), 40) not in {
+                "auto_retry",
+                "manual_retry_requested",
+                "slot_confirmed",
+                "slot_accepted",
+            }:
+                continue
+            feedback_text = " ".join(
+                value
+                for key in ("summary", "instruction", "note")
+                if (value := _text(event.get(key), 600))
+            )
+            for topic in _feedback_topics(codes, feedback_text):
+                counts = entry["feedback_topic_counts"]
+                counts[topic] = counts.get(topic, 0) + 1
 
     for entry in template_stats.values():
         entry["success_rate"] = round(entry["succeeded"] / entry["runs"], 4) if entry["runs"] else 0.0
@@ -6177,10 +7122,13 @@ def statistics() -> dict:
             "min_runs": QUALITY_LEARNING_MIN_RUNS,
             "templates": {
                 item["template_id"]: {
+                    "template_name": item.get("template_name") or "",
                     "quality_score": item["quality_score"],
                     "learning_status": item["learning_status"],
                     "qa_checked": item["qa_checked"],
                     "qa_avg_score": item["qa_avg_score"],
+                    "feedback_issue_counts": item.get("feedback_issue_counts", {}),
+                    "feedback_topic_counts": item.get("feedback_topic_counts", {}),
                 }
                 for item in template_stats.values()
             },
@@ -6416,6 +7364,7 @@ def _initial_workflow(mode: str) -> dict:
         "last_job_id": None,
         "max_retries": ECOM_WORKFLOW_DEFAULT_MAX_RETRIES,
         "retry_counts": {},
+        "failed_attempts": {},
         "review": None,
         "pending_action": None,
         "pause_requested": False,
@@ -6448,6 +7397,16 @@ def _normalize_workflow(value: object, mode_value: object = "") -> dict:
         str(key): max(0, int(count))
         for key, count in (retry_counts.items() if isinstance(retry_counts, dict) else ())
         if isinstance(key, str) and isinstance(count, (int, float))
+    }
+    failed_attempts = result.get("failed_attempts")
+    result["failed_attempts"] = {
+        str(key): [
+            item
+            for item in (entries if isinstance(entries, list) else [])[-6:]
+            if isinstance(item, dict)
+        ]
+        for key, entries in (failed_attempts.items() if isinstance(failed_attempts, dict) else ())
+        if isinstance(key, str)
     }
     result["pause_requested"] = result.get("pause_requested") is True
     result["review"] = result.get("review") if isinstance(result.get("review"), dict) else None
@@ -6547,6 +7506,8 @@ def _project_summary(session, project: ImageEcomProject, include_slots: bool) ->
             render_spec = _json(slot.render_json, {})
             slot_copy = render_spec.get("slot_copy") if isinstance(render_spec, dict) else {}
             visual_plan = render_spec.get("visual_plan") if isinstance(render_spec, dict) else {}
+            structure_spec = render_spec.get("structure_spec") if isinstance(render_spec, dict) else {}
+            template_basis = render_spec.get("template_basis") if isinstance(render_spec, dict) else []
             quality = render_spec.get("qa") if isinstance(render_spec, dict) and isinstance(render_spec.get("qa"), dict) else None
             if quality and quality.get("status") == "checking":
                 try:
@@ -6574,6 +7535,8 @@ def _project_summary(session, project: ImageEcomProject, include_slots: bool) ->
                 "template_id": slot.template_id,
                 "template_name": slot.template_name,
                 "template_version": slot.template_version,
+                "template_basis": template_basis if isinstance(template_basis, list) else [],
+                "structure_spec": structure_spec if isinstance(structure_spec, dict) else {},
                 "variant": slot.variant,
                 "size": slot.size,
                 "candidate_count": slot.candidate_count,
@@ -6795,6 +7758,16 @@ def _compile_existing_slot(project: ImageEcomProject, slot: ImageEcomSlot) -> di
     stored_copy = render_spec.get("slot_copy") if isinstance(render_spec, dict) else {}
     stored_plan = render_spec.get("visual_plan") if isinstance(render_spec, dict) else {}
     stored_plan = stored_plan if isinstance(stored_plan, dict) else {}
+    stored_structure = (
+        render_spec.get("structure_spec")
+        if isinstance(render_spec, dict) and isinstance(render_spec.get("structure_spec"), dict)
+        else {}
+    )
+    stored_basis = (
+        render_spec.get("template_basis")
+        if isinstance(render_spec, dict) and isinstance(render_spec.get("template_basis"), list)
+        else []
+    )
     shot_sequence = common.get("shot_sequence") if isinstance(common.get("shot_sequence"), dict) else {}
     categories = shot_sequence.get("categories") if isinstance(shot_sequence.get("categories"), list) else []
     framings = shot_sequence.get("framing") if isinstance(shot_sequence.get("framing"), list) else []
@@ -6809,6 +7782,7 @@ def _compile_existing_slot(project: ImageEcomProject, slot: ImageEcomSlot) -> di
         else _slot_initial_framing({
             "slot_key": slot.slot_key,
             "template_id": slot.template_id,
+            "structure_spec": stored_structure,
         })
     )
     category = _visual_key(stored_plan.get("camera_angle")) or category
@@ -6834,6 +7808,8 @@ def _compile_existing_slot(project: ImageEcomProject, slot: ImageEcomSlot) -> di
             "use_reference": slot.use_reference,
             "copy": stored_copy if isinstance(stored_copy, dict) else {},
             "visual_plan": stored_plan,
+            "structure_spec": stored_structure,
+            "template_basis": stored_basis,
         },
         _json(project.product_json, {}),
         _normalize_style_lock(_json(project.style_lock_json, {}), []),
@@ -7005,6 +7981,16 @@ def _slot_review_snapshot(slot: ImageEcomSlot) -> dict:
         "variant": slot.variant,
         "size": slot.size,
         "compiled_prompt": slot.compiled_prompt,
+        "structure_spec": (
+            render_spec.get("structure_spec")
+            if isinstance(render_spec.get("structure_spec"), dict)
+            else {}
+        ),
+        "template_basis": (
+            render_spec.get("template_basis")
+            if isinstance(render_spec.get("template_basis"), list)
+            else []
+        ),
         "visual_plan": render_spec.get("visual_plan") if isinstance(render_spec.get("visual_plan"), dict) else {},
         "copy": render_spec.get("slot_copy") if isinstance(render_spec.get("slot_copy"), dict) else {},
     }
@@ -7090,6 +8076,18 @@ def _build_adaptive_review_snapshot(
     return snapshot, channel_payload, settings
 
 
+def _snapshot_issue_codes(snapshot: dict) -> list[str]:
+    qa = snapshot.get("qa") if isinstance(snapshot.get("qa"), dict) else {}
+    codes = []
+    for item in (qa.get("issues") if isinstance(qa.get("issues"), list) else []):
+        if not isinstance(item, dict):
+            continue
+        code = _text(item.get("code"), 80).upper()
+        if code and code not in codes:
+            codes.append(code)
+    return codes[:8]
+
+
 def _local_adaptive_review(snapshot: dict) -> dict:
     qa = snapshot.get("qa") if isinstance(snapshot.get("qa"), dict) else {}
     raw_issues = [
@@ -7107,22 +8105,30 @@ def _local_adaptive_review(snapshot: dict) -> dict:
         summary = f"质检未通过：{summary}"
     retry_count = int(snapshot.get("retry_count") or 0)
     max_retries = int(snapshot.get("max_retries") or ECOM_WORKFLOW_DEFAULT_MAX_RETRIES)
-    retry_codes = {
-        "COMPOSITION_SUBJECT_RATIO",
-        "COMPOSITION_WHITESPACE_LOW",
-        "PRODUCT_IDENTITY_MISMATCH",
-        "SET_COMPOSITION_SIMILAR",
-    }
     should_retry = (
         retry_count < max_retries
-        and (status == "failed" or bool(codes & retry_codes))
+        and (status == "failed" or bool(codes & _ADAPTIVE_RETRY_CODES))
     )
     retry_instruction = ""
     if should_retry:
-        if "PRODUCT_IDENTITY_MISMATCH" in codes:
+        if codes & {"PRODUCT_IDENTITY_MISMATCH", "PRODUCT_IDENTITY_UNCERTAIN"}:
             retry_instruction = (
                 "Regenerate the exact product from the reference images, preserving its silhouette, "
                 "components, proportions, colors and materials."
+            )
+        elif codes & {
+            "TEMPLATE_STRUCTURE_MISMATCH",
+            "CAMERA_ANGLE_MISMATCH",
+            "FORBIDDEN_CTA",
+            "TEXT_COPY_MISMATCH",
+            "TEXT_UNREADABLE",
+            "INVENTED_CLAIM",
+            "RESERVED_ZONE_OCCUPIED",
+            "STYLE_LOCK_DRIFT",
+        }:
+            retry_instruction = (
+                "Correct the template structure, camera, visible copy, reserved zones and brand constraints "
+                "reported by QA while preserving the exact product identity."
             )
         elif codes & {"COMPOSITION_SUBJECT_RATIO", "COMPOSITION_WHITESPACE_LOW", "SET_COMPOSITION_SIMILAR"}:
             retry_instruction = (
@@ -7146,6 +8152,19 @@ def _local_adaptive_review(snapshot: dict) -> dict:
         "source": "rules",
         "reviewed_at": image_studio.now().isoformat(),
     }
+
+
+def _adaptive_qa_requires_retry(snapshot: dict) -> bool:
+    qa = snapshot.get("qa") if isinstance(snapshot.get("qa"), dict) else {}
+    qa_issues = qa.get("issues") if isinstance(qa.get("issues"), list) else []
+    return (
+        _text(qa.get("status"), 24) == "failed"
+        or _text(qa.get("identity_status"), 24) in {"failed", "uncertain"}
+        or any(
+            isinstance(issue, dict) and _text(issue.get("severity"), 16) == "error"
+            for issue in qa_issues
+        )
+    )
 
 
 def _request_adaptive_review(
@@ -7197,6 +8216,7 @@ def _request_adaptive_review(
         f"返回结构：{schema}。\n"
         f"审片上下文：{json.dumps(review_payload, ensure_ascii=False)}\n"
         "规则：重点检查商品身份、结构、姿态、镜头、构图、信息图结构和文字。"
+        "若 current_slot.structure_spec 存在，其 required_elements、information_elements 和 quality_rubric 是本张图的结构验收标准。"
         "只有存在明确、可通过修改提示词改善的问题时才选择 retry；"
         "不要为了单纯换风格而重做。retry_instruction 用简洁英文指令说明当前图必须修正什么；"
         "next_instruction 用简洁英文指令说明下一张图需要主动规避或调整什么，没有下一张时留空。"
@@ -7204,7 +8224,8 @@ def _request_adaptive_review(
         "不得要求生成 CTA、Shop Now、虚构认证、价格或数据。"
         "retry_plan 和 next_plan 是可选的局部 visual_plan 更新，只填确实需要修改的字段。"
         "允许字段：scene、pose、camera_angle、framing、composition、background、background_hex、"
-        "lighting、props、focus、copy_space、subject_ratio_pct、whitespace_pct、headline_pt、label_pt。"
+        "lighting、props、focus、copy_space、creative_direction、category_direction、creative_prompt、"
+        "subject_ratio_pct、whitespace_pct、headline_pt、label_pt。"
         "subject_ratio_pct 取 20–65，whitespace_pct 取 20–60，headline_pt 取 24–48，label_pt 取 10–18。"
         "retry_plan 修改当前槽位，next_plan 只修改下一个待生成槽位，不得修改模板、文案、商品形态或参考图序号。"
         "summary 和 issues 使用简体中文，summary 不超过 80 字。"
@@ -7244,12 +8265,14 @@ def _request_adaptive_review(
     decision = _text(raw.get("decision"), 16).lower()
     if decision not in {"accept", "retry"}:
         decision = "accept"
+    if _adaptive_qa_requires_retry(snapshot) and decision == "accept":
+        decision = "retry"
     summary = _text(raw.get("summary"), 500) or fallback["summary"]
     issues = _text_list(raw.get("issues"), 6, 240)
     retry_instruction = _text(raw.get("retry_instruction"), 360)
     next_instruction = _text(raw.get("next_instruction"), 360)
     if decision == "retry" and not retry_instruction:
-        retry_instruction = _text(summary, 360)
+        retry_instruction = _text(fallback.get("retry_instruction"), 360) or _text(summary, 360)
     next_slot = snapshot.get("next_slot") if isinstance(snapshot.get("next_slot"), dict) else None
     if next_slot is None:
         next_instruction = ""
@@ -7274,7 +8297,11 @@ def _normalize_director_plan_update(value: object) -> dict:
         return {}
     result: dict = {}
     for field, limit in _DIRECTOR_VISUAL_TEXT_FIELDS.items():
-        text_value = _text(value.get(field), limit)
+        text_value = (
+            _sanitize_creative_prompt(value.get(field))
+            if field == "creative_prompt"
+            else _text(value.get(field), limit)
+        )
         if text_value:
             result[field] = text_value
     for field, (low, high) in _VISUAL_PLAN_NUMERIC_LIMITS.items():
@@ -7298,13 +8325,238 @@ def _normalize_director_plan_update(value: object) -> dict:
     return result
 
 
+def _composition_anchor(value: object) -> str:
+    text = _visual_key(value)
+    if not text:
+        return "unspecified"
+    for anchor, tokens in (
+        ("split", ("split", "side-by-side", "comparison")),
+        ("grid", ("grid", "matrix")),
+        ("two_column", ("two-column", "two column")),
+        ("foreground", ("foreground", "depth")),
+        ("diagonal", ("diagonal",)),
+        ("centered", ("centered", "central")),
+        ("left", ("left",)),
+        ("right", ("right",)),
+        ("vertical", ("vertical", "stack")),
+    ):
+        if any(token in text for token in tokens):
+            return anchor
+    return text[:48]
+
+
+def _visual_plan_signature(plan: object) -> dict[str, str]:
+    if not isinstance(plan, dict):
+        return {}
+    return {
+        "camera_angle": _visual_key(plan.get("camera_angle")) or "unspecified",
+        "framing": _visual_key(plan.get("framing")) or "unspecified",
+        "composition": _composition_anchor(plan.get("composition")),
+        "background_hex": _normalize_hex(str(plan.get("background_hex") or "")) or "none",
+    }
+
+
+def _signature_distance(first: dict, second: dict) -> int:
+    fields = ("camera_angle", "framing", "composition", "background_hex")
+    return sum(1 for field in fields if first.get(field) != second.get(field))
+
+
+def _build_retry_variation(
+    slot_key: str,
+    template_id: str,
+    current_plan: object,
+    failed_signatures: list[dict],
+    structure_spec: Optional[dict] = None,
+) -> dict:
+    """为重复失败的构图选择尚未使用的镜头、取景和视觉重心。"""
+    plan = current_plan if isinstance(current_plan, dict) else {}
+    item = {
+        "slot_key": slot_key,
+        "template_id": template_id,
+        "structure_spec": structure_spec if isinstance(structure_spec, dict) else {},
+    }
+    update: dict = {}
+    failed = [item for item in failed_signatures if isinstance(item, dict)]
+    current_camera = _visual_key(plan.get("camera_angle"))
+    allowed_angles = list(dict.fromkeys(_slot_allowed_categories(item)))
+    failed_cameras = {
+        _visual_key(signature.get("camera_angle"))
+        for signature in failed
+        if _visual_key(signature.get("camera_angle"))
+    }
+    angle_candidates = [
+        angle for angle in allowed_angles
+        if angle != current_camera and angle not in failed_cameras
+    ] or [angle for angle in allowed_angles if angle != current_camera]
+    if angle_candidates:
+        camera = angle_candidates[len(failed) % len(angle_candidates)]
+        update["camera_angle"] = camera
+    else:
+        camera = current_camera
+
+    current_framing = _visual_key(plan.get("framing"))
+    if camera == "macro":
+        if current_framing != "macro":
+            update["framing"] = "macro"
+    elif _slot_is_framing_flexible(item) and current_framing != "macro":
+        framing_candidates = [
+            framing for framing in ("mid", "close", "full")
+            if framing != current_framing
+        ]
+        framing_candidates.sort(key=lambda framing: (
+            framing == "full",
+            sum(
+                1 for signature in failed
+                if _visual_key(signature.get("framing")) == framing
+            ),
+        ))
+        if framing_candidates:
+            update["framing"] = framing_candidates[0]
+
+    alternatives = (
+        (
+            "diagonal",
+            "preserve required template structure; off-center diagonal composition with the product "
+            "on the left third and open breathing space on the right",
+            "Build a clear diagonal visual flow with the product dominant and generous negative space.",
+        ),
+        (
+            "right",
+            "preserve required template structure; right-third asymmetric composition with the product "
+            "slightly lower in frame and open upper space",
+            "Use an asymmetric hierarchy with the product placed right and a calm open counterweight.",
+        ),
+        (
+            "foreground",
+            "preserve required template structure; layered foreground composition with depth-separated "
+            "product placement and an open background",
+            "Create visible depth separation while keeping one unmistakable focal product.",
+        ),
+        (
+            "centered",
+            "preserve required template structure; centered radial composition with one strong focal "
+            "point and balanced peripheral space",
+            "Use a restrained radial composition around one unmistakable product feature.",
+        ),
+    )
+    used_anchors = {
+        _composition_anchor(signature.get("composition"))
+        for signature in failed
+    }
+    chosen = next(
+        (entry for entry in alternatives if entry[0] not in used_anchors),
+        alternatives[len(failed) % len(alternatives)],
+    )
+    update["composition"] = chosen[1]
+    update["creative_direction"] = chosen[2]
+    return update
+
+
+def _prepare_retry_plan(slot: ImageEcomSlot, workflow: dict, plan_update: object) -> dict:
+    render_spec = _json(slot.render_json, {})
+    current_plan = (
+        render_spec.get("visual_plan")
+        if isinstance(render_spec, dict) and isinstance(render_spec.get("visual_plan"), dict)
+        else {}
+    )
+    structure_spec = (
+        render_spec.get("structure_spec")
+        if isinstance(render_spec, dict) and isinstance(render_spec.get("structure_spec"), dict)
+        else {}
+    )
+    normalized_update = _normalize_director_plan_update(plan_update)
+    failed_by_slot = workflow.get("failed_attempts")
+    failed_by_slot = dict(failed_by_slot) if isinstance(failed_by_slot, dict) else {}
+    attempts = [
+        dict(item)
+        for item in (failed_by_slot.get(slot.slot_key) or [])
+        if isinstance(item, dict)
+    ][-6:]
+    current_signature = _visual_plan_signature(current_plan)
+    if current_signature and current_signature not in attempts:
+        attempts.append(current_signature)
+    candidate = {**current_plan, **normalized_update}
+    candidate_signature = _visual_plan_signature(candidate)
+    needs_variation = (
+        bool(attempts)
+        and any(_signature_distance(candidate_signature, item) == 0 for item in attempts)
+    )
+    result = dict(normalized_update)
+    if needs_variation:
+        result.update(_build_retry_variation(
+            slot.slot_key,
+            slot.template_id,
+            candidate,
+            attempts,
+            structure_spec=structure_spec,
+        ))
+    failed_by_slot[slot.slot_key] = attempts[-6:]
+    workflow["failed_attempts"] = failed_by_slot
+    return result
+
+
+def _clear_failed_attempts(workflow: dict, slot_key: str) -> None:
+    failed_by_slot = workflow.get("failed_attempts")
+    if isinstance(failed_by_slot, dict):
+        failed_by_slot = dict(failed_by_slot)
+        failed_by_slot.pop(slot_key, None)
+        workflow["failed_attempts"] = failed_by_slot
+
+
+_DIRECTOR_BASELINE_FIELDS = ("lighting", "background_hex", "headline_pt", "label_pt")
+
+
+def _merge_director_baseline(workflow: dict, plan_update: object) -> None:
+    if not isinstance(plan_update, dict):
+        return
+    normalized = _normalize_director_plan_update({
+        field: plan_update.get(field)
+        for field in _DIRECTOR_BASELINE_FIELDS
+        if field in plan_update
+    })
+    if not normalized:
+        return
+    baseline = workflow.get("director_baseline")
+    baseline = dict(baseline) if isinstance(baseline, dict) else {}
+    baseline.update(normalized)
+    workflow["director_baseline"] = baseline
+
+
+def _director_baseline_note(workflow: dict) -> str:
+    baseline = workflow.get("director_baseline")
+    if not isinstance(baseline, dict):
+        return ""
+    parts = []
+    lighting = _text(baseline.get("lighting"), 180)
+    if lighting:
+        parts.append(f"lighting {lighting}")
+    background_hex = _normalize_hex(str(baseline.get("background_hex") or ""))
+    if background_hex:
+        parts.append(f"background {background_hex}")
+    try:
+        headline_pt = int(baseline.get("headline_pt"))
+    except (TypeError, ValueError):
+        headline_pt = 0
+    if headline_pt:
+        parts.append(f"headlines around {headline_pt}pt")
+    try:
+        label_pt = int(baseline.get("label_pt"))
+    except (TypeError, ValueError):
+        label_pt = 0
+    if label_pt:
+        parts.append(f"labels around {label_pt}pt")
+    if not parts:
+        return ""
+    return "Apply this suite-wide feedback baseline consistently: " + "; ".join(parts) + "."
+
+
 def _apply_director_direction(
     project: ImageEcomProject,
     slot: ImageEcomSlot,
     direction: object,
     plan_update: Optional[dict] = None,
 ) -> bool:
-    note = _text(direction, 360)
+    note = _text(direction, 520)
     update = _normalize_director_plan_update(plan_update)
     if not note and not update:
         return False
@@ -7408,6 +8660,7 @@ def handle_adaptive_job_review(job_id: str) -> None:
                 "decision": review["decision"],
                 "summary": review["summary"],
                 "source": review["source"],
+                "issue_codes": _snapshot_issue_codes(snapshot),
             })
             _persist_project_workflow(project, project_params, workflow, status="awaiting_confirmation", error="")
         return
@@ -7433,11 +8686,12 @@ def handle_adaptive_job_review(job_id: str) -> None:
             ).with_for_update())
             if slot is None:
                 return
+            retry_plan = _prepare_retry_plan(slot, workflow, review.get("retry_plan"))
             _apply_director_direction(
                 project,
                 slot,
                 review["retry_instruction"],
-                review.get("retry_plan"),
+                retry_plan,
             )
             batch = session.get(ImageJobBatch, project.batch_id) if project.batch_id else None
             if workflow.get("pause_requested") or (batch and batch.status == "paused"):
@@ -7467,6 +8721,7 @@ def handle_adaptive_job_review(job_id: str) -> None:
                     "decision": "retry",
                     "summary": review["summary"],
                     "instruction": review["retry_instruction"],
+                    "issue_codes": _snapshot_issue_codes(snapshot),
                 })
                 _persist_project_workflow(project, project_params, workflow, status="running", error="")
         if not retry_deferred:
@@ -7495,6 +8750,7 @@ def handle_adaptive_job_review(job_id: str) -> None:
                         "job_id": job_id,
                         "summary": str(exc)[:500],
                         "error_code": getattr(exc, "code", ""),
+                        "issue_codes": _snapshot_issue_codes(snapshot),
                     })
                     _persist_project_workflow(project, project_params, workflow, status="paused", error=str(exc))
                 return
@@ -7516,11 +8772,18 @@ def handle_adaptive_job_review(job_id: str) -> None:
         ).order_by(ImageEcomSlot.order_index).limit(1))
         next_instruction = review.get("next_instruction") if next_slot else ""
         next_plan = review.get("next_plan") if next_slot and isinstance(review.get("next_plan"), dict) else {}
+        baseline_note = _director_baseline_note(workflow) if next_slot else ""
+        combined_instruction = " ".join(
+            part for part in (baseline_note, _text(next_instruction, 360)) if part
+        )
         applied_next = (
-            _apply_director_direction(project, next_slot, next_instruction, next_plan)
-            if next_slot and (next_instruction or next_plan)
+            _apply_director_direction(project, next_slot, combined_instruction, next_plan)
+            if next_slot and (combined_instruction or next_plan)
             else False
         )
+        if next_slot:
+            _merge_director_baseline(workflow, next_plan)
+        _clear_failed_attempts(workflow, slot_key)
         review_record = {**review, "auto_action": "accept", "applied_next": applied_next}
         workflow.update({
             "review": None,
@@ -7541,6 +8804,7 @@ def handle_adaptive_job_review(job_id: str) -> None:
                 "job_id": job_id,
                 "decision": review["decision"],
                 "summary": review["summary"],
+                "issue_codes": _snapshot_issue_codes(snapshot),
             })
             _persist_project_workflow(project, project_params, workflow, status="completed", error="")
         elif workflow.get("pause_requested") or (batch and batch.status == "paused"):
@@ -7554,6 +8818,7 @@ def handle_adaptive_job_review(job_id: str) -> None:
                 "job_id": job_id,
                 "decision": review["decision"],
                 "summary": review["summary"],
+                "issue_codes": _snapshot_issue_codes(snapshot),
             })
             _persist_project_workflow(project, project_params, workflow, status="paused", error="")
         else:
@@ -7567,8 +8832,9 @@ def handle_adaptive_job_review(job_id: str) -> None:
                 "job_id": job_id,
                 "decision": review["decision"],
                 "summary": review["summary"],
-                "next_instruction": next_instruction,
+                "next_instruction": combined_instruction,
                 "applied_next": applied_next,
+                "issue_codes": _snapshot_issue_codes(snapshot),
             })
             _persist_project_workflow(project, project_params, workflow, status="running", error="")
             should_schedule = True
@@ -7731,14 +8997,26 @@ def workflow_decision(
             ).order_by(ImageEcomSlot.order_index).limit(1))
             direction = note_text
             next_plan: dict = {}
-            if not direction and use_suggestion:
-                direction = _text(review.get("next_instruction"), 360)
-                next_plan = review.get("next_plan") if isinstance(review.get("next_plan"), dict) else {}
+            baseline_note = _director_baseline_note(workflow)
+            plan_to_remember: dict = {}
+            if not direction:
+                if use_suggestion:
+                    direction = " ".join(part for part in (
+                        baseline_note,
+                        _text(review.get("next_instruction"), 360),
+                    ) if part)
+                    next_plan = review.get("next_plan") if isinstance(review.get("next_plan"), dict) else {}
+                    plan_to_remember = next_plan
+                else:
+                    direction = baseline_note
             applied_next = (
                 _apply_director_direction(project, next_slot, direction, next_plan)
                 if next_slot and (direction or next_plan)
                 else False
             )
+            if next_slot and plan_to_remember:
+                _merge_director_baseline(workflow, plan_to_remember)
+            _clear_failed_attempts(workflow, current_slot_key)
             workflow.update({
                 "last_review": {**review, "applied_next": applied_next},
                 "review": None,
@@ -7784,6 +9062,7 @@ def workflow_decision(
             else:
                 direction = _text(review.get("retry_instruction"), 360)
                 retry_plan = review.get("retry_plan") if isinstance(review.get("retry_plan"), dict) else {}
+                retry_plan = _prepare_retry_plan(slot, workflow, retry_plan)
             if direction or retry_plan:
                 _apply_director_direction(project, slot, direction, retry_plan)
             _append_workflow_history(workflow, {

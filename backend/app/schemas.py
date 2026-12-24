@@ -278,6 +278,23 @@ class SystemSettingsPayload(BaseModel):
     pdf_word_timeout_seconds: int = Field(ge=10, le=600)
     pdf_image_dpi: int = Field(ge=72, le=600)
     pdf_conversion_workers: int = Field(ge=1, le=4)
+    feishu_sync_enabled: bool = True
+    feishu_sync_interval_hours: int = Field(ge=1, le=168)
+
+
+class FeishuSettingsPayload(BaseModel):
+    app_id: str = Field(default="", max_length=128)
+    app_secret: str = Field(default="", max_length=2048)
+    user_access_token: str = Field(default="", max_length=4096)
+    refresh_token: str = Field(default="", max_length=4096)
+
+
+class FeishuColumnOrderPayload(BaseModel):
+    columns: List[str] = Field(default_factory=list, max_length=1000)
+
+
+class FeishuColumnWidthsPayload(BaseModel):
+    widths: Dict[str, int] = Field(default_factory=dict)
 
 
 class PdfToolSettingsPayload(BaseModel):
