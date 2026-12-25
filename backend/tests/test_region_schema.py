@@ -1,7 +1,61 @@
+import importlib.util
+from pathlib import Path
+
 import pytest
 import sqlalchemy as sa
 
 from app.database import _ensure_region_company_scope_schema
+
+
+def _load_region_sequence_migration():
+    path = Path(__file__).resolve().parents[1] / "migrations" / "versions" / "20261225_01_sync_region_config_sequence.py"
+    spec = importlib.util.spec_from_file_location("sync_region_config_sequence", path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_postgres_region_config_sequence_migration_resets_sequence():
+    class Result:
+        def scalar(self):
+            return "public.region_configs_id_seq"
+
+    class FakeConnection:
+        class Dialect:
+            name = "postgresql"
+
+        dialect = Dialect()
+
+        def __init__(self):
+            self.calls = []
+
+        def execute(self, statement, parameters=None):
+            self.calls.append((str(statement), parameters))
+            return Result()
+
+    module = _load_region_sequence_migration()
+    connection = FakeConnection()
+    module._sync_region_config_sequence(connection)
+
+    assert len(connection.calls) == 2
+    assert "pg_get_serial_sequence" in connection.calls[0][0]
+    assert "setval" in connection.calls[1][0]
+    assert connection.calls[1][1] == {"sequence_name": "public.region_configs_id_seq"}
+
+
+def test_region_config_sequence_migration_skips_other_dialects():
+    class FakeConnection:
+        class Dialect:
+            name = "sqlite"
+
+        dialect = Dialect()
+
+        def execute(self, statement, parameters=None):
+            raise AssertionError("sqlite should not execute PostgreSQL sequence SQL")
+
+    module = _load_region_sequence_migration()
+    module._sync_region_config_sequence(FakeConnection())
 
 
 def test_sqlite_region_code_becomes_unique_per_company(tmp_path):
