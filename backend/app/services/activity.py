@@ -9,6 +9,8 @@ from typing import Dict, Optional, Tuple
 
 from openpyxl import load_workbook
 
+from app.services import activity_cost
+
 
 ACTIVITY_PRICE_BASE = {
     4: 42.0,
@@ -27,7 +29,15 @@ HEADER_NAMES = {
     "skc_id": "SKC ID",
     "sku_id": "SKU ID",
 }
-REQUIRED_HEADER_KEYS = {"skc", "price"}
+HEADER_ALIASES = {
+    "skc": ("SKC货号", "SKC编码"),
+    "sku": ("SKU货号", "SKU编码", "子SKU编码"),
+    "price": ("活动申报价格",),
+    "spu_id": ("SPU ID",),
+    "skc_id": ("SKC ID",),
+    "sku_id": ("SKU ID",),
+    "site": ("站点", "站点名称", "活动站点", "活动国家", "国家", "国家/地区", "站点(国家)", "站点（国家）"),
+}
 ID_RULE_TYPES = ("SPU", "SKC", "SKU")
 SINGLE_PARSE_MODES = {"first_segment", "last_segment", "after_marker"}
 MAX_SINGLE_RULES = 20
@@ -48,18 +58,20 @@ def _text(value: object) -> str:
     return "" if value is None else str(value).strip()
 
 
-def _find_headers(workbook) -> Tuple[object, int, Dict[str, int]]:
+def _find_headers(workbook, *, require_skc: bool = True) -> Tuple[object, int, Dict[str, int]]:
     for worksheet in workbook.worksheets:
         for row in range(1, min(worksheet.max_row, 30) + 1):
             columns = {}
             for column in range(1, worksheet.max_column + 1):
                 value = _text(worksheet.cell(row, column).value)
-                for key, header in HEADER_NAMES.items():
-                    if value == header:
+                for key, aliases in HEADER_ALIASES.items():
+                    if key not in columns and value in aliases:
                         columns[key] = column
-            if REQUIRED_HEADER_KEYS.issubset(columns):
+            has_sku = ("skc" in columns) if require_skc else ({"skc", "sku"} & set(columns))
+            if "price" in columns and has_sku:
                 return worksheet, row, columns
-    raise ValueError("未找到同时包含“SKC货号”和“活动申报价格”的工作表")
+    identifier_name = "SKC货号" if require_skc else "SKC货号/SKU货号"
+    raise ValueError(f"未找到同时包含“{identifier_name}”和“活动申报价格”的工作表")
 
 
 def _identifier_key(value: object) -> str:
@@ -473,6 +485,240 @@ def settings_allowed_pieces(settings=None) -> frozenset[int]:
     return frozenset(pieces)
 
 
+def _random_price_between(low: float, high: float) -> float:
+    low_cents = int(round(float(low) * 100))
+    high_cents = max(low_cents, int(round(float(high) * 100)))
+    return random.randint(low_cents, high_cents) / 100
+
+
+def _filter_preview_items(
+    items: list[dict],
+    result_filter: Optional[str],
+    site_filter: Optional[str],
+) -> list[dict]:
+    filtered = items
+    if result_filter:
+        filtered = [item for item in filtered if item["result"] == result_filter]
+    normalized_site = _text(site_filter)
+    if normalized_site:
+        filtered = [item for item in filtered if _text(item.get("country")) == normalized_site]
+    return filtered
+
+
+def _cost_preview_result(
+    workbook,
+    worksheet,
+    header_row: int,
+    columns: Dict[str, int],
+    settings,
+    cost_context: dict,
+    page: int,
+    page_size: int,
+    result_filter: Optional[str],
+    effective_id_rules: list[dict],
+    site_filter: Optional[str] = None,
+) -> dict:
+    activity_settings = (settings or {}).get("activity", {})
+    global_min_percent, global_max_percent = activity_cost.profit_percent_bounds(settings)
+    sku_profit_rates = activity_cost.sku_profit_rate_map(effective_id_rules)
+    lookup_column = columns.get("sku") or columns["skc"]
+    skc_column = columns.get("skc")
+    price_column = columns["price"]
+    site_column = columns.get("site")
+    last_column = max(
+        [lookup_column, price_column]
+        + ([site_column] if site_column else [])
+        + [columns[key] for key in ("spu_id", "skc_id", "sku_id") if key in columns]
+    )
+    content_last_column = max(last_column, _header_last_column(worksheet, header_row))
+    default_site = cost_context.get("default_site") or ""
+    items = []
+    total = 0
+    id_rule_matches = 0
+
+    for row_index, row_cells in enumerate(
+        worksheet.iter_rows(min_row=header_row + 1, max_col=content_last_column, values_only=True),
+        start=header_row + 1,
+    ):
+        lookup_sku = _text(_cell_at(row_cells, lookup_column))
+        skc_text = _text(_cell_at(row_cells, skc_column)) if skc_column else lookup_sku
+        if not lookup_sku and not skc_text and not _cells_have_content(row_cells):
+            continue
+        total += 1
+        reference = _reference_price(_cell_at(row_cells, price_column))
+        site = _text(_cell_at(row_cells, site_column)) if site_column else ""
+        identifiers = {
+            id_type: _cell_at(row_cells, col)
+            for col, id_type in (
+                (columns.get("spu_id"), "SPU"),
+                (columns.get("skc_id"), "SKC"),
+                (columns.get("sku_id"), "SKU"),
+            )
+            if col
+        }
+        sku_code_text = lookup_sku or skc_text
+        override_percent = sku_profit_rates.get(sku_code_text.casefold()) if sku_code_text else None
+        if override_percent is not None:
+            id_rule_matches += 1
+        min_percent, max_percent = activity_cost.profit_percent_bounds(settings, override_percent)
+        quote = activity_cost.quote_cost(cost_context, lookup_sku or skc_text, site, default_site)
+        plan = activity_cost.plan_cost_price(quote, reference, min_percent, max_percent)
+        cost_price = plan.get("cost_price")
+        items.append(
+            {
+                "row": row_index,
+                "skc": skc_text or lookup_sku,
+                "lookup_sku": lookup_sku or skc_text,
+                "country": quote.get("country") or None,
+                "cost_price": round(cost_price, 2) if cost_price is not None else None,
+                "spu_id": _text(identifiers.get("SPU")) or None,
+                "skc_id": _text(identifiers.get("SKC")) or None,
+                "sku_id": _text(identifiers.get("SKU")) or None,
+                "result": "单品",
+                "value": round(cost_price, 2) if cost_price is not None else None,
+                "base_price": plan.get("min_price"),
+                "reference_price": reference,
+                "final_price_low": plan.get("final_low"),
+                "final_price_high": plan.get("final_high"),
+                "action": plan["action"],
+                "reason": plan.get("reason") or None,
+                "profit_adjustment": 0,
+                "profit_percent_min": round(min_percent, 2),
+                "profit_percent_max": round(max_percent, 2),
+                "matched_id_type": "SKU" if override_percent is not None else None,
+                "matched_id": sku_code_text if override_percent is not None else None,
+                "matched_profit_percent": round(override_percent, 2) if override_percent is not None else None,
+                "method": quote.get("method") or plan.get("reason") or "飞书SKU成本",
+            }
+        )
+
+    site_options = list(dict.fromkeys(
+        country for country in (_text(item.get("country")) for item in items) if country
+    ))
+    filtered = _filter_preview_items(items, result_filter, site_filter)
+    safe_size = max(1, min(int(page_size or MAX_PREVIEW_ROWS), MAX_PREVIEW_PAGE_SIZE))
+    total_items = len(filtered)
+    total_pages = max(1, (total_items + safe_size - 1) // safe_size)
+    safe_page = max(1, min(int(page or 1), total_pages))
+    start = (safe_page - 1) * safe_size
+    return {
+        "sheet": worksheet.title,
+        "header_row": header_row,
+        "total_rows": total,
+        "single_rows": total,
+        "set_rows": 0,
+        "unrecognized_rows": 0,
+        "unrecognized_skc_total": 0,
+        "unrecognized_skcs_truncated": False,
+        "unrecognized_skcs": [],
+        "id_profit_rule_matches": id_rule_matches,
+        "uplift_limit": round(float(activity_settings.get("uplift_limit", 1)), 2),
+        "pricing_mode": "inventory_cost",
+        "cost_profit_percent_min": round(global_min_percent, 2),
+        "cost_profit_percent_max": round(global_max_percent, 2),
+        "page": safe_page,
+        "page_size": safe_size,
+        "total_items": total_items,
+        "total_pages": total_pages,
+        "result_filter": result_filter or None,
+        "site_filter": _text(site_filter) or None,
+        "site_options": site_options,
+        "items": filtered[start:start + safe_size],
+    }
+
+
+def _cost_process_result(
+    workbook,
+    worksheet,
+    header_row: int,
+    columns: Dict[str, int],
+    output_path: Path,
+    settings,
+    cost_context: dict,
+    effective_id_rules: list[dict],
+) -> dict:
+    lookup_column = columns.get("sku") or columns["skc"]
+    skc_column = columns.get("skc")
+    price_column = columns["price"]
+    site_column = columns.get("site")
+    content_last_column = _header_last_column(worksheet, header_row)
+    default_site = cost_context.get("default_site") or ""
+    global_min_percent, global_max_percent = activity_cost.profit_percent_bounds(settings)
+    sku_profit_rates = activity_cost.sku_profit_rate_map(effective_id_rules)
+    input_data_rows = max(0, worksheet.max_row - header_row)
+    rows_to_delete: list[int] = []
+    processed = updated = unchanged = skipped = 0
+    removed_missing_cost = removed_low_price = 0
+    id_rule_matches = 0
+
+    for row in range(header_row + 1, worksheet.max_row + 1):
+        lookup_sku = _text(worksheet.cell(row, lookup_column).value)
+        skc_text = _text(worksheet.cell(row, skc_column).value) if skc_column else lookup_sku
+        if not lookup_sku and not skc_text and not _row_has_content(worksheet, row, content_last_column):
+            continue
+        reference = _reference_price(worksheet.cell(row, price_column).value)
+        site = _text(worksheet.cell(row, site_column).value) if site_column else ""
+        quote = activity_cost.quote_cost(cost_context, lookup_sku or skc_text, site, default_site)
+        if not quote.get("available"):
+            rows_to_delete.append(row)
+            removed_missing_cost += 1
+            continue
+        if reference is None:
+            skipped += 1
+            continue
+        processed += 1
+        sku_code_text = lookup_sku or skc_text
+        override_percent = sku_profit_rates.get(sku_code_text.casefold()) if sku_code_text else None
+        if override_percent is not None:
+            id_rule_matches += 1
+        min_percent, max_percent = activity_cost.profit_percent_bounds(settings, override_percent)
+        plan = activity_cost.plan_cost_price(quote, reference, min_percent, max_percent)
+        action = plan["action"]
+        if action == "将被删除":
+            rows_to_delete.append(row)
+            removed_low_price += 1
+            continue
+        if action == "不变":
+            unchanged += 1
+            continue
+        if action == "调整":
+            worksheet.cell(row, price_column).value = _random_price_between(
+                plan["final_low"],
+                plan["final_high"],
+            )
+            worksheet.cell(row, price_column).number_format = "0.00"
+            updated += 1
+            continue
+        skipped += 1
+
+    _delete_rows_bulk(worksheet, rows_to_delete)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    workbook.save(output_path)
+    return {
+        "sheet": worksheet.title,
+        "header_row": header_row,
+        "input_data_rows": input_data_rows,
+        "processed_rows": processed,
+        "updated_rows": updated,
+        "unchanged_rows": unchanged,
+        "removed_rows": len(rows_to_delete),
+        "skipped_rows": skipped,
+        "remaining_data_rows": input_data_rows - len(rows_to_delete),
+        "removed_missing_cost_rows": removed_missing_cost,
+        "removed_low_price_rows": removed_low_price,
+        "uplift_limit": round(float((settings or {}).get("activity", {}).get("uplift_limit", 1)), 2),
+        "pricing_mode": "inventory_cost",
+        "cost_profit_percent_min": round(global_min_percent, 2),
+        "cost_profit_percent_max": round(global_max_percent, 2),
+        "custom_skc_rules": False,
+        "id_profit_rule_matches": id_rule_matches,
+        "custom_id_profit_rules": False,
+        "dropped_unrecognized_rows": 0,
+        "drop_all_unrecognized": False,
+        "drop_unrecognized_skcs": [],
+    }
+
+
 def preview_activity_workbook(
     source: bytes,
     parse_config: Optional[dict] = None,
@@ -481,17 +727,36 @@ def preview_activity_workbook(
     page: int = 1,
     page_size: int = MAX_PREVIEW_ROWS,
     result_filter: Optional[str] = None,
+    cost_context: Optional[dict] = None,
+    site_filter: Optional[str] = None,
 ) -> dict:
     """预览识别结果。
 
     统计数字始终基于全表；明细按 page/page_size 分页返回（真分页，可翻到任意一行）。
-    result_filter 可选 "单品" / "套装" / "无法识别"，只影响明细，不影响统计。
+    result_filter / site_filter 只影响明细与分页总数，不影响统计。
     """
     if not source:
         raise ValueError("上传的报名表为空")
     workbook = load_workbook(io.BytesIO(source), data_only=False, read_only=True, keep_links=False)
     try:
-        worksheet, header_row, columns = _find_headers(workbook)
+        worksheet, header_row, columns = _find_headers(workbook, require_skc=cost_context is None)
+        if cost_context is not None:
+            cost_id_rules = normalize_id_profit_rules(
+                id_profit_rules if id_profit_rules is not None else ((settings or {}).get("activity", {}).get("id_profit_rules", []))
+            )
+            return _cost_preview_result(
+                workbook,
+                worksheet,
+                header_row,
+                columns,
+                settings,
+                cost_context,
+                page,
+                page_size,
+                result_filter,
+                cost_id_rules,
+                site_filter,
+            )
         activity_settings = (settings or {}).get("activity", {})
         effective_parse_config = parse_config if parse_config is not None else activity_settings.get("default_skc_rules")
         normalized = normalize_parse_config(effective_parse_config, allowed_pieces=settings_allowed_pieces(settings))
@@ -500,8 +765,13 @@ def preview_activity_workbook(
         )
         skc_column = columns["skc"]
         price_column = columns["price"]
+        site_column = columns.get("site")
         # 需要 SKC/价格列与三个 ID 列中最大者；iter_rows 只到这一列即可
-        last_column = max([skc_column, price_column] + [columns[k] for k in ("spu_id", "skc_id", "sku_id") if k in columns])
+        last_column = max(
+            [skc_column, price_column]
+            + ([site_column] if site_column else [])
+            + [columns[k] for k in ("spu_id", "skc_id", "sku_id") if k in columns]
+        )
         # 判定空 SKC 行是否整行空白时要把表头覆盖的列都算进去
         content_last_column = max(last_column, _header_last_column(worksheet, header_row))
         # 列号 → ID 规则类型（SPU/SKC/SKU），与 match_id_profit_rule 的键保持一致
@@ -523,6 +793,8 @@ def preview_activity_workbook(
             if not skc_text and not _cells_have_content(row_cells):
                 continue
             total += 1
+            site_text = _text(_cell_at(row_cells, site_column)) if site_column else ""
+            country = activity_cost.resolve_country(site_text) or site_text
             detail = parse_skc_detail(skc, normalized, normalized=True)
             if detail:
                 kind = detail["kind"]
@@ -554,6 +826,7 @@ def preview_activity_workbook(
                 item = {
                     "row": row_index,
                     "skc": _text(skc),
+                    "country": country or None,
                     "spu_id": _text(identifiers.get("SPU")) or None,
                     "skc_id": _text(identifiers.get("SKC")) or None,
                     "sku_id": _text(identifiers.get("SKU")) or None,
@@ -582,6 +855,7 @@ def preview_activity_workbook(
                 item = {
                     "row": row_index,
                     "skc": skc_text,
+                    "country": country or None,
                     "result": "无法识别",
                     "value": None,
                     "base_price": None,
@@ -604,7 +878,10 @@ def preview_activity_workbook(
             for bucket in unrecognized_ordered[:MAX_UNRECOGNIZED_SKCS]
         ]
         # 明细过滤（只影响明细，不影响上面的全量统计）
-        filtered = all_items if not result_filter else [i for i in all_items if i["result"] == result_filter]
+        site_options = list(dict.fromkeys(
+            country for country in (_text(item.get("country")) for item in all_items) if country
+        ))
+        filtered = _filter_preview_items(all_items, result_filter, site_filter)
         safe_size = max(1, min(int(page_size or MAX_PREVIEW_ROWS), MAX_PREVIEW_PAGE_SIZE))
         total_items = len(filtered)
         total_pages = max(1, (total_items + safe_size - 1) // safe_size)
@@ -627,6 +904,8 @@ def preview_activity_workbook(
             "total_items": total_items,
             "total_pages": total_pages,
             "result_filter": result_filter or None,
+            "site_filter": _text(site_filter) or None,
+            "site_options": site_options,
             "items": filtered[start:start + safe_size],
         }
     finally:
@@ -641,13 +920,28 @@ def process_activity_workbook(
     id_profit_rules: Optional[list[dict]] = None,
     drop_unrecognized_skcs: Optional[list[str]] = None,
     drop_all_unrecognized: bool = False,
+    cost_context: Optional[dict] = None,
 ) -> dict:
     if not source:
         raise ValueError("上传的报名表为空")
 
     workbook = load_workbook(io.BytesIO(source), data_only=False, keep_links=False)
     try:
-        worksheet, header_row, columns = _find_headers(workbook)
+        worksheet, header_row, columns = _find_headers(workbook, require_skc=cost_context is None)
+        if cost_context is not None:
+            cost_id_rules = normalize_id_profit_rules(
+                id_profit_rules if id_profit_rules is not None else ((settings or {}).get("activity", {}).get("id_profit_rules", []))
+            )
+            return _cost_process_result(
+                workbook,
+                worksheet,
+                header_row,
+                columns,
+                output_path,
+                settings,
+                cost_context,
+                cost_id_rules,
+            )
         activity_settings = (settings or {}).get("activity", {})
         custom_parse_config = parse_config is not None
         effective_parse_config = parse_config if custom_parse_config else activity_settings.get("default_skc_rules")

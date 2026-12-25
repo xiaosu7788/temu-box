@@ -80,7 +80,7 @@ from app.database import (
 )
 from app.schemas import ActivitySkuRulesPayload, AdminUserBulkDeleteRequest, AdminUserBulkUpdateRequest, AdminUserUpdateRequest, CompanyBusinessProfileRequest, CompanyCreateRequest, CompanyUpdateRequest, FeishuColumnOrderPayload, FeishuColumnWidthsPayload, FeishuSettingsPayload, HalfHeadcostCreateRequest, HalfHeadcostUpdateRequest, InventoryApplyRequest, InventoryItemCreateRequest, InventoryItemUpdateRequest, LoginRequest, PdfToolSettingsPayload, RegionCreateRequest, RegionUpdateRequest, RegisterRequest, SettingsPayload, SkuQueryRequest, StoreKefuActionRequest, StoreKefuBatchRequest, StoreKefuQueryBatchRequest, StoreKefuQueryRequest, StoreLoginRequest, SystemSettingsPayload, PermissionGroupCreateRequest, PermissionGroupUpdateRequest, UserApproveRequest, WeightHeadcostCreateRequest, WeightHeadcostUpdateRequest
 from app.services.auth import admin_access, admin_user, company_scope, current_user, hash_password, login_user, make_session, public_user, store_user, validate_username
-from app.services import audit, permissions, credential_cipher, feishu_settings, feishu_sync, product_create, product_templates, store_accounts, store_goods, store_kefu, store_kefu_actions, store_kefu_batch, store_kefu_retry, store_session, system, updater
+from app.services import activity_cost, audit, permissions, credential_cipher, feishu_settings, feishu_sync, product_create, product_templates, store_accounts, store_goods, store_kefu, store_kefu_actions, store_kefu_batch, store_kefu_retry, store_session, system, updater
 from app.services import image_brand_assets, image_ecom, image_studio
 from app.services import pdf_tools
 from app.services.pdf_jobs import pdf_job_manager
@@ -96,7 +96,7 @@ from app.services.activity import MAX_PREVIEW_PAGE_SIZE, MAX_PREVIEW_ROWS, PREVI
 from app.services.activity_tasks import activity_task_manager
 from app.services.monitoring import snapshot as monitoring_snapshot
 from app.services.regions import create_region, delete_region, get_region_profile, list_regions, region_snapshot, update_region
-from app.services.inventory import all_pending_uploads, apply_pending_upload, discard_pending_upload, filter_catalog_items, inventory_path_for, inventory_source_available, invalidate_cache, inventory_status, load_price_catalog, stage_pending_upload
+from app.services.inventory import all_pending_uploads, apply_pending_upload, build_inventory_filter_options, discard_pending_upload, filter_catalog_items, inventory_path_for, inventory_source_available, invalidate_cache, inventory_status, load_price_catalog, stage_pending_upload
 from app.services.feishu_inventory import FeishuInventoryError
 from app.services.taskpool import QueueFullError
 from app.services.tasks import task_manager
@@ -353,6 +353,45 @@ def company_inventory_profile(company_id: Optional[int]) -> Optional[str]:
         if company and str(company.get("code") or "").lower() == FEISHU_INVENTORY_COMPANY_CODE:
             return "FEISHU"
     return get_company_inventory_profile(company_id)
+
+
+def activity_pricing_mode(company_id: Optional[int]) -> str:
+    return "inventory_cost" if company_inventory_profile(company_id) == "FEISHU" else "standard"
+
+
+def attach_activity_pricing_mode(settings: Optional[dict], company_id: Optional[int]) -> Optional[dict]:
+    if not isinstance(settings, dict):
+        return settings
+    result = {**settings, "activity": {**(settings.get("activity") or {})}}
+    result["activity"]["pricing_mode"] = activity_pricing_mode(company_id)
+    return result
+
+
+def prepare_activity_snapshot(region_code: Optional[str], company_id: Optional[int]) -> dict:
+    snapshot = region_snapshot(region_code, company_id=company_id, required_module="activities")
+    mode = activity_pricing_mode(snapshot.get("company_id") or company_id)
+    snapshot["activity_pricing_mode"] = mode
+    if mode == "inventory_cost":
+        context = activity_cost.build_cost_context(snapshot.get("company_id") or company_id)
+        region = snapshot.get("region") or {}
+        context["default_site"] = f"{region.get('code', '')} {region.get('name', '')}".strip()
+        snapshot["activity_cost_context"] = context
+    return snapshot
+
+
+def apply_activity_profit_override(
+    snapshot: dict,
+    min_percent: Optional[float],
+    max_percent: Optional[float],
+) -> dict:
+    if snapshot.get("activity_pricing_mode") != "inventory_cost" or min_percent is None:
+        return snapshot
+    snapshot["settings"] = activity_cost.apply_profit_override(
+        snapshot.get("settings") or {},
+        min_percent,
+        max_percent,
+    )
+    return snapshot
 
 
 def require_inventory_profile(company_id: Optional[int]) -> str:
@@ -1381,7 +1420,9 @@ def public_regions(_user: dict = Depends(current_user), company: Optional[int] =
 @app.get("/api/regions/{code}/settings")
 def public_region_settings(code: str, _user: dict = Depends(current_user), company: Optional[int] = Depends(company_scope)):
     try:
-        return get_region_profile(code, company_id=company)
+        profile = get_region_profile(code, company_id=company)
+        profile["settings"] = attach_activity_pricing_mode(profile.get("settings"), company)
+        return profile
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -1389,7 +1430,10 @@ def public_region_settings(code: str, _user: dict = Depends(current_user), compa
 @app.get("/api/settings")
 def get_public_settings(region_code: Optional[str] = Query(None, max_length=16), _user: dict = Depends(current_user), company: Optional[int] = Depends(company_scope)):
     try:
-        return get_region_profile(region_code, company_id=company)["settings"]
+        return attach_activity_pricing_mode(
+            get_region_profile(region_code, company_id=company)["settings"],
+            company,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -1402,6 +1446,20 @@ def get_inventory_status(_user: dict = Depends(current_user), company: Optional[
     return {**inventory_status(profile, company), "inventory_enabled": True, "headcost_enabled": company_headcost_enabled(company)}
 
 
+@app.get("/api/inventory/filter-options")
+def get_inventory_filter_options(_user: dict = Depends(current_user), company: Optional[int] = Depends(company_scope)):
+    inventory_profile = company_inventory_profile(company)
+    if not inventory_profile:
+        return {"suppliers": [], "ship_from": [], "product_statuses": [], "source_sheets": []}
+    try:
+        catalog = load_price_catalog(category=inventory_profile, company_id=company)
+    except FileNotFoundError:
+        return {"suppliers": [], "ship_from": [], "product_statuses": [], "source_sheets": []}
+    except FeishuInventoryError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return build_inventory_filter_options(catalog)
+
+
 @app.get("/api/inventory/items")
 def list_inventory_items(
     query: str = Query("", max_length=80),
@@ -1411,6 +1469,13 @@ def list_inventory_items(
     price_max: Optional[float] = Query(None, ge=0),
     row_min: Optional[int] = Query(None, ge=1),
     row_max: Optional[int] = Query(None, ge=1),
+    supplier: str = Query("", max_length=200),
+    ship_from: str = Query("", max_length=100),
+    product_status: str = Query("", max_length=64),
+    germany_cost_min: Optional[float] = Query(None, ge=0),
+    germany_cost_max: Optional[float] = Query(None, ge=0),
+    uk_cost_min: Optional[float] = Query(None, ge=0),
+    uk_cost_max: Optional[float] = Query(None, ge=0),
     page: int = Query(1, ge=1),
     page_size: int = Query(30, ge=10, le=200),
     user: dict = Depends(current_user),
@@ -1434,6 +1499,13 @@ def list_inventory_items(
         price_max=price_max,
         row_min=row_min,
         row_max=row_max,
+        supplier=supplier,
+        ship_from=ship_from,
+        product_status=product_status,
+        germany_cost_min=germany_cost_min,
+        germany_cost_max=germany_cost_max,
+        uk_cost_min=uk_cost_min,
+        uk_cost_max=uk_cost_max,
     )
     start = (page - 1) * page_size
     return {"total": len(items), "items": items[start:start + page_size]}
@@ -1582,10 +1654,13 @@ async def preview_bulk_activity(
     file: UploadFile = File(...),
     skc_rules: Optional[str] = Form(None),
     id_profit_rules: Optional[str] = Form(None),
+    cost_profit_percent_min: Optional[float] = Form(None, ge=0, le=1000),
+    cost_profit_percent_max: Optional[float] = Form(None, ge=0, le=1000),
     region_code: Optional[str] = Form(None),
     page: int = Form(1, ge=1),
     page_size: int = Form(MAX_PREVIEW_ROWS, ge=1, le=MAX_PREVIEW_PAGE_SIZE),
     result_filter: Optional[str] = Form(None),
+    site_filter: Optional[str] = Form(None, max_length=64),
     _user: dict = Depends(current_user),
     company: Optional[int] = Depends(company_scope),
 ):
@@ -1600,8 +1675,22 @@ async def preview_bulk_activity(
     parse_config = parse_activity_rules(skc_rules, frozenset(profile["set_keys"]))
     parsed_id_profit_rules = parse_activity_id_profit_rules(id_profit_rules)
     try:
-        snapshot = await run_in_threadpool(lambda: region_snapshot(region_code, company_id=company, required_module="activities"))
-        return await run_in_threadpool(preview_activity_workbook, content, parse_config, snapshot["settings"], parsed_id_profit_rules, page, page_size, result_filter or None)
+        snapshot = await run_in_threadpool(lambda: prepare_activity_snapshot(region_code, company))
+        apply_activity_profit_override(snapshot, cost_profit_percent_min, cost_profit_percent_max)
+        return await run_in_threadpool(
+            preview_activity_workbook,
+            content,
+            parse_config,
+            snapshot["settings"],
+            parsed_id_profit_rules,
+            page,
+            page_size,
+            result_filter or None,
+            snapshot.get("activity_cost_context"),
+            site_filter or None,
+        )
+    except FeishuInventoryError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1613,6 +1702,8 @@ async def process_bulk_activity(
     uplift_limit: Optional[float] = Form(None, ge=0, le=1000),
     skc_rules: Optional[str] = Form(None),
     id_profit_rules: Optional[str] = Form(None),
+    cost_profit_percent_min: Optional[float] = Form(None, ge=0, le=1000),
+    cost_profit_percent_max: Optional[float] = Form(None, ge=0, le=1000),
     region_code: Optional[str] = Form(None),
     drop_unrecognized_skcs: Optional[str] = Form(None),
     # 未显式传值时默认删除全部无法识别的 SKC 所在行；显式传 false 才会保留
@@ -1637,7 +1728,10 @@ async def process_bulk_activity(
         # 两个参数都不传 → 默认删除全部；显式传了 SKC 列表（即使是空数组）→ 按列表执行
         drop_everything = drop_unrecognized_skcs is None
     try:
-        snapshot = await run_in_threadpool(lambda: region_snapshot(region_code, company_id=company, required_module="activities"))
+        snapshot = await run_in_threadpool(lambda: prepare_activity_snapshot(region_code, company))
+        apply_activity_profit_override(snapshot, cost_profit_percent_min, cost_profit_percent_max)
+    except FeishuInventoryError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if activity_task_manager.queue_full():
@@ -1803,6 +1897,13 @@ def admin_inventory_items(
     price_max: Optional[float] = Query(None, ge=0),
     row_min: Optional[int] = Query(None, ge=1),
     row_max: Optional[int] = Query(None, ge=1),
+    supplier: str = Query("", max_length=200),
+    ship_from: str = Query("", max_length=100),
+    product_status: str = Query("", max_length=64),
+    germany_cost_min: Optional[float] = Query(None, ge=0),
+    germany_cost_max: Optional[float] = Query(None, ge=0),
+    uk_cost_min: Optional[float] = Query(None, ge=0),
+    uk_cost_max: Optional[float] = Query(None, ge=0),
     page: int = Query(1, ge=1),
     page_size: int = Query(30, ge=10, le=200),
     _admin: dict = Depends(admin_access),
@@ -1828,6 +1929,13 @@ def admin_inventory_items(
         price_max=price_max,
         row_min=row_min,
         row_max=row_max,
+        supplier=supplier,
+        ship_from=ship_from,
+        product_status=product_status,
+        germany_cost_min=germany_cost_min,
+        germany_cost_max=germany_cost_max,
+        uk_cost_min=uk_cost_min,
+        uk_cost_max=uk_cost_max,
     )
     start = (page - 1) * page_size
     return {"total": len(items), "items": items[start:start + page_size]}
@@ -2730,7 +2838,10 @@ def admin_delete_user(user_id: int, request: Request, _admin: dict = Depends(adm
 @app.get("/api/admin/settings")
 def admin_get_settings(region_code: Optional[str] = Query(None, max_length=16), _admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     try:
-        return get_region_profile(region_code, include_disabled=True, company_id=company)["settings"]
+        return attach_activity_pricing_mode(
+            get_region_profile(region_code, include_disabled=True, company_id=company)["settings"],
+            company,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -2739,9 +2850,13 @@ def admin_get_settings(region_code: Optional[str] = Query(None, max_length=16), 
 def admin_update_settings(payload: SettingsPayload, request: Request, region_code: Optional[str] = Query(None, max_length=16), admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     try:
         profile = get_region_profile(region_code, include_disabled=True, company_id=company)
+        if activity_pricing_mode(company) == "inventory_cost":
+            activity_cost.sku_profit_rate_map(
+                normalize_id_profit_rules(payload.activity.get("id_profit_rules", []))
+            )
         updated = update_region(profile["code"], {**profile, "settings": payload.model_dump()}, admin["id"], company_id=company)
         audit.record(admin, "settings.update", "region", profile["code"], "更新公司区域成本参数", request)
-        return updated["settings"]
+        return attach_activity_pricing_mode(updated["settings"], company)
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -2749,7 +2864,13 @@ def admin_update_settings(payload: SettingsPayload, request: Request, region_cod
 @app.get("/api/admin/activity-settings/skc-rules")
 def admin_get_activity_skc_rules(_admin: dict = Depends(admin_access), company: Optional[int] = Depends(company_scope)):
     profile = get_company_business_profile(company)
-    rules = normalize_parse_config(get_activity_skc_rules(company), allowed_pieces=frozenset(profile["set_keys"]))
+    try:
+        rules = normalize_parse_config(
+            get_activity_skc_rules(company),
+            allowed_pieces=frozenset(profile["set_keys"]),
+        )
+    except (TypeError, ValueError):
+        rules = None
     return rules or business_profile_defaults(profile["profile"], profile["set_types"])["activity"]["default_skc_rules"]
 
 

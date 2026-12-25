@@ -5,7 +5,7 @@ import type { UploadFile, UploadFiles, UploadUserFile } from 'element-plus'
 import { activityDownloadUrl, createActivityProfitPreset, deleteActivityProfitPreset, getActivityProfitPresets, getActivityTask, getActivityTasks, getSettings, previewActivitySkuRules, processBulkActivity, updateActivityProfitPreset } from '../api'
 import type { ActivityProfitPreset } from '../api'
 import { confirmAction, notifyError, notifySuccess, notifyWarning, promptText } from '../feedback'
-import type { ActivityIdProfitRule, ActivityIdType, ActivitySetMapping, ActivitySingleRule, ActivitySkuPreview, ActivitySkuPreviewItem, ActivitySkuRules, ActivityTaskItem } from '../types'
+import type { ActivityIdProfitRule, ActivityIdType, ActivityPricingMode, ActivitySetMapping, ActivitySingleRule, ActivitySkuPreview, ActivitySkuPreviewItem, ActivitySkuRules, ActivityTaskItem } from '../types'
 import CostRules from '../components/CostRules.vue'
 import FileUploadCard from '../components/FileUploadCard.vue'
 import CopyableText from '../components/CopyableText.vue'
@@ -18,6 +18,23 @@ const loadingTask = ref(false)
 const useCustomUplift = ref(false)
 const customUpliftLimit = ref(1)
 const defaultUpliftLimit = ref(1)
+const activityPricingMode = ref<ActivityPricingMode>('standard')
+const costProfitMin = ref(30)
+const costProfitMax = ref<number | null>(null)
+const defaultCostProfitMin = ref(30)
+const defaultCostProfitMax = ref<number | null>(null)
+const isInventoryCostMode = computed(() => activityPricingMode.value === 'inventory_cost')
+const costProfitValid = computed(() => !isInventoryCostMode.value || (
+  Number.isFinite(costProfitMin.value)
+  && costProfitMin.value >= 0
+  && (
+    costProfitMax.value === null
+    || (
+      Number.isFinite(costProfitMax.value)
+      && costProfitMax.value >= costProfitMin.value
+    )
+  )
+))
 const useCustomSkuRules = ref(false)
 const useCustomIdProfitRules = ref(false)
 const idProfitRules = ref<ActivityIdProfitRule[]>([])
@@ -41,13 +58,16 @@ const previewDialogVisible = ref(false)
 const previewPage = ref(1)
 const previewPageSize = ref(100)
 const previewFilter = ref<ActivitySkuPreviewItem['result'] | ''>('')
+const previewSite = ref('')
 const previewing = ref(false)
 // 「识别不到 SKC」默认全部删除；用户可在预览或提交前取消，改为只删勾选项/原样保留
 const dropUnrecognizedSkcs = ref<string[]>([])
 const dropAllUnrecognized = ref(true)
 const previewLoading = ref(false)
 let pollTimer: ReturnType<typeof setInterval> | undefined
-const idRuleTypes: ActivityIdType[] = ['SPU', 'SKC', 'SKU']
+const idRuleTypes = computed<ActivityIdType[]>(() => (
+  isInventoryCostMode.value ? ['SKU'] : ['SPU', 'SKC', 'SKU']
+))
 const defaultSkuRules = ref<ActivitySkuRules>({
   set_keywords: [],
   set_mappings: [],
@@ -96,10 +116,24 @@ function addSingleRule() {
 function removeSingleRule(index: number) {
   singleRules.value.splice(index, 1)
 }
-const idProfitRulesValid = computed(() => !useCustomIdProfitRules.value || (idProfitRules.value.length > 0 && idProfitRules.value.every((rule) => rule.id.trim() && Number.isFinite(rule.profit))))
+const idProfitRulesValid = computed(() => !useCustomIdProfitRules.value || (
+  idProfitRules.value.length > 0
+  && idProfitRules.value.every((rule) => (
+    rule.id.trim()
+    && Number.isFinite(rule.profit)
+    && (
+      !isInventoryCostMode.value
+      || (rule.id_type === 'SKU' && rule.profit >= 0 && rule.profit <= 1000)
+    )
+  ))
+))
 const idProfitRulesSummary = computed(() => {
   if (!idProfitRules.value.length) return '尚未设置'
-  const preview = idProfitRules.value.slice(0, 2).map((rule) => `${rule.id_type} ${rule.id}`).join('、')
+  const preview = idProfitRules.value.slice(0, 2).map((rule) => (
+    isInventoryCostMode.value
+      ? `${rule.id} ${rule.profit.toFixed(2)}%`
+      : `${rule.id_type} ${rule.id}`
+  )).join('、')
   return idProfitRules.value.length > 2 ? `${preview} 等 ${idProfitRules.value.length} 条` : preview
 })
 const appliedSetKeywords = computed(() => appliedSkuRules.value.set_keywords.map((item) => item || '空标识'))
@@ -114,16 +148,14 @@ const appliedSingleRule = computed(() => {
   if (!rules?.length) return '未配置'
   return rules.map((rule, index) => (rules.length > 1 ? `${index + 1}. ${describeSingleRule(rule)}` : describeSingleRule(rule))).join('；')
 })
-const canPreview = computed(() => !!regionCode.value && files.value.length === 1 && !!files.value[0]?.raw && ((useCustomSkuRules.value && skuRulesConfigured.value) || idProfitRulesValid.value))
+const canPreview = computed(() => !!regionCode.value && files.value.length === 1 && !!files.value[0]?.raw && costProfitValid.value && (!useCustomIdProfitRules.value || idProfitRulesValid.value) && (!useCustomSkuRules.value || skuRulesConfigured.value))
 const previewItems = computed(() => skuPreview.value?.items || [])
 // 兼容旧后端：缺少 total_items 时回落到当前页条数，避免分页器异常
 const previewTotal = computed(() => skuPreview.value?.total_items ?? skuPreview.value?.items?.length ?? 0)
-// 兼容旧后端：缺少 uplift_limit 时不渲染该字段，而不是让整块模板抛异常
-const previewUpliftText = computed(() => {
-  const limit = skuPreview.value?.uplift_limit
-  return typeof limit === 'number' && Number.isFinite(limit) ? `¥${limit.toFixed(2)}` : '未提供'
-})
-const previewFilterOptions: ActivitySkuPreviewItem['result'][] = ['单品', '套装', '无法识别']
+const previewFilterOptions = computed<ActivitySkuPreviewItem['result'][]>(() => (
+  isInventoryCostMode.value ? ['单品', '无法识别'] : ['单品', '套装', '无法识别']
+))
+const previewSiteOptions = computed(() => skuPreview.value?.site_options || [])
 
 // 识别不到的 SKC 明细（后端按全表聚合，与 result_filter、分页无关）
 const unrecognizedSkcs = computed(() => skuPreview.value?.unrecognized_skcs || [])
@@ -157,12 +189,15 @@ const dropSummary = computed(() => {
   const suffix = blankSelected ? '与 SKC货号为空的行' : ''
   return `删除 ${namedCount} 个 SKC${suffix}，共 ${dropRowCount.value} 行无法识别数据`
 })
-const dropSelectionHint = computed(() => {
-  if (dropAllUnrecognized.value) return '默认删除全部无法识别的 SKC 所在行'
-  if (dropUnrecognizedSkcs.value.length) return `仅删除预览中勾选的 ${dropUnrecognizedSkcs.value.length} 项`
-  return '无法识别的 SKC 行将原样保留'
+const costProfitSummary = computed(() => {
+  const minValue = Number(costProfitMin.value ?? 0)
+  const min = minValue.toFixed(2)
+  if (costProfitMax.value === null || costProfitMax.value === minValue) {
+    return `按成本价加 ${min}% 利润核算`
+  }
+  return `按 ${min}% ~ ${costProfitMax.value.toFixed(2)}% 利润率核算`
 })
-const canSubmit = computed(() => !!regionCode.value && files.value.length === 1 && !!files.value[0]?.raw && (!useCustomSkuRules.value || skuRulesConfigured.value) && (!useCustomIdProfitRules.value || idProfitRulesValid.value))
+const canSubmit = computed(() => !!regionCode.value && files.value.length === 1 && !!files.value[0]?.raw && costProfitValid.value && (!useCustomIdProfitRules.value || idProfitRulesValid.value) && (isInventoryCostMode.value || !useCustomSkuRules.value || skuRulesConfigured.value))
 const isActiveTask = computed(() => !!task.value && (task.value.status === 'queued' || task.value.status === 'running'))
 const hasTaskStats = computed(() => task.value?.stats?.processed_rows !== undefined)
 const showLogs = ref(true)
@@ -181,6 +216,8 @@ function fileChanged(_file: UploadFile, uploadFiles: UploadFiles) {
   files.value = uploadFiles.slice(-1)
   skuPreview.value = null
   previewDialogVisible.value = false
+  previewFilter.value = ''
+  previewSite.value = ''
   resetUnrecognizedSelection()
 }
 
@@ -201,7 +238,7 @@ function resetIdProfitRules() {
   useCustomIdProfitRules.value = false
   idProfitDialogVisible.value = false
   idRuleDraftIds.value = ''
-  idRuleDraftProfit.value = 0
+  idRuleDraftProfit.value = isInventoryCostMode.value ? defaultCostProfitMin.value : 0
 }
 
 function removeIdProfitRule(index: number) {
@@ -240,7 +277,10 @@ async function applyProfitPreset(presetId: number | null) {
       '套用预设',
     )
   ) return
-  idProfitDraftRules.value = preset.rules.map((rule) => ({ ...rule }))
+  idProfitDraftRules.value = preset.rules.map((rule) => ({
+    ...rule,
+    id_type: isInventoryCostMode.value ? 'SKU' : rule.id_type,
+  }))
   notifySuccess(`已载入预设「${preset.name}」（${preset.rules.length} 条）；点「确认并应用」后生效`)
 }
 
@@ -255,7 +295,9 @@ async function saveProfitPreset(mode: 'new' | 'update' = 'new') {
   const input = await promptText(
     mode === 'update'
       ? '可以顺手改个名字；保存后这个预设的条件会被当前条件替换'
-      : '给这套 ID 利润条件起个名字，以后可以一键套用',
+      : isInventoryCostMode.value
+        ? '给这套 SKU 利润率条件起个名字，以后可以一键套用'
+        : '给这套 ID 利润条件起个名字，以后可以一键套用',
     mode === 'update' ? '更新预设' : '保存为预设',
     {
       initialValue: target?.name || '',
@@ -313,9 +355,9 @@ async function removeProfitPreset() {
 function openIdProfitDialog(fromSwitch = false) {
   idDialogOpenedBySwitch.value = fromSwitch
   idProfitDraftRules.value = idProfitRules.value.map((rule) => ({ ...rule }))
-  idRuleDraftType.value = 'SPU'
+  idRuleDraftType.value = isInventoryCostMode.value ? 'SKU' : 'SPU'
   idRuleDraftIds.value = ''
-  idRuleDraftProfit.value = 0
+  idRuleDraftProfit.value = isInventoryCostMode.value ? defaultCostProfitMin.value : 0
   idProfitDialogVisible.value = true
   void loadProfitPresets()
 }
@@ -331,11 +373,15 @@ function handleIdProfitToggle(enabled: boolean) {
 function addIdProfitDraftRules() {
   const ids = [...new Set(idRuleDraftIds.value.split(/[\s,，;；]+/).map((item) => item.trim()).filter(Boolean))]
   if (!ids.length) {
-    notifyError('请至少输入一个商品 ID')
+    notifyError(isInventoryCostMode.value ? '请至少输入一个 SKU货号' : '请至少输入一个商品 ID')
     return
   }
   if (!Number.isFinite(idRuleDraftProfit.value)) {
-    notifyError('请输入有效的利润调整值')
+    notifyError(isInventoryCostMode.value ? '请输入有效的利润率' : '请输入有效的利润调整值')
+    return
+  }
+  if (isInventoryCostMode.value && (idRuleDraftProfit.value < 0 || idRuleDraftProfit.value > 1000)) {
+    notifyError('SKU 利润率必须在 0-1000% 之间')
     return
   }
   const normalized = new Map(idProfitDraftRules.value.map((rule) => [`${rule.id_type}:${rule.id.trim().toLowerCase()}`, rule]))
@@ -346,20 +392,27 @@ function addIdProfitDraftRules() {
   idProfitDraftRules.value = [...normalized.values()]
   idRuleDraftIds.value = ''
   idRuleDraftProfit.value = 0
-  notifySuccess(`已添加 ${ids.length} 条 ${idRuleDraftType.value} 利润条件到草稿；可继续添加`)
+  notifySuccess(
+    isInventoryCostMode.value
+      ? `已添加 ${ids.length} 条 SKU 利润率条件到草稿；可继续添加`
+      : `已添加 ${ids.length} 条 ${idRuleDraftType.value} 利润条件到草稿；可继续添加`,
+  )
 }
 
 function applyIdProfitDraftRules() {
   if (!idProfitDraftRules.value.length) {
-    notifyWarning('请先添加至少一条 ID 利润条件')
+    notifyWarning(isInventoryCostMode.value ? '请先添加至少一条 SKU货号利润率条件' : '请先添加至少一条 ID 利润条件')
     return
   }
-  idProfitRules.value = idProfitDraftRules.value.map((rule) => ({ ...rule }))
+  idProfitRules.value = idProfitDraftRules.value.map((rule) => ({
+    ...rule,
+    id_type: isInventoryCostMode.value ? 'SKU' : rule.id_type,
+  }))
   useCustomIdProfitRules.value = true
   idDialogOpenedBySwitch.value = false
   idProfitDialogVisible.value = false
   skuPreview.value = null
-  notifySuccess(`已应用 ${idProfitRules.value.length} 条 ID 利润条件`)
+  notifySuccess(`已应用 ${idProfitRules.value.length} 条${isInventoryCostMode.value ? ' SKU 利润率' : ' ID 利润'}条件`)
 }
 
 function cancelIdProfitDialog() {
@@ -437,7 +490,15 @@ async function fetchPreview(page = previewPage.value) {
       useCustomSkuRules.value ? appliedSkuRules.value : undefined,
       regionCode.value,
       useCustomIdProfitRules.value ? idProfitRules.value : undefined,
-      { page, pageSize: previewPageSize.value, resultFilter: previewFilter.value || null },
+      {
+        page,
+        pageSize: previewPageSize.value,
+        resultFilter: previewFilter.value || null,
+        siteFilter: previewSite.value || null,
+      },
+      isInventoryCostMode.value
+        ? { min: Number(costProfitMin.value ?? 0), max: costProfitMax.value }
+        : undefined,
     )
     if (requestId !== previewRequestId) return false  // 已有更新的请求，丢弃过期响应
     skuPreview.value = payload
@@ -460,13 +521,19 @@ async function previewSkuRules() {
   previewing.value = true
   try {
     previewPage.value = 1
+    previewFilter.value = ''
+    previewSite.value = ''
     if (!await fetchPreview(1)) return
     previewDialogVisible.value = true
     // 请求成功但表里没有数据行属于正常情况（如整表为空），不再误报成后台版本不一致
     if (skuPreview.value?.total_rows) {
-      notifySuccess('SKC识别预览已更新')
+      notifySuccess(isInventoryCostMode.value ? 'SKU成本核算预览已更新' : 'SKC识别预览已更新')
     } else {
-      notifyWarning('当前表没有可预览的数据行，请检查 SKC货号与活动申报价格列')
+      notifyWarning(
+        isInventoryCostMode.value
+          ? '当前表没有可预览的数据行，请检查 SKU货号与活动申报价格列'
+          : '当前表没有可预览的数据行，请检查 SKC货号与活动申报价格列',
+      )
     }
   } finally {
     previewing.value = false
@@ -485,6 +552,11 @@ function previewPageSizeChanged(size: number) {
 }
 
 function previewFilterChanged() {
+  previewPage.value = 1
+  void fetchPreview(1)
+}
+
+function previewSiteChanged() {
   previewPage.value = 1
   void fetchPreview(1)
 }
@@ -519,7 +591,7 @@ function previewPriceRange(item: ActivitySkuPreviewItem) {
   const high = item.final_price_high
   // 兼容旧后端：字段缺失（undefined）时不要继续调 toFixed，否则整块表格渲染失败
   if (typeof low !== 'number' || typeof high !== 'number') return '-'
-  if (item.action === '不变') return `¥${low.toFixed(2)}`
+  if (item.action === '不变' || Math.abs(low - high) < 0.000001) return `¥${low.toFixed(2)}`
   return `¥${low.toFixed(2)} ~ ¥${high.toFixed(2)}`
 }
 
@@ -531,6 +603,7 @@ function formatMoney(value: unknown) {
 function previewActionType(action: ActivitySkuPreviewItem['action']) {
   if (action === '将被删除' || action === '无法识别') return 'danger'
   if (action === '不变') return 'info'
+  if (action === '调整') return 'warning'
   return 'success'
 }
 
@@ -591,7 +664,7 @@ async function submit() {
   const file = files.value[0]?.raw
   if (!file) return
   loading.value = true
-  const summary = dropSummary.value
+  const summary = isInventoryCostMode.value ? costProfitSummary.value : dropSummary.value
   try {
     mergeTask(await processBulkActivity(
       file,
@@ -605,10 +678,15 @@ async function submit() {
         all: dropAllUnrecognized.value,
         keep: !dropAllUnrecognized.value && !dropUnrecognizedSkcs.value.length,
       },
+      isInventoryCostMode.value
+        ? { min: Number(costProfitMin.value ?? 0), max: costProfitMax.value }
+        : undefined,
     ))
     files.value = []
     useCustomUplift.value = false
     customUpliftLimit.value = defaultUpliftLimit.value
+    costProfitMin.value = defaultCostProfitMin.value
+    costProfitMax.value = defaultCostProfitMax.value
     useCustomSkuRules.value = false
     resetSkuRules()
     resetIdProfitRules()
@@ -626,9 +704,13 @@ function reset() {
   files.value = []
   useCustomUplift.value = false
   customUpliftLimit.value = defaultUpliftLimit.value
+  costProfitMin.value = defaultCostProfitMin.value
+  costProfitMax.value = defaultCostProfitMax.value
   useCustomSkuRules.value = false
   resetSkuRules()
   resetIdProfitRules()
+  previewFilter.value = ''
+  previewSite.value = ''
   resetUnrecognizedSelection()
 }
 
@@ -636,14 +718,22 @@ async function loadRegionDefaults(code: string) {
   if (!code) return
   try {
     const settings = await getSettings(code)
+    activityPricingMode.value = settings.activity.pricing_mode || 'standard'
     defaultUpliftLimit.value = settings.activity.uplift_limit
     customUpliftLimit.value = settings.activity.uplift_limit
+    defaultCostProfitMin.value = settings.activity.cost_profit_percent_min ?? 0
+    defaultCostProfitMax.value = settings.activity.cost_profit_percent_max ?? null
+    costProfitMin.value = defaultCostProfitMin.value
+    costProfitMax.value = defaultCostProfitMax.value
     defaultSkuRules.value = {
       ...settings.activity.default_skc_rules,
       set_keywords: [...settings.activity.default_skc_rules.set_keywords],
       set_mappings: settings.activity.default_skc_rules.set_mappings.map((item) => ({ ...item })),
     }
-    defaultIdProfitRules.value = settings.activity.id_profit_rules.map((rule) => ({ ...rule }))
+    defaultIdProfitRules.value = settings.activity.id_profit_rules.map((rule) => ({
+      ...rule,
+      id_type: isInventoryCostMode.value ? 'SKU' : rule.id_type,
+    }))
     resetSkuRules()
   } catch (error) {
     notifyError(error)
@@ -680,7 +770,6 @@ onBeforeUnmount(stopPolling)
     <div class="section-heading">
       <div>
         <h2>上传报名商品表</h2>
-        <p>提交后由后台处理，切换模块或刷新页面也可以继续查看任务状态</p>
       </div>
       <el-button :icon="RefreshRight" :disabled="loading" @click="reset">重置</el-button>
     </div>
@@ -688,34 +777,68 @@ onBeforeUnmount(stopPolling)
     <FileUploadCard
       v-model="files"
       title="报名商品信息表"
-      subtitle="由 Temu 平台导出的报名商品列表"
       :disabled="loading || isActiveTask"
       @change="fileChanged"
     />
 
-    <div class="activity-settings-row">
-      <div class="activity-custom-settings">
+    <div class="activity-task-config">
+      <div class="activity-task-config__head">
+        <div>
+          <strong>本次任务参数</strong>
+        </div>
+        <el-tag size="small" effect="plain" round>{{ isInventoryCostMode ? 'SKU成本模式' : '标准模式' }}</el-tag>
+      </div>
+      <div class="activity-settings-row" :class="{ 'is-cost-mode': isInventoryCostMode }">
+      <div v-if="!isInventoryCostMode" class="activity-custom-settings">
         <div class="activity-setting-copy">
           <strong>本次任务自定义浮动上限</strong>
-          <span>仅对本次提交生效；关闭时使用后台默认值 ¥{{ defaultUpliftLimit.toFixed(2) }}</span>
         </div>
         <el-switch v-model="useCustomUplift" class="activity-setting-switch" :width="45" aria-label="启用自定义浮动上限" />
         <el-input-number v-model="customUpliftLimit" :disabled="!useCustomUplift" :min="0" :max="1000" :precision="2" :step="0.1" controls-position="right" />
       </div>
-      <div class="activity-id-profit-entry">
+      <div class="activity-id-profit-entry" :class="{ 'is-active': useCustomIdProfitRules }">
         <div class="activity-setting-copy">
-          <strong>本次任务 ID 利润条件</strong>
-          <span>{{ useCustomIdProfitRules ? idProfitRulesSummary : `关闭时使用后台默认值（${defaultIdProfitRules.length} 条）` }}</span>
+          <strong>{{ isInventoryCostMode ? '本次任务 SKU 利润率条件' : '本次任务 ID 利润条件' }}</strong>
+          <span>{{ useCustomIdProfitRules ? idProfitRulesSummary : `默认 ${defaultIdProfitRules.length} 条` }}</span>
         </div>
-        <el-switch v-model="useCustomIdProfitRules" class="activity-setting-switch" :width="45" aria-label="启用本次任务 ID 利润条件" @change="handleIdProfitToggle" />
+        <el-switch v-model="useCustomIdProfitRules" class="activity-setting-switch" :width="45" :aria-label="isInventoryCostMode ? '启用本次任务 SKU 利润率条件' : '启用本次任务 ID 利润条件'" @change="handleIdProfitToggle" />
         <el-button type="primary" plain :disabled="!useCustomIdProfitRules" @click="openIdProfitDialog(false)">设置条件</el-button>
+      </div>
+      <div v-if="isInventoryCostMode" class="activity-custom-settings activity-cost-profit-settings">
+        <div class="activity-setting-copy">
+          <strong>本次任务 SKU 成本利润率</strong>
+        </div>
+        <div class="activity-cost-profit-inputs">
+          <label class="activity-profit-field">
+            <span class="activity-profit-field__label">最低利润率</span>
+            <div class="activity-profit-field__control">
+              <el-input-number v-model="costProfitMin" :min="0" :max="1000" :precision="2" :controls="false" />
+              <span>%</span>
+            </div>
+          </label>
+          <label class="activity-profit-field">
+            <span class="activity-profit-field__label">最高利润率</span>
+            <div class="activity-profit-field__control">
+              <el-input-number
+                :model-value="costProfitMax ?? undefined"
+                :min="costProfitMin"
+                :max="1000"
+                :precision="2"
+                :controls="false"
+                placeholder="留空"
+                @update:model-value="(value: number | undefined) => costProfitMax = value ?? null"
+              />
+              <span>%</span>
+            </div>
+          </label>
+        </div>
+      </div>
       </div>
     </div>
 
-    <div class="activity-custom-settings activity-skc-settings-heading">
+    <div v-if="!isInventoryCostMode" class="activity-custom-settings activity-skc-settings-heading">
       <div class="activity-setting-copy">
         <strong>本次任务自定义 SKC 格式</strong>
-        <span>关闭时使用系统格式；自定义规则仅对本次提交生效</span>
       </div>
       <el-switch
         v-model="useCustomSkuRules"
@@ -726,9 +849,9 @@ onBeforeUnmount(stopPolling)
       />
     </div>
 
-    <div v-if="useCustomSkuRules && skuRulesConfigured" class="activity-skc-summary">
+    <div v-if="!isInventoryCostMode && useCustomSkuRules && skuRulesConfigured" class="activity-skc-summary">
       <div class="activity-skc-summary-heading">
-        <div><strong>已应用的 SKC 规则</strong><span>规则已生效，可直接提交或先预览识别结果</span></div>
+        <div><strong>已应用的 SKC 规则</strong></div>
         <el-button type="primary" plain @click="openSkuRulesDialog(false)">修改规则</el-button>
       </div>
       <dl class="activity-skc-summary-list">
@@ -741,7 +864,7 @@ onBeforeUnmount(stopPolling)
 
     <el-dialog
       v-model="idProfitDialogVisible"
-      title="设置本次任务 ID 利润条件"
+      :title="isInventoryCostMode ? '设置本次任务 SKU 利润率条件' : '设置本次任务 ID 利润条件'"
       width="min(720px, calc(100vw - 32px))"
       class="activity-id-profit-dialog"
       :close-on-click-modal="false"
@@ -752,7 +875,6 @@ onBeforeUnmount(stopPolling)
       <div class="activity-preset-bar">
         <div class="activity-preset-bar__head">
           <strong>我的预设</strong>
-          <span>{{ profitPresets.length ? '选中后可套用 / 更新 / 删除；改完条件点「更新所选预设」写回' : '还没有预设；把当前条件存下来，下次报活动就能一键套用' }}</span>
         </div>
         <div class="activity-preset-bar__body">
           <el-select
@@ -780,37 +902,40 @@ onBeforeUnmount(stopPolling)
       <div class="activity-id-profit-form">
         <div class="activity-id-profit-form-heading">
           <strong>批量添加条件</strong>
-          <span>匹配优先级：SPU &gt; SKC &gt; SKU；同一行只使用一条最高优先级规则</span>
         </div>
         <div class="activity-id-profit-form-grid">
-          <label><span>ID 类型</span><el-select v-model="idRuleDraftType"><el-option v-for="type in idRuleTypes" :key="type" :label="`${type} ID`" :value="type" /></el-select></label>
-          <label><span>利润调整</span><el-input-number v-model="idRuleDraftProfit" :min="-100000" :max="100000" :precision="2" controls-position="right" /></label>
+          <label><span>{{ isInventoryCostMode ? '匹配字段' : 'ID 类型' }}</span><el-select v-model="idRuleDraftType" :disabled="isInventoryCostMode"><el-option v-for="type in idRuleTypes" :key="type" :label="type === 'SKU' && isInventoryCostMode ? 'SKU货号' : `${type} ID`" :value="type" /></el-select></label>
+          <label>
+            <span>{{ isInventoryCostMode ? '利润率' : '利润调整' }}</span>
+            <el-input-number v-model="idRuleDraftProfit" :min="isInventoryCostMode ? 0 : -100000" :max="isInventoryCostMode ? 1000 : 100000" :precision="2" controls-position="right">
+              <template v-if="isInventoryCostMode" #suffix>%</template>
+            </el-input-number>
+          </label>
         </div>
-        <label class="activity-id-profit-textarea"><span>商品 ID（支持换行、空格、逗号或分号分隔）</span><el-input v-model="idRuleDraftIds" type="textarea" :rows="4" placeholder="例如：\n1169783790\n4248497589\n5878227564" /></label>
+        <label class="activity-id-profit-textarea"><span>{{ isInventoryCostMode ? 'SKU货号' : '商品 ID' }}</span><el-input v-model="idRuleDraftIds" type="textarea" :rows="4" :placeholder="isInventoryCostMode ? '例如：\nK111-260725MC-1\nK71-240520-01-PK' : '例如：\n1169783790\n4248497589\n5878227564'" /></label>
         <el-button type="primary" :icon="Plus" @click="addIdProfitDraftRules">添加到条件列表</el-button>
       </div>
       <div class="activity-id-profit-current">
-        <div class="activity-id-profit-heading-row"><div><strong>当前草稿条件（{{ idProfitDraftRules.length }}）</strong><span>添加后留在此处，可继续追加；同一类型和 ID 重复时会更新原条件</span></div></div>
+        <div class="activity-id-profit-heading-row"><div><strong>当前草稿条件（{{ idProfitDraftRules.length }}）</strong></div></div>
         <div v-if="idProfitDraftRules.length" class="activity-id-profit-list">
           <div v-for="(rule, index) in idProfitDraftRules" :key="`${rule.id_type}-${rule.id}-${index}`" class="activity-id-profit-row">
-            <el-tag size="small" effect="plain">{{ rule.id_type }} ID</el-tag>
+            <el-tag size="small" effect="plain">{{ isInventoryCostMode ? 'SKU货号' : `${rule.id_type} ID` }}</el-tag>
             <span class="activity-id-profit-value">{{ rule.id }}</span>
-            <span class="activity-id-profit-label">利润 {{ rule.profit >= 0 ? '+' : '' }}{{ rule.profit.toFixed(2) }}</span>
+            <span class="activity-id-profit-label">{{ isInventoryCostMode ? '利润率' : '利润' }} {{ rule.profit >= 0 ? '+' : '' }}{{ rule.profit.toFixed(2) }}{{ isInventoryCostMode ? '%' : '' }}</span>
             <el-button link type="danger" :icon="Delete" aria-label="删除 ID 利润条件" @click="removeIdProfitRule(index)" />
           </div>
         </div>
-        <el-empty v-else :image-size="42" description="暂无 ID 条件；添加后会保留在此处，点确认时才应用到本次任务" />
+        <el-empty v-else :image-size="42" description="暂无条件" />
       </div>
       <template #footer>
         <el-button @click="cancelIdProfitDialog">取消</el-button>
-        <el-button type="primary" :disabled="!idProfitDraftRules.length" @click="applyIdProfitDraftRules">确认并应用 {{ idProfitDraftRules.length }} 条条件</el-button>
+        <el-button type="primary" :disabled="!idProfitDraftRules.length" @click="applyIdProfitDraftRules">确认应用</el-button>
       </template>
     </el-dialog>
 
     <div class="activity-preview-actions">
-      <el-button type="primary" plain :loading="previewing" :disabled="!canPreview" @click="previewSkuRules">预览识别结果</el-button>
-      <el-checkbox v-model="dropAllUnrecognized">删除无法识别的 SKC 所在行</el-checkbox>
-      <span>{{ files.length ? '默认删除；预览后可改为只删选中的 SKC 或全部保留' : '请先选择报名商品信息表' }}</span>
+      <el-button type="primary" plain :loading="previewing" :disabled="!canPreview" @click="previewSkuRules">{{ isInventoryCostMode ? '预览核算结果' : '预览识别结果' }}</el-button>
+      <el-checkbox v-if="!isInventoryCostMode" v-model="dropAllUnrecognized">删除无法识别的 SKC 所在行</el-checkbox>
     </div>
 
     <el-dialog
@@ -892,7 +1017,7 @@ onBeforeUnmount(stopPolling)
     </el-dialog>
     <el-dialog
       v-model="previewDialogVisible"
-      title="SKC 识别预览"
+      :title="isInventoryCostMode ? 'SKU 成本核算预览' : 'SKC 识别预览'"
       width="min(1100px, calc(100vw - 32px))"
       class="activity-preview-dialog"
       append-to-body
@@ -906,10 +1031,18 @@ onBeforeUnmount(stopPolling)
           <span :class="{ danger: skuPreview.unrecognized_rows > 0 }">无法识别 <strong>{{ skuPreview.unrecognized_rows }}</strong></span>
         </div>
         <div class="activity-preview-toolbar">
-          <div class="activity-preview-toolbar-info">
-            浮动上限 <strong>{{ previewUpliftText }}</strong>
-            <span>实际写入价 = 基础活动价（含 ID 利润调整）加上不超过该上限的随机浮动，且不高于申报价；申报价低于基础价的行会被删除。</span>
-          </div>
+          <el-select
+            v-if="previewSiteOptions.length"
+            v-model="previewSite"
+            class="activity-preview-filter"
+            placeholder="全部站点"
+            clearable
+            aria-label="站点筛选"
+            @change="previewSiteChanged"
+            @clear="previewSiteChanged"
+          >
+            <el-option v-for="site in previewSiteOptions" :key="site" :label="site" :value="site" />
+          </el-select>
           <el-select
             v-model="previewFilter"
             class="activity-preview-filter"
@@ -922,7 +1055,7 @@ onBeforeUnmount(stopPolling)
             <el-option v-for="option in previewFilterOptions" :key="option" :label="`只看${option}`" :value="option" />
           </el-select>
         </div>
-        <div v-if="unrecognizedRowCount > 0" class="activity-unrecognized">
+        <div v-if="!isInventoryCostMode && unrecognizedRowCount > 0" class="activity-unrecognized">
           <div class="activity-unrecognized-head">
             <p class="activity-unrecognized-title">
               识别不到 <strong>{{ unrecognizedSkcTotal }}</strong> 个 SKC，共 <strong>{{ unrecognizedRowCount }}</strong> 行。
@@ -960,16 +1093,19 @@ onBeforeUnmount(stopPolling)
         <div class="activity-preview-table-wrap">
           <el-table :data="previewItems" height="100%" stripe>
             <el-table-column prop="row" label="行号" width="72" />
-            <el-table-column label="SKC货号" min-width="220">
+            <el-table-column :label="isInventoryCostMode ? 'SKU货号' : 'SKC货号'" min-width="220">
               <template #default="scope">
-                <span v-if="!scope.row.skc" class="table-muted">（空）</span>
-                <CopyableText v-else :text="scope.row.skc" />
+                <span v-if="!(isInventoryCostMode ? scope.row.lookup_sku : scope.row.skc)" class="table-muted">（空）</span>
+                <CopyableText v-else :text="isInventoryCostMode ? scope.row.lookup_sku : scope.row.skc" />
               </template>
+            </el-table-column>
+            <el-table-column v-if="isInventoryCostMode" label="站点" width="90">
+              <template #default="scope">{{ scope.row.country || '-' }}</template>
             </el-table-column>
             <el-table-column label="识别结果" width="100">
               <template #default="scope"><el-tag :type="previewTagType(scope.row.result)" size="small">{{ scope.row.result }}</el-tag></template>
             </el-table-column>
-            <el-table-column label="货值/件数" width="110" align="right" header-align="right">
+            <el-table-column :label="isInventoryCostMode ? '成本价' : '货值/件数'" width="110" align="right" header-align="right">
               <template #default="scope"><span class="tabular-num">{{ previewValue(scope.row) }}</span></template>
             </el-table-column>
             <el-table-column label="申报价" width="110" align="right" header-align="right">
@@ -979,13 +1115,19 @@ onBeforeUnmount(stopPolling)
                 </span>
               </template>
             </el-table-column>
-            <el-table-column label="基础活动价" width="120" align="right" header-align="right">
+            <el-table-column :label="isInventoryCostMode ? '最低利润价' : '基础活动价'" width="120" align="right" header-align="right">
               <template #default="scope"><span class="tabular-num">{{ formatMoney(scope.row.base_price) }}</span></template>
             </el-table-column>
-            <el-table-column label="ID利润调整" width="130">
+            <el-table-column :label="isInventoryCostMode ? 'SKU货号利润率' : 'ID利润调整'" width="170">
               <template #default="scope">
-                <span v-if="scope.row.matched_id_type" class="tabular-num">{{ scope.row.matched_id_type }} {{ scope.row.profit_adjustment >= 0 ? '+' : '' }}{{ scope.row.profit_adjustment.toFixed(2) }}</span>
-                <span v-else>-</span>
+                <template v-if="isInventoryCostMode">
+                  <span v-if="scope.row.matched_id_type && scope.row.matched_profit_percent !== null && scope.row.matched_profit_percent !== undefined" class="tabular-num">{{ scope.row.matched_id }} · {{ scope.row.matched_profit_percent.toFixed(2) }}%</span>
+                  <span v-else>-</span>
+                </template>
+                <template v-else>
+                  <span v-if="scope.row.matched_id_type" class="tabular-num">{{ scope.row.matched_id_type }} {{ scope.row.profit_adjustment >= 0 ? '+' : '' }}{{ scope.row.profit_adjustment.toFixed(2) }}</span>
+                  <span v-else>-</span>
+                </template>
               </template>
             </el-table-column>
             <el-table-column label="处理动作" width="110">
@@ -994,11 +1136,15 @@ onBeforeUnmount(stopPolling)
             <el-table-column label="调整后活动价" min-width="190" align="right" header-align="right">
               <template #default="scope">
                 <div v-if="scope.row.action === '将被删除'" style="color: var(--danger, #d92d20); font-size: 12px;">
-                  低价删除
+                  {{ scope.row.reason || '低价删除' }}
                 </div>
                 <div v-else-if="scope.row.action === '上浮'" style="display: inline-flex; align-items: center; gap: 6px;">
                   <span class="price-final-highlight">{{ previewPriceRange(scope.row) }}</span>
                   <span class="price-tag-uplift">上浮</span>
+                </div>
+                <div v-else-if="scope.row.action === '调整'" style="display: inline-flex; align-items: center; gap: 6px;">
+                  <span class="price-final-highlight">{{ previewPriceRange(scope.row) }}</span>
+                  <span class="price-tag-uplift">调整</span>
                 </div>
                 <div v-else>
                   <span class="tabular-num">{{ previewPriceRange(scope.row) }}</span>
@@ -1008,9 +1154,6 @@ onBeforeUnmount(stopPolling)
             <el-table-column prop="method" label="识别依据" min-width="200" show-overflow-tooltip />
           </el-table>
         </div>
-        <p class="activity-preview-note">
-          统计数量基于全表；明细共 {{ previewTotal }} 条，当前第 {{ skuPreview.page || 1 }} / {{ skuPreview.total_pages || 1 }} 页。
-        </p>
       </div>
       <el-empty v-else description="暂无预览数据" />
       <template #footer>
@@ -1033,7 +1176,6 @@ onBeforeUnmount(stopPolling)
     <div class="action-row left">
       <el-button type="primary" :loading="loading" :disabled="!canSubmit" @click="submit">提交处理任务</el-button>
       <el-button :icon="RefreshRight" :loading="loadingTask" @click="loadActiveTask">刷新任务状态</el-button>
-      <span class="activity-drop-hint">{{ dropSelectionHint }}</span>
     </div>
   </section>
 
@@ -1055,10 +1197,13 @@ onBeforeUnmount(stopPolling)
 
     <div v-if="hasTaskStats" class="metric-strip activity-metrics">
       <div><span>处理行数</span><strong>{{ task.stats.processed_rows }}</strong></div>
-      <div><span>替换行数</span><strong>{{ task.stats.updated_rows }}</strong></div>
+      <div><span>{{ isInventoryCostMode ? '调整行数' : '替换行数' }}</span><strong>{{ task.stats.updated_rows }}</strong></div>
       <div><span>保留行数</span><strong>{{ task.stats.unchanged_rows }}</strong></div>
       <div><span>删除行数</span><strong>{{ task.stats.removed_rows }}</strong></div>
-      <div><span>命中 ID 条件</span><strong>{{ task.stats.id_profit_rule_matches || 0 }}</strong></div>
+      <div v-if="!isInventoryCostMode"><span>命中 ID 条件</span><strong>{{ task.stats.id_profit_rule_matches || 0 }}</strong></div>
+      <div v-if="isInventoryCostMode && task.stats.id_profit_rule_matches"><span>命中 SKU货号条件</span><strong>{{ task.stats.id_profit_rule_matches }}</strong></div>
+      <div v-if="task.stats.removed_low_price_rows"><span>低价删除</span><strong>{{ task.stats.removed_low_price_rows }}</strong></div>
+      <div v-if="task.stats.removed_missing_cost_rows"><span>缺少成本删除</span><strong>{{ task.stats.removed_missing_cost_rows }}</strong></div>
       <div v-if="task.stats.dropped_unrecognized_rows"><span>删除无法识别行</span><strong>{{ task.stats.dropped_unrecognized_rows }}</strong></div>
     </div>
 

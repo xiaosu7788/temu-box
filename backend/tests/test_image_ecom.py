@@ -3502,3 +3502,205 @@ def test_dynamic_structure_record_statistics_and_history_hints(monkeypatch):
         assert key not in lines
     finally:
         _cleanup_adaptive_project(project or {}, user["id"], [item["id"] for item in channels])
+
+
+def test_prompt_composition_deduplicates_and_drops_optional_sections():
+    duplicate_prompt, duplicate_dropped = image_ecom._compose_prompt_parts([
+        ("identity", "Keep the exact stroller from the reference image.", 0),
+        ("repeat", "keep  the exact stroller from the reference image", 1),
+    ], 1000)
+    assert duplicate_prompt == "Keep the exact stroller from the reference image."
+    assert duplicate_dropped == ["repeat"]
+
+    shortened, dropped = image_ecom._compose_prompt_parts([
+        ("identity", "Preserve exact reference product identity.", 0),
+        ("creative", "Use soft side daylight and crisp product edges.", 1),
+        ("optional", "Decorate the far corner with a small green plant.", 2),
+    ], 54)
+    assert "Preserve exact reference product identity." in shortened
+    assert "small green plant" not in shortened
+    assert "soft side daylight" not in shortened
+    assert set(dropped) == {"optional", "creative"}
+
+
+def test_creative_prompt_reconciliation_removes_background_and_text_conflicts():
+    plan = {
+        "creative_prompt": (
+            "Place the stroller on a dark outdoor background. "
+            "Keep crisp reflections on the metal frame. "
+            "Show a large headline typography layout in the corner."
+        ),
+    }
+    white = image_ecom._reconciled_creative_prompt(
+        plan,
+        background_mode="white",
+        visible_text_allowed=False,
+    )
+    assert "dark outdoor background" not in white
+    assert "headline typography" not in white
+    assert "crisp reflections" in white
+
+    dark = image_ecom._reconciled_creative_prompt({
+        "creative_prompt": (
+            "Use a bright white background. "
+            "Keep the stroller silhouette sharp and evenly lit."
+        ),
+    }, background_mode="dark", visible_text_allowed=True)
+    assert "white background" not in dark
+    assert "silhouette sharp" in dark
+
+
+def test_visual_plan_omits_fields_already_covered_by_creative_prompt():
+    rule = image_ecom._visual_plan_rule({
+        "lighting": "soft side lighting from the left window",
+        "scene": "quiet stone studio corner",
+    }, coverage_text=(
+        "Quiet stone studio corner with soft side lighting from the left window."
+    ))
+    assert rule == ""
+
+
+def _dynamic_replan_response() -> dict:
+    return {
+        "slot": {
+            "template_id": "ai-dynamic",
+            "title": "三阶段折叠结构",
+            "variant": "",
+            "purpose": "用一张图说明推车从展开到折叠的完整过程",
+            "template_basis": ["flat-lay"],
+            "structure_spec": {
+                "name": "三阶段折叠结构",
+                "purpose": "用一张图说明推车从展开到折叠的完整过程",
+                "image_type": "folding sequence",
+                "required_elements": [
+                    "fully open stroller",
+                    "half folded stroller",
+                    "fully folded stroller",
+                ],
+                "information_elements": ["three short stage labels"],
+                "layout": "three equal panels arranged from left to right",
+                "composition": "left-to-right folding progression with clear panel dividers",
+                "allowed_camera_angles": ["side"],
+                "default_framing": "full",
+                "quality_rubric": [
+                    "all three stages remain visible and clearly different",
+                ],
+            },
+            "copy": {
+                "headline": "三段折叠",
+                "selling_points": ["展开", "半折", "收拢"],
+            },
+            "visual_plan": {
+                "origin": "ai",
+                "camera_angle": "side",
+                "framing": "full",
+                "subject_ratio_pct": 42,
+                "whitespace_pct": 45,
+                "scene": "clean light studio",
+                "composition": "three separated folding stages",
+                "lighting": "soft even studio light",
+                "creative_direction": "precise structural explanation",
+                "creative_prompt": (
+                    "A precise studio product sequence shows the same black stroller fully open, "
+                    "half folded, and fully folded in three separated sections. Keep every stage "
+                    "large enough to read and preserve the exact frame, fabric, and wheel structure."
+                ),
+            },
+        },
+        "reason": "原平铺主图无法清楚表达折叠机构，改为三阶段结构说明。",
+    }
+
+
+def test_step_workflow_can_replan_current_slot_with_dynamic_structure(monkeypatch):
+    user = create_user("ecom_step_replan", hash_password("EcomStepReplan12345"), status="approved")
+    generation, planner = _adaptive_channels(user["id"])
+    monkeypatch.setattr(image_studio, "_spawn", lambda _job_id: None)
+    monkeypatch.setattr(image_studio, "_enqueue_ecom_quality_check", lambda _job_id, _params: None)
+    chat_calls = []
+
+    def fake_chat(_channel, _settings, messages, **kwargs):
+        chat_calls.append({"messages": messages, "max_tokens": kwargs.get("max_tokens")})
+        if "重新策划导演" in messages[0]["content"]:
+            return json.dumps(_dynamic_replan_response(), ensure_ascii=False)
+        return json.dumps({
+            "decision": "replan",
+            "summary": "当前平铺模板不能解释折叠结构。",
+            "issues": ["结构表达不足"],
+            "retry_instruction": "改用三阶段折叠结构展示机构。",
+            "next_instruction": "",
+            "retry_plan": {},
+            "next_plan": {},
+        }, ensure_ascii=False)
+
+    monkeypatch.setattr(image_ecom, "_assistant_chat", fake_chat)
+    project = None
+    try:
+        project = image_ecom.create_project(user["id"], _adaptive_payload("step"), "ecom-step-replan")
+        first_job_id = project["slots"][0]["job_id"]
+        image_studio._run_job(first_job_id)
+        image_ecom_quality.store_report(first_job_id, _passed_quality_report())
+        awaiting = image_ecom.get_project(project["id"], user["id"])
+        assert awaiting["workflow"]["review"]["decision"] == "replan"
+
+        planned = image_ecom.workflow_decision(
+            project["id"],
+            user["id"],
+            "replan",
+            note="强调折叠过程",
+        )
+        slot = planned["slots"][0]
+        assert planned["workflow"]["state"] == "generating"
+        assert planned["workflow"]["replan_counts"]["hero-main"] == 1
+        history = next(item for item in planned["workflow"]["history"] if item.get("event") == "slot_replanned")
+        assert history["previous_template_id"] == "flat-lay"
+        assert history["template_id"] == "ai-dynamic"
+        assert slot["job_id"] != first_job_id
+        assert slot["template_id"] == "ai-dynamic"
+        assert slot["structure_spec"]["name"] == "三阶段折叠结构"
+        assert slot["section"] == "hero"
+        assert slot["size"] == "1:1"
+        assert slot["candidate_count"] == awaiting["slots"][0]["candidate_count"]
+        assert slot["render_spec"]["replan"]["revision"] == 1
+        assert slot["render_spec"]["replan_history"][-1]["previous_template_id"] == "flat-lay"
+        assert "fully open stroller" in slot["compiled_prompt"]
+        assert "all three stages remain visible" in slot["compiled_prompt"]
+        assert "Shop Now" not in slot["compiled_prompt"]
+        assert len(chat_calls) == 2
+    finally:
+        _cleanup_adaptive_project(project, user["id"], [generation["id"], planner["id"]])
+
+
+def test_auto_workflow_replans_instead_of_only_retrying_same_slot(monkeypatch):
+    user = create_user("ecom_auto_replan", hash_password("EcomAutoReplan12345"), status="approved")
+    generation, planner = _adaptive_channels(user["id"])
+    monkeypatch.setattr(image_studio, "_spawn", lambda _job_id: None)
+    monkeypatch.setattr(image_studio, "_enqueue_ecom_quality_check", lambda _job_id, _params: None)
+
+    def fake_chat(_channel, _settings, messages, **_kwargs):
+        if "重新策划导演" in messages[0]["content"]:
+            return json.dumps(_dynamic_replan_response(), ensure_ascii=False)
+        return json.dumps({
+            "decision": "replan",
+            "summary": "结构和画面目标不匹配。",
+            "issues": ["结构表达不足"],
+            "retry_instruction": "重新规划折叠结构。",
+            "next_instruction": "",
+            "retry_plan": {},
+            "next_plan": {},
+        }, ensure_ascii=False)
+
+    monkeypatch.setattr(image_ecom, "_assistant_chat", fake_chat)
+    project = None
+    try:
+        project = image_ecom.create_project(user["id"], _adaptive_payload("auto"), "ecom-auto-replan")
+        first_job_id = project["slots"][0]["job_id"]
+        image_studio._run_job(first_job_id)
+        image_ecom_quality.store_report(first_job_id, _passed_quality_report())
+        detail = image_ecom.get_project(project["id"], user["id"])
+        assert detail["workflow"]["state"] == "generating"
+        assert detail["workflow"]["replan_counts"]["hero-main"] == 1
+        assert detail["slots"][0]["template_id"] == "ai-dynamic"
+        assert detail["slots"][0]["job_id"] != first_job_id
+        assert "fully folded stroller" in detail["slots"][0]["compiled_prompt"]
+    finally:
+        _cleanup_adaptive_project(project, user["id"], [generation["id"], planner["id"]])

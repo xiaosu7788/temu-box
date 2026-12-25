@@ -1,4 +1,4 @@
-import axios from 'axios'
+import axios, { type InternalAxiosRequestConfig } from 'axios'
 import { activeCompanyId } from './companyState'
 import type { ActivityIdProfitRule, ActivitySkuPreview, ActivitySkuPreviewItem, ActivitySkuRules, ActivityTaskItem, AdminStoreSession, AppSettings, AuditLogPage, BulkActivityResult, CleanupResult, FeishuColumnOrderInfo, FeishuColumnWidthsPayload, FeishuSettingsInfo, FeishuSettingsPayload, HalfHeadcostItem, InventoryDiffItem, InventoryPreview, InventoryStatus, MonitoringSnapshot, ProductCategoryChildren, ProductCategoryPathInfo, ProductConstants, ProductRegions, ProductSizeSpecConfig, ProductSizeTemplate, ProductCategorySuggest, ProductBatchState, ProductCreateForm, ProductCreateResult, ProductDescribeResult, ProductMaterialImage, ProductPreviewResult, PermissionCatalog, ProductStoreEnv, ProductTemplateInfo, RegionProfile, RegionSummary, SkuResult, AdminUserStoreAccounts, AdminUserStoreBinding, StoreAccount, StoreGoodsDetail, StoreGoodsFilters, StoreGoodsLifecycle, StoreGoodsPage, StoreKefuAction, StoreKefuActionPayload, StoreKefuBatchPayload, StoreKefuBatchView, StoreKefuCard, StoreKefuMessage, StoreKefuQueryBatchResult, StoreKefuQueryResult, StoreKefuTool, StoreLoginLog, StoreSession, StoreSite, SystemSettings, SystemSettingsInfo, TaskItem, User, UpdateJobResponse, UpdateStartResponse, UpdateStatusResponse, VersionInfo, WeightHeadcostItem } from './types'
 
@@ -7,15 +7,16 @@ const http = axios.create({
   timeout: 15 * 1000,
 })
 
-// 管理员切换公司视角时，所有接口都带上目标公司；普通用户带了也会被后端忽略
-http.interceptors.request.use((config) => {
+function applyCompanyHeader(config: InternalAxiosRequestConfig): InternalAxiosRequestConfig {
   const companyId = activeCompanyId.value
   if (companyId) {
-    config.headers = config.headers || {}
     config.headers['X-Company-Id'] = String(companyId)
   }
   return config
-})
+}
+
+// 管理员切换公司视角时，所有接口都带上目标公司；普通用户带了也会被后端忽略
+http.interceptors.request.use(applyCompanyHeader)
 
 // 店铺接口返回 401 = 会话已失效：通知 storeState 立刻回落到登录卡
 http.interceptors.response.use(
@@ -38,6 +39,8 @@ const uploadHttp = axios.create({
   baseURL: '/api',
   timeout: 30 * 60 * 1000,
 })
+
+uploadHttp.interceptors.request.use(applyCompanyHeader)
 
 export function errorMessage(error: unknown): string {
   // 业务代码有时直接抛/传字符串，优先原样展示，避免被兜底成「请求失败」
@@ -904,7 +907,7 @@ export type EcomWorkflowState =
   | 'cancelled'
 
 export interface EcomWorkflowReview {
-  decision: 'accept' | 'retry'
+  decision: 'accept' | 'retry' | 'replan'
   summary: string
   issues: string[]
   retry_instruction: string
@@ -927,6 +930,8 @@ export interface EcomWorkflow {
   last_job_id?: string | null
   max_retries?: number
   retry_counts?: Record<string, number>
+  max_replans?: number
+  replan_counts?: Record<string, number>
   review?: EcomWorkflowReview | null
   last_review?: EcomWorkflowReview | null
   pending_action?: { type: 'next' | 'retry_current'; slot_key?: string; slot_id?: string } | null
@@ -1073,7 +1078,7 @@ export async function controlEcommerceProject(projectId: string, action: 'pause'
 
 export async function decideEcommerceWorkflow(
   projectId: string,
-  payload: { action: 'continue' | 'retry'; note?: string; use_suggestion?: boolean },
+  payload: { action: 'continue' | 'retry' | 'replan'; note?: string; use_suggestion?: boolean },
 ) {
   const { data } = await http.post<{ project: EcomProject }>(`/image/ecom/projects/${encodeURIComponent(projectId)}/workflow/decision`, payload)
   return data.project
@@ -2216,6 +2221,20 @@ export interface InventoryItemFilters {
   priceMax?: number | null
   rowMin?: number | null
   rowMax?: number | null
+  supplier?: string
+  shipFrom?: string
+  productStatus?: string
+  germanyCostMin?: number | null
+  germanyCostMax?: number | null
+  ukCostMin?: number | null
+  ukCostMax?: number | null
+}
+
+export interface InventoryFilterOptions {
+  suppliers: string[]
+  shipFrom: string[]
+  productStatuses: string[]
+  sourceSheets: string[]
 }
 
 function inventoryFilterParams(filters: InventoryItemFilters) {
@@ -2227,6 +2246,13 @@ function inventoryFilterParams(filters: InventoryItemFilters) {
     price_max: filters.priceMax ?? undefined,
     row_min: filters.rowMin ?? undefined,
     row_max: filters.rowMax ?? undefined,
+    supplier: filters.supplier ?? '',
+    ship_from: filters.shipFrom ?? '',
+    product_status: filters.productStatus ?? '',
+    germany_cost_min: filters.germanyCostMin ?? undefined,
+    germany_cost_max: filters.germanyCostMax ?? undefined,
+    uk_cost_min: filters.ukCostMin ?? undefined,
+    uk_cost_max: filters.ukCostMax ?? undefined,
   }
 }
 
@@ -2235,6 +2261,21 @@ export async function getInventoryItems(filters: InventoryItemFilters = {}, page
     params: { ...inventoryFilterParams(filters), page, page_size: pageSize },
   })
   return data
+}
+
+export async function getInventoryFilterOptions(): Promise<InventoryFilterOptions> {
+  const { data } = await http.get<{
+    suppliers?: string[]
+    ship_from?: string[]
+    product_statuses?: string[]
+    source_sheets?: string[]
+  }>('/inventory/filter-options')
+  return {
+    suppliers: data.suppliers ?? [],
+    shipFrom: data.ship_from ?? [],
+    productStatuses: data.product_statuses ?? [],
+    sourceSheets: data.source_sheets ?? [],
+  }
 }
 
 export async function previewInventory(file: File) {
@@ -2354,6 +2395,12 @@ export interface ActivityPreviewQuery {
   page?: number
   pageSize?: number
   resultFilter?: ActivitySkuPreviewItem['result'] | null
+  siteFilter?: string | null
+}
+
+export interface ActivityCostProfitRange {
+  min: number
+  max?: number | null
 }
 
 export async function previewActivitySkuRules(
@@ -2362,15 +2409,23 @@ export async function previewActivitySkuRules(
   regionCode: string,
   idProfitRules?: ActivityIdProfitRule[],
   query: ActivityPreviewQuery = {},
+  costProfit?: ActivityCostProfitRange,
 ) {
   const form = new FormData()
   form.append('file', file)
   if (rules) form.append('skc_rules', JSON.stringify(rules))
   if (idProfitRules) form.append('id_profit_rules', JSON.stringify(idProfitRules))
+  if (costProfit) {
+    form.append('cost_profit_percent_min', String(costProfit.min))
+    if (costProfit.max !== null && costProfit.max !== undefined) {
+      form.append('cost_profit_percent_max', String(costProfit.max))
+    }
+  }
   form.append('region_code', regionCode)
   form.append('page', String(query.page ?? 1))
   if (query.pageSize) form.append('page_size', String(query.pageSize))
   if (query.resultFilter) form.append('result_filter', query.resultFilter)
+  if (query.siteFilter) form.append('site_filter', query.siteFilter)
   const { data } = await uploadHttp.post<ActivitySkuPreview>('/activities/preview', form)
   return data
 }
@@ -2384,13 +2439,19 @@ export interface ActivityDropSelection {
   keep?: boolean
 }
 
-export async function processBulkActivity(file: File, regionCode: string, upliftLimit?: number, rules?: ActivitySkuRules, idProfitRules?: ActivityIdProfitRule[], drop?: ActivityDropSelection) {
+export async function processBulkActivity(file: File, regionCode: string, upliftLimit?: number, rules?: ActivitySkuRules, idProfitRules?: ActivityIdProfitRule[], drop?: ActivityDropSelection, costProfit?: ActivityCostProfitRange) {
   const form = new FormData()
   form.append('file', file)
   form.append('region_code', regionCode)
   if (upliftLimit !== undefined) form.append('uplift_limit', String(upliftLimit))
   if (rules) form.append('skc_rules', JSON.stringify(rules))
   if (idProfitRules) form.append('id_profit_rules', JSON.stringify(idProfitRules))
+  if (costProfit) {
+    form.append('cost_profit_percent_min', String(costProfit.min))
+    if (costProfit.max !== null && costProfit.max !== undefined) {
+      form.append('cost_profit_percent_max', String(costProfit.max))
+    }
+  }
   // 默认删除全部无法识别行；用户主动选择保留时才显式传 false
   if (drop?.keep) form.append('drop_all_unrecognized', 'false')
   else if (drop?.all) form.append('drop_all_unrecognized', 'true')

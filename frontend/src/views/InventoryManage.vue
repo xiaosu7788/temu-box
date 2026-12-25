@@ -1,9 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Filter, Refresh, Search } from '@element-plus/icons-vue'
-import { getInventory, getInventoryItems, getMe } from '../api'
-import type { InventoryItemFilters } from '../api'
+import { getInventory, getInventoryFilterOptions, getInventoryItems, getMe } from '../api'
+import type { InventoryFilterOptions, InventoryItemFilters } from '../api'
 import { notifyError } from '../feedback'
 import type { InventoryStatus, SkuResult } from '../types'
 import { hasModule } from '../permissions'
@@ -12,6 +11,7 @@ import WeightHeadcost from './WeightHeadcost.vue'
 import CopyableText from '../components/CopyableText.vue'
 import FeishuInventoryTable from '../components/FeishuInventoryTable.vue'
 import FeishuInventoryDetailDrawer from '../components/FeishuInventoryDetailDrawer.vue'
+import InventoryFilterBar from '../components/InventoryFilterBar.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -57,28 +57,36 @@ const detailItem = ref<SkuResult | null>(null)
 
 // query 为唯一搜索框：同时匹配 SKU 与类型
 const filters = ref<InventoryItemFilters>({ query: '' })
-const advancedVisible = ref(false)
-const advancedForm = ref({
-  sourceSheet: '',
-  priceMin: null as number | null,
-  priceMax: null as number | null,
-  rowMin: null as number | null,
-  rowMax: null as number | null,
-})
-const knownSheets = ref<string[]>([])
-
-const activeFilterCount = computed(() => {
-  const f = filters.value
-  const values = isFeishuSource.value
-    ? [f.priceMin, f.priceMax]
-    : [f.sourceSheet, f.priceMin, f.priceMax, f.rowMin, f.rowMax]
-  return values
-    .filter((v) => v !== '' && v !== null && v !== undefined).length
+const filterOptions = ref<InventoryFilterOptions>({
+  suppliers: [],
+  shipFrom: [],
+  productStatuses: [],
+  sourceSheets: [],
 })
 
 async function refresh() {
   try {
     status.value = await getInventory()
+  } catch (error) {
+    notifyError(error)
+  }
+}
+
+async function refreshAll() {
+  loading.value = true
+  try {
+    await refresh()
+    if (inventoryEnabled.value && (status.value?.exists || (isFeishuSource.value && status.value?.configured))) {
+      await Promise.all([loadItems(), loadFilterOptions()])
+    }
+  } finally {
+    loading.value = false
+  }
+}
+
+async function loadFilterOptions() {
+  try {
+    filterOptions.value = await getInventoryFilterOptions()
   } catch (error) {
     notifyError(error)
   }
@@ -90,8 +98,6 @@ async function loadItems() {
     const data = await getInventoryItems(filters.value, page.value, pageSize.value)
     items.value = data.items
     total.value = data.total
-    const sheets = data.items.map((i) => i.source_sheet).filter((s): s is string => Boolean(s))
-    knownSheets.value = [...new Set([...knownSheets.value, ...sheets])].sort()
     if (isFeishuSource.value && status.value && !status.value.exists) await refresh()
   } catch (error) {
     notifyError(error)
@@ -108,24 +114,6 @@ function searchItems() {
 function handlePageSizeChange() {
   page.value = 1
   void loadItems()
-}
-
-function clearSearch() {
-  filters.value = { query: '' }
-  advancedForm.value = { sourceSheet: '', priceMin: null, priceMax: null, rowMin: null, rowMax: null }
-  searchItems()
-}
-
-function applyAdvanced() {
-  filters.value = {
-    query: filters.value.query,
-    sourceSheet: isFeishuSource.value ? '' : advancedForm.value.sourceSheet.trim(),
-    priceMin: advancedForm.value.priceMin,
-    priceMax: advancedForm.value.priceMax,
-    rowMin: isFeishuSource.value ? null : advancedForm.value.rowMin,
-    rowMax: isFeishuSource.value ? null : advancedForm.value.rowMax,
-  }
-  searchItems()
 }
 
 function changeTab(value: string | number | boolean) {
@@ -152,7 +140,9 @@ onMounted(async () => {
   }
   await refresh()
   activeTab.value = normalizeTab(route.query.tab)
-  if (inventoryEnabled.value && (status.value?.exists || (isFeishuSource.value && status.value?.configured))) await loadItems()
+  if (inventoryEnabled.value && (status.value?.exists || (isFeishuSource.value && status.value?.configured))) {
+    await Promise.all([loadItems(), loadFilterOptions()])
+  }
 })
 </script>
 
@@ -174,56 +164,15 @@ onMounted(async () => {
           />
         </div>
 
-        <div class="inventory-toolbar">
-          <el-input
-            v-model="filters.query"
-            clearable
-            :placeholder="isFeishuSource ? '搜索任意字段' : '搜索 SKU / 类型'"
-            :title="isFeishuSource ? '可按飞书表格任意字段搜索，如子SKU编码、产品名、供应商' : '可按 SKU、类型搜索，如 MB131-100 或 6件套'"
-            :prefix-icon="Search"
-            @keyup.enter="searchItems"
-            @clear="searchItems"
-          />
-          <el-button type="primary" :icon="Search" :loading="itemsLoading" @click="searchItems">查询</el-button>
-          <el-button :disabled="!filters.query && !activeFilterCount" @click="clearSearch">显示全部</el-button>
-          <el-button :icon="Filter" :type="activeFilterCount ? 'primary' : 'default'" @click="advancedVisible = !advancedVisible">
-            高级搜索<span v-if="activeFilterCount"> ({{ activeFilterCount }})</span>
-          </el-button>
-          <div class="inventory-toolbar__actions">
-            <el-button :icon="Refresh" :loading="loading" @click="refresh">刷新</el-button>
-          </div>
-        </div>
-
-        <div v-show="advancedVisible" class="inventory-advanced-panel">
-          <div class="advanced-fields">
-            <div v-if="!isFeishuSource" class="advanced-field">
-              <span>来源工作表</span>
-              <el-select v-model="advancedForm.sourceSheet" clearable filterable allow-create default-first-option placeholder="选择或输入">
-                <el-option v-for="sheet in knownSheets" :key="sheet" :label="sheet" :value="sheet" />
-              </el-select>
-            </div>
-            <div class="advanced-field">
-              <span>{{ isFeishuSource ? '采购价区间' : '价格区间' }}</span>
-              <div class="advanced-range">
-                <el-input-number v-model="advancedForm.priceMin" :min="0" :precision="2" :controls="false" placeholder="最低" />
-                <em>—</em>
-                <el-input-number v-model="advancedForm.priceMax" :min="0" :precision="2" :controls="false" placeholder="最高" />
-              </div>
-            </div>
-            <div v-if="!isFeishuSource" class="advanced-field">
-              <span>行号区间</span>
-              <div class="advanced-range">
-                <el-input-number v-model="advancedForm.rowMin" :min="1" :controls="false" placeholder="起始" />
-                <em>—</em>
-                <el-input-number v-model="advancedForm.rowMax" :min="1" :controls="false" placeholder="结束" />
-              </div>
-            </div>
-          </div>
-          <div class="advanced-actions">
-            <el-button type="primary" :icon="Search" @click="applyAdvanced">应用筛选</el-button>
-            <el-button @click="clearSearch">清空条件</el-button>
-          </div>
-        </div>
+        <InventoryFilterBar
+          v-model="filters"
+          :is-feishu-source="isFeishuSource"
+          :options="filterOptions"
+          :loading="loading"
+          :items-loading="itemsLoading"
+          @search="searchItems"
+          @refresh="refreshAll"
+        />
 
         <section class="section-band inventory-data-panel">
           <div class="inventory-table-scroll">
@@ -340,65 +289,6 @@ onMounted(async () => {
 
 .inventory-actions .el-upload {
   display: inline-flex;
-}
-
-/* 高级筛选：标签在上、控件在下，按钮独立成组靠右，避免挤压错位 */
-.inventory-advanced-panel {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 10px 16px;
-  flex-wrap: wrap;
-  margin-bottom: 8px;
-  padding: 10px 12px;
-  background: var(--el-fill-color-light);
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 8px;
-}
-
-.advanced-fields {
-  display: flex;
-  align-items: flex-end;
-  gap: 20px;
-  flex-wrap: wrap;
-}
-
-.advanced-field {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.advanced-field > span {
-  font-size: 12px;
-  line-height: 1;
-  color: var(--el-text-color-regular);
-}
-
-.advanced-field :deep(.el-select) {
-  width: 190px;
-}
-
-.advanced-range {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.advanced-range :deep(.el-input-number) {
-  width: 116px;
-}
-
-.advanced-range em {
-  font-style: normal;
-  color: var(--el-text-color-placeholder);
-}
-
-.advanced-actions {
-  display: flex;
-  gap: 8px;
-  margin-left: auto;
 }
 
 .inventory-search-row {

@@ -74,6 +74,25 @@ def validate_settings(payload: dict, *, business_profile: str = "set_based", set
     result["activity"]["id_profit_rules"] = normalize_id_profit_rules(
         activity.get("id_profit_rules", result["activity"].get("id_profit_rules", []))
     )
+    raw_profit_min = activity.get(
+        "cost_profit_percent_min",
+        result["activity"].get("cost_profit_percent_min", 30),
+    )
+    raw_profit_max = activity.get(
+        "cost_profit_percent_max",
+        result["activity"].get("cost_profit_percent_max"),
+    )
+    try:
+        profit_min = float(raw_profit_min) if raw_profit_min not in (None, "") else 0.0
+        profit_max = None if raw_profit_max in (None, "") else float(raw_profit_max)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("SKU成本利润率必须是数字") from exc
+    if profit_min < 0 or profit_min > 1000 or (
+        profit_max is not None and (profit_max < profit_min or profit_max > 1000)
+    ):
+        raise ValueError("SKU成本利润率必须在0-1000%之间，且上限不能小于下限")
+    result["activity"]["cost_profit_percent_min"] = round(profit_min, 2)
+    result["activity"]["cost_profit_percent_max"] = round(profit_max, 2) if profit_max is not None else None
 
     template_defaults = business_profile_defaults(business_profile, set_types)
     default_skc_rules = normalize_parse_config(

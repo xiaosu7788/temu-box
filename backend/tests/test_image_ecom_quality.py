@@ -529,3 +529,76 @@ def test_local_report_flags_pixel_whitespace_below_slot_target():
         for item in report["issues"]
     )
     assert report["metrics"]["pixel_whitespace_pct"] < 20
+
+
+def test_pixel_visual_metrics_handle_smooth_gradient_and_report_center_offset():
+    image = Image.new("RGB", (1000, 1000), (255, 255, 255))
+    draw = ImageDraw.Draw(image)
+    for x in range(1000):
+        shade = round(255 - x * 0.035)
+        draw.line((x, 0, x, 999), fill=(shade, shade, shade))
+    draw.rectangle((560, 320, 860, 760), fill=(28, 28, 28))
+
+    metrics, issues = image_ecom_quality._pixel_visual_metrics(image, {})
+    assert metrics["pixel_background_uniform_pct"] >= 90
+    assert metrics["pixel_subject_touches_edge"] == 0
+    assert metrics["pixel_subject_center_offset_x_pct"] >= 18
+    assert 12 <= metrics["pixel_subject_ratio_pct"] <= 16
+    assert issues == []
+
+
+def test_local_report_flags_subject_touching_frame_and_large_ratio_deviation():
+    image = Image.new("RGB", (1000, 1000), (255, 255, 255))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((0, 280, 390, 720), fill=(25, 25, 25))
+    content = io.BytesIO()
+    image.save(content, format="PNG")
+
+    report = image_ecom_quality._local_asset_report(
+        content.getvalue(),
+        expected_size="1:1",
+        slot_key="hero-custom",
+        compiled_prompt="",
+        visual_plan={
+            "framing": "full",
+            "subject_ratio_pct": 42,
+            "whitespace_pct": 38,
+        },
+    )
+    codes = {item["code"] for item in report["issues"]}
+    assert "SUBJECT_CLIPPED" in codes
+    assert "COMPOSITION_SUBJECT_RATIO" in codes
+
+
+def test_complex_scene_skips_pixel_subject_area_warnings():
+    image = Image.new("RGB", (1000, 1000), (255, 255, 255))
+    draw = ImageDraw.Draw(image)
+    palette = [
+        (22, 60, 120),
+        (230, 120, 35),
+        (45, 150, 80),
+        (180, 40, 90),
+        (245, 220, 40),
+    ]
+    size = 100
+    for row in range(10):
+        for column in range(10):
+            draw.rectangle(
+                (column * size, row * size, (column + 1) * size, (row + 1) * size),
+                fill=palette[(row * 3 + column) % len(palette)],
+            )
+    content = io.BytesIO()
+    image.save(content, format="PNG")
+
+    report = image_ecom_quality._local_asset_report(
+        content.getvalue(),
+        expected_size="1:1",
+        slot_key="hero-custom",
+        compiled_prompt="",
+        visual_plan={"subject_ratio_pct": 42, "whitespace_pct": 48, "framing": "full"},
+    )
+    codes = {item["code"] for item in report["issues"]}
+    assert report["metrics"]["pixel_background_uniform_pct"] < 62
+    assert "pixel_subject_ratio_pct" not in report["metrics"]
+    assert "COMPOSITION_SUBJECT_RATIO" not in codes
+    assert "SUBJECT_CLIPPED" not in codes

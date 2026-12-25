@@ -84,6 +84,8 @@ def business_profile_defaults(profile: str = "set_based", set_types=None) -> dic
             "set_prices": set_prices,
             "single_tiers": [{"min_price": 0, "profit": 0}],
             "id_profit_rules": [],
+            "cost_profit_percent_min": 30,
+            "cost_profit_percent_max": None,
             "default_skc_rules": {
                 "set_keywords": ["piece", "件套", "套装"] if keys else [],
                 "set_mappings": [],
@@ -101,13 +103,23 @@ def company_business_profile(company_id: Optional[int] = None) -> dict:
         row = session.get(Company, cid)
         if row is None:
             raise ValueError("公司不存在")
+        profile_value = row.business_profile
+        if not profile_value:
+            from app.config import FEISHU_INVENTORY_COMPANY_CODE
+
+            if str(getattr(row, "inventory_profile", "") or "").upper() == "FEISHU" or (
+                FEISHU_INVENTORY_COMPANY_CODE
+                and str(row.code or "").lower() == FEISHU_INVENTORY_COMPANY_CODE
+            ):
+                profile_value = "no_set"
         if not row.business_profile:
-            raise BusinessProfileNotConfigured(f"「{row.name}」的业务处理规则尚未确定")
+            if not profile_value:
+                raise BusinessProfileNotConfigured(f"「{row.name}」的业务处理规则尚未确定")
         try:
             set_types = json.loads(row.business_set_types or "[]")
         except (TypeError, json.JSONDecodeError):
             set_types = []
-        profile, set_types = normalize_business_profile(row.business_profile, set_types)
+        profile, set_types = normalize_business_profile(profile_value, set_types)
         order_types, set_keys = resolve_tiers(profile, set_types)
         return {
             "company_id": cid,

@@ -1,6 +1,6 @@
 from app.database import delete_feishu_inventory_snapshot, save_feishu_inventory_snapshot
 from app.services import feishu_inventory
-from app.services.inventory import filter_catalog_items, resolve_profile
+from app.services.inventory import build_inventory_filter_options, filter_catalog_items, resolve_profile
 
 
 def test_feishu_inventory_maps_new_columns_without_excel_parser():
@@ -78,6 +78,56 @@ def test_feishu_inventory_filter_keeps_new_fields_and_existing_contract():
     assert items[0]["fields"]["头程成本-DE"] == "12.5"
     assert filter_catalog_items(catalog, query="12.5")
     assert resolve_profile("FEISHU")["source_type"] == "feishu"
+
+
+def test_feishu_inventory_filters_supplier_origin_status_and_costs():
+    catalog, _ = feishu_inventory.map_records(
+        [
+            {
+                "record_id": "rec1",
+                "fields": {
+                    "子SKU编码": "SKU-001",
+                    "子SKU产品名": "床头柜A",
+                    "供应商": "供应商A",
+                    "发货地": "河北邢台",
+                    "产品状态": "在售",
+                    "成本核算-德国-海外仓履约（自动）": "100.50",
+                    "成本核算-英国-海外仓履约（自动）": "80",
+                },
+            },
+            {
+                "record_id": "rec2",
+                "fields": {
+                    "子SKU编码": "SKU-002",
+                    "子SKU产品名": "床头柜B",
+                    "供应商": "供应商B",
+                    "发货地": "浙江金华",
+                    "产品状态": "清仓",
+                    "成本核算-德国-海外仓履约（自动）": "",
+                    "成本核算-英国-海外仓履约（自动）": "120",
+                },
+            },
+        ]
+    )
+
+    assert [item["sku"] for item in filter_catalog_items(
+        catalog,
+        supplier="供应商A",
+        ship_from="河北邢台",
+        product_status="在售",
+        germany_cost_min=90,
+        germany_cost_max=110,
+        uk_cost_min=70,
+        uk_cost_max=90,
+    )] == ["SKU-001"]
+    assert [item["sku"] for item in filter_catalog_items(catalog, germany_cost_min=0)] == ["SKU-001"]
+    assert [item["sku"] for item in filter_catalog_items(catalog, product_status="清仓")] == ["SKU-002"]
+
+    options = build_inventory_filter_options(catalog)
+    assert options["suppliers"] == ["供应商A", "供应商B"]
+    assert options["ship_from"] == ["河北邢台", "浙江金华"]
+    assert options["product_statuses"] == ["在售", "清仓"]
+    assert options["source_sheets"] == ["SKU基础信息表"]
 
 
 def test_feishu_status_exposes_dynamic_columns(monkeypatch):

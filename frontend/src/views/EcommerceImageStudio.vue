@@ -1467,7 +1467,7 @@ async function controlProject(action: 'pause' | 'resume' | 'cancel') {
   }
 }
 
-async function decideProjectWorkflow(action: 'continue' | 'retry', useSuggestion = true) {
+async function decideProjectWorkflow(action: 'continue' | 'retry' | 'replan', useSuggestion = true) {
   if (!activeProject.value || workflowActing.value) return
   workflowActing.value = true
   try {
@@ -1479,7 +1479,13 @@ async function decideProjectWorkflow(action: 'continue' | 'retry', useSuggestion
     workflowNote.value = ''
     const index = projects.value.findIndex((item) => item.id === activeProject.value?.id)
     if (index >= 0 && activeProject.value) projects.value[index] = activeProject.value
-    notifySuccess(action === 'retry' ? '正在重新生成当前图片' : '已确认当前图片并继续')
+    notifySuccess(
+      action === 'replan'
+        ? 'AI 正在重新规划并生成当前图片'
+        : action === 'retry'
+          ? '正在重新生成当前图片'
+          : '已确认当前图片并继续',
+    )
   } catch (error) {
     notifyError(error)
   } finally {
@@ -1920,8 +1926,8 @@ onBeforeUnmount(() => {
             class="ecom-workflow-panel"
           >
             <div v-if="activeWorkflowReview" class="ecom-workflow-review">
-              <el-tag size="small" :type="activeWorkflowReview.decision === 'retry' ? 'warning' : 'success'">
-                {{ activeWorkflowReview.decision === 'retry' ? '建议重做' : '审片完成' }}
+              <el-tag size="small" :type="activeWorkflowReview.decision === 'accept' ? 'success' : 'warning'">
+                {{ activeWorkflowReview.decision === 'replan' ? '建议重规划' : activeWorkflowReview.decision === 'retry' ? '建议重做' : '审片完成' }}
               </el-tag>
               <span>{{ activeWorkflowReview.summary }}</span>
             </div>
@@ -1950,6 +1956,12 @@ onBeforeUnmount(() => {
                 :loading="workflowActing"
                 @click="decideProjectWorkflow('retry', true)"
               >{{ activeWorkflow.state === 'failed' ? '重试当前' : '重做当前' }}</el-button>
+              <el-button
+                :icon="MagicStick"
+                :loading="workflowActing"
+                :disabled="!assistantConfigured"
+                @click="decideProjectWorkflow('replan', true)"
+              >AI 重新规划</el-button>
             </div>
           </div>
 

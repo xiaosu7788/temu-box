@@ -24,6 +24,13 @@ const activitySetPrices = computed(() => Object.entries(settings.value?.activity
   .sort(([left], [right]) => Number(left) - Number(right)))
 const activityTiers = computed(() => [...(settings.value?.activity.single_tiers || [])]
   .sort((left, right) => left.min_price - right.min_price))
+const isInventoryCost = computed(() => settings.value?.activity.pricing_mode === 'inventory_cost')
+const costProfitRange = computed(() => {
+  const min = Number(settings.value?.activity.cost_profit_percent_min || 0)
+  const max = settings.value?.activity.cost_profit_percent_max
+  if (max === null || max === undefined || Number(max) === min) return `${min.toFixed(2)}%`
+  return `${min.toFixed(2)}% ~ ${Number(max).toFixed(2)}%`
+})
 
 function money(value: number | undefined) {
   return `¥${Number(value || 0).toFixed(2)}`
@@ -62,10 +69,16 @@ onMounted(() => { if (props.regionCode) void load() })
             <span class="metric-chip">尾程 <strong>{{ money(settings.order.tail_fee) }}</strong></span>
           </template>
           <template v-else>
-            <span class="formula-chip">公式: 货值+头程+操作费+匹配利润</span>
-            <span class="metric-chip">头程 <strong>{{ money(settings.activity.headcost) }}</strong></span>
-            <span class="metric-chip">操作费 <strong>{{ money(settings.activity.operation_fee) }}</strong></span>
-            <span class="metric-chip">浮动上限 <strong>{{ money(settings.activity.uplift_limit) }}</strong></span>
+            <template v-if="isInventoryCost">
+              <span class="formula-chip">公式: SKU成本价 ×（1 + 利润率）</span>
+              <span class="metric-chip">利润率 <strong>{{ costProfitRange }}</strong></span>
+            </template>
+            <template v-else>
+              <span class="formula-chip">公式: 货值+头程+操作费+匹配利润</span>
+              <span class="metric-chip">头程 <strong>{{ money(settings.activity.headcost) }}</strong></span>
+              <span class="metric-chip">操作费 <strong>{{ money(settings.activity.operation_fee) }}</strong></span>
+              <span class="metric-chip">浮动上限 <strong>{{ money(settings.activity.uplift_limit) }}</strong></span>
+            </template>
           </template>
         </div>
       </div>
@@ -117,6 +130,36 @@ onMounted(() => { if (props.regionCode) void load() })
             <h3>头程费用参数</h3>
             <dl class="rule-values rule-values--headcost">
               <div v-for="([type, value]) in orderHeadcosts" :key="type"><dt>{{ type }}</dt><dd>{{ money(value) }}</dd></div>
+            </dl>
+          </div>
+        </div>
+      </template>
+
+      <template v-else-if="settings && isInventoryCost">
+        <div class="rule-formula">
+          <div class="formula-title">
+            <el-icon><InfoFilled /></el-icon>
+            <span>SKU成本活动价公式</span>
+          </div>
+          <strong>SKU成本价 ×（1 + 利润率）</strong>
+          <small>德国、英国取「SKU基础信息表」对应成本；其他欧盟站点按德国成本加泛欧计算器“价差 RMB”计算。申报价低于最低利润价时删除整行；申报价在利润率区间内保持不变；高于最高利润价时调整到区间内。指定 SKU货号 的利润率优先于全局利润率。</small>
+        </div>
+        <div class="rule-groups rule-groups--activity">
+          <div class="rule-group">
+            <h3>利润率条件</h3>
+            <dl class="rule-values">
+              <div><dt>最低利润率</dt><dd>{{ Number(settings.activity.cost_profit_percent_min || 0).toFixed(2) }}%</dd></div>
+              <div v-if="settings.activity.cost_profit_percent_max !== null && settings.activity.cost_profit_percent_max !== undefined">
+                <dt>最高利润率</dt><dd>{{ Number(settings.activity.cost_profit_percent_max).toFixed(2) }}%</dd>
+              </div>
+            </dl>
+          </div>
+          <div class="rule-group">
+            <h3>成本来源</h3>
+            <dl class="rule-values">
+              <div><dt>德国站</dt><dd>德国海外仓成本</dd></div>
+              <div><dt>英国站</dt><dd>英国海外仓成本</dd></div>
+              <div><dt>其他欧盟站点</dt><dd>德国成本 + 泛欧价差</dd></div>
             </dl>
           </div>
         </div>

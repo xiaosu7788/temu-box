@@ -119,6 +119,7 @@ class ActivityTaskManager:
                 id_profit_rules,
                 drop_unrecognized_skcs,
                 drop_all_unrecognized,
+                cost_context=snapshot.get("activity_cost_context"),
             )
             self._update(job_id, status="completed", progress=100, message="处理完成", output_path=str(output_path), stats=stats)
         except Exception as exc:

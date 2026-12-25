@@ -913,6 +913,8 @@ DEFAULT_SETTINGS = {
         "set_prices": {"4": 42, "5": 45, "6": 48, "8": 71, "10": 75, "12": 92},
         "single_tiers": [{"min_price": 0, "profit": 0}],
         "id_profit_rules": [],
+        "cost_profit_percent_min": 30,
+        "cost_profit_percent_max": None,
         "default_skc_rules": {
             "set_keywords": ["piece", "件套", "套装"],
             "set_mappings": [],
@@ -1088,6 +1090,38 @@ def _ensure_category_schema() -> None:
                     connection.execute(text("UPDATE permission_groups SET permissions_json=:value WHERE id=:id"), {"value": json.dumps(permissions, ensure_ascii=False), "id": row_id})
         connection.execute(text("DROP TABLE categories"))
         _unset_non_anchor_business_profiles(connection)
+
+
+def _ensure_region_company_scope_schema(target_engine=None) -> None:
+    """本地旧 SQLite：区域 code 从全局唯一迁移为公司内唯一。"""
+    target = target_engine or engine
+    if target.dialect.name != "sqlite":
+        return
+    with target.begin() as connection:
+        inspector = sa_inspect(connection)
+        if not inspector.has_table("regions"):
+            return
+        indexes = inspector.get_indexes("regions") or []
+        constraints = inspector.get_unique_constraints("regions") or []
+        has_company_code_unique = any(
+            set(item.get("column_names") or []) == {"company_id", "code"}
+            for item in [*indexes, *constraints]
+        )
+        legacy_unique = next(
+            (
+                item for item in indexes
+                if item.get("name") == "ix_regions_code" and item.get("unique")
+            ),
+            None,
+        )
+        if legacy_unique:
+            connection.execute(text("DROP INDEX ix_regions_code"))
+        connection.execute(text("CREATE INDEX IF NOT EXISTS ix_regions_code ON regions (code)"))
+        if not has_company_code_unique:
+            connection.execute(text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_regions_company_code "
+                "ON regions (company_id, code)"
+            ))
 
 
 def _ensure_user_schema() -> None:
@@ -1363,6 +1397,7 @@ def init_database() -> None:
     if os.environ.get("TEMUBOX_AUTO_CREATE_TABLES", "1") != "0":
         Base.metadata.create_all(engine)
         _ensure_category_schema()
+        _ensure_region_company_scope_schema()
         _ensure_user_schema()
         _ensure_inventory_item_schema()
         _ensure_template_schema()
@@ -2528,13 +2563,22 @@ def get_company_business_profile(company_id: Optional[int] = None) -> dict:
         company = session.get(Company, cid)
         if company is None:
             raise ValueError("公司不存在")
-        if not company.business_profile:
+        profile_value = company.business_profile
+        if not profile_value:
+            from app.config import FEISHU_INVENTORY_COMPANY_CODE
+
+            if str(getattr(company, "inventory_profile", "") or "").upper() == "FEISHU" or (
+                FEISHU_INVENTORY_COMPANY_CODE
+                and str(company.code or "").lower() == FEISHU_INVENTORY_COMPANY_CODE
+            ):
+                profile_value = "no_set"
+        if not profile_value:
             raise BusinessProfileNotConfigured(f"「{company.name}」的业务处理规则尚未确定")
         try:
             raw_set_types = json.loads(company.business_set_types or "[]")
         except (TypeError, json.JSONDecodeError):
             raw_set_types = []
-        profile, set_types = normalize_business_profile(company.business_profile, raw_set_types)
+        profile, set_types = normalize_business_profile(profile_value, raw_set_types)
         order_types, set_keys = resolve_tiers(profile, set_types)
         return {"company_id": cid, "profile": profile, "profile_label": BUSINESS_PROFILES[profile]["label"], "set_types": set_types, "order_types": order_types, "set_keys": set_keys}
 

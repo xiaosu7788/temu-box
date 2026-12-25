@@ -6,13 +6,16 @@
  * 这样参数改动、算法修正都只有一处，也方便写单测。
  */
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { ArrowDown, CopyDocument, InfoFilled, Refresh, Search } from '@element-plus/icons-vue'
-import { calcEuPricing } from '../../api'
+import { ArrowDown, CopyDocument, InfoFilled, Loading, Refresh, Search } from '@element-plus/icons-vue'
+import { calcEuPricing, querySkus } from '../../api'
 import type { EuPricingResult } from '../../api'
-import { notifyError, notifySuccess } from '../../feedback'
+import { notifyError, notifySuccess, notifyWarning } from '../../feedback'
 
+const skuCode = ref('')
+const germanCost = ref<number | null | undefined>()
 const weight = ref<number>(4)
 const germanPrice = ref<number | undefined>()
+const skuLookingUp = ref(false)
 const copyColor = ref('black')
 const pricePasteDialogVisible = ref(false)
 const pricePasteText = ref('')
@@ -29,6 +32,14 @@ const manualCountryPrices = reactive<Record<string, number>>({})
 const loading = ref(false)
 const result = ref<EuPricingResult | null>(null)
 let timer: ReturnType<typeof setTimeout> | null = null
+let skuLookupTimer: ReturnType<typeof setTimeout> | null = null
+let skuLookupRequestId = 0
+
+const GERMANY_COST_FIELD = '成本核算-德国-海外仓履约（自动）'
+const INNER_WEIGHT_FIELD = '内箱规格-重量KG'
+const OUTER_WEIGHT_FIELD = '外箱重量KG'
+const PACK_QUANTITY_FIELD = '装箱数量*'
+const GERMANY_PRICE_DIVISOR = 0.7 * 0.7
 
 /** 展示顺序按运营要求固定；各国价差从同档位读取，所以同档国家自动同价。 */
 const COUNTRY_PRICE_ROWS = [
@@ -136,9 +147,103 @@ function syncCountryPrices() {
       autoCountryPrices[country] = undefined
       continue
     }
-    // 德国站价格按 RMB 输入；加对应国家的半托定价差（RMB），售价保留 2 位小数。
+    // 德国站申报价按 RMB 输入；加对应国家的半托定价差（RMB），售价保留 2 位小数。
     autoCountryPrices[country] = Math.round((base + row.half_rmb) * 100) / 100
   }
+}
+
+function syncGermanPriceFromCost() {
+  if (germanCost.value === undefined || germanCost.value === null) return
+  const cost = Number(germanCost.value)
+  if (!Number.isFinite(cost) || cost < 0) return
+  germanPrice.value = Math.round((cost / GERMANY_PRICE_DIVISOR) * 100) / 100
+}
+
+function fieldNumber(fields: Record<string, string> | undefined, field: string): number | null {
+  const raw = fields?.[field]
+  if (raw === undefined || raw === null) return null
+  const normalized = String(raw).replace(/[,，\s]/g, '')
+  if (!normalized) return null
+  const value = Number(normalized)
+  return Number.isFinite(value) ? value : null
+}
+
+function parseGermanCost(item: { fields?: Record<string, string> }): number | null {
+  const cost = fieldNumber(item.fields, GERMANY_COST_FIELD)
+  return cost !== null && cost > 0 ? cost : null
+}
+
+function parseProductWeight(item: { fields?: Record<string, string> }): number | null {
+  const innerWeight = fieldNumber(item.fields, INNER_WEIGHT_FIELD)
+  if (innerWeight !== null && innerWeight > 0) return innerWeight
+  const outerWeight = fieldNumber(item.fields, OUTER_WEIGHT_FIELD)
+  const packQuantity = fieldNumber(item.fields, PACK_QUANTITY_FIELD)
+  if (outerWeight !== null && outerWeight > 0 && packQuantity !== null && packQuantity > 0) {
+    return outerWeight / packQuantity
+  }
+  return null
+}
+
+async function lookupSku(raw: string, requestId: number) {
+  try {
+    const response = await querySkus([raw])
+    if (requestId !== skuLookupRequestId) return
+    const item = response.items.find((row) => row.sku.toUpperCase() === raw.toUpperCase())
+    if (!item?.found) {
+      notifyWarning('未找到该 SKU')
+      return
+    }
+    const missing: string[] = []
+    const cost = parseGermanCost(item)
+    if (cost !== null) {
+      germanCost.value = Math.round(cost * 100) / 100
+      syncGermanPriceFromCost()
+    } else {
+      missing.push('德国站成本')
+    }
+    const productWeight = parseProductWeight(item)
+    if (productWeight !== null) {
+      weight.value = Math.round(productWeight * 100) / 100
+    } else {
+      missing.push('重量')
+    }
+    if (missing.length) notifyWarning(`该 SKU 暂无${missing.join('、')}`)
+  } catch (error) {
+    if (requestId === skuLookupRequestId) notifyError(error)
+  } finally {
+    if (requestId === skuLookupRequestId) skuLookingUp.value = false
+  }
+}
+
+function scheduleSkuLookup(delay = 350) {
+  if (skuLookupTimer) {
+    clearTimeout(skuLookupTimer)
+    skuLookupTimer = null
+  }
+  const raw = skuCode.value.trim()
+  const requestId = ++skuLookupRequestId
+  if (!raw) {
+    skuLookingUp.value = false
+    return
+  }
+  skuLookingUp.value = true
+  if (delay <= 0) {
+    void lookupSku(raw, requestId)
+    return
+  }
+  skuLookupTimer = setTimeout(() => {
+    skuLookupTimer = null
+    void lookupSku(raw, requestId)
+  }, delay)
+}
+
+function lookupSkuNow() {
+  if (!skuCode.value.trim()) return
+  scheduleSkuLookup(0)
+}
+
+function flushPendingSkuLookup() {
+  if (skuLookupTimer) lookupSkuNow()
 }
 
 function setCountryPrice(country: string, value: number | undefined) {
@@ -154,7 +259,7 @@ function resetCountryPrice(country: string) {
 }
 
 const PRICE_COPY_COLUMNS = [
-  { header: '德国站价格', country: '德国' },
+  { header: '德国站申报价', country: '德国' },
   { header: '法国站价格', country: '法国' },
   { header: '意大利站价格', country: '意大利' },
   { header: '西班牙站价格', country: '西班牙' },
@@ -192,7 +297,7 @@ function normalizePriceHeader(value: string) {
 
 function countryForPriceHeader(header: string) {
   const normalized = normalizePriceHeader(header)
-  const bare = normalized.replace(/站?价格$/, '')
+  const bare = normalized.replace(/站?(?:申报价|价格)$/, '')
   const country = bare === '捷克' ? '捷克共和国' : bare
   return PRICE_COPY_COLUMNS.find((column) => column.country === country)?.country ?? ''
 }
@@ -318,9 +423,12 @@ function handlePriceQuickCommand(command: string) {
 }
 
 watch([germanPrice, result], syncCountryPrices, { flush: 'post' })
+watch(germanCost, syncGermanPriceFromCost, { flush: 'post' })
+watch(skuCode, () => scheduleSkuLookup())
 onBeforeUnmount(() => {
   if (countrySearchTimer) clearTimeout(countrySearchTimer)
   if (timer) clearTimeout(timer)
+  if (skuLookupTimer) clearTimeout(skuLookupTimer)
 })
 
 const COLOR_LABEL: Record<string, string> = {
@@ -365,27 +473,56 @@ onMounted(load)
 <template>
   <div class="eu-pricing">
     <div class="eu-input">
-      <label for="eu-weight">实重（KG）</label>
-      <el-input-number
-        id="eu-weight"
-        v-model="weight"
-        :min="0.1"
-        :max="1000"
-        :step="0.5"
-        :precision="2"
-        controls-position="right"
-      />
-      <label for="eu-german-price">德国站价格（RMB）</label>
-      <el-input-number
-        id="eu-german-price"
-        v-model="germanPrice"
-        :min="0"
-        :max="1000000"
-        :step="0.5"
-        :precision="2"
-        controls-position="right"
-        placeholder="输入德国站售价（RMB）"
-      />
+      <div class="eu-field eu-field--sku">
+        <label for="eu-sku">SKU货号</label>
+        <el-input
+          id="eu-sku"
+          v-model="skuCode"
+          clearable
+          @keyup.enter="lookupSkuNow"
+          @blur="flushPendingSkuLookup"
+        >
+          <template v-if="skuLookingUp" #suffix>
+            <el-icon class="is-loading"><Loading /></el-icon>
+          </template>
+        </el-input>
+      </div>
+      <div class="eu-field">
+        <label for="eu-german-cost">德国站成本（RMB）</label>
+        <el-input-number
+          id="eu-german-cost"
+          v-model="germanCost"
+          :min="0"
+          :max="1000000"
+          :step="0.5"
+          :precision="2"
+          controls-position="right"
+        />
+      </div>
+      <div class="eu-field">
+        <label for="eu-weight">实重（KG）</label>
+        <el-input-number
+          id="eu-weight"
+          v-model="weight"
+          :min="0.01"
+          :max="1000"
+          :step="0.5"
+          :precision="2"
+          controls-position="right"
+        />
+      </div>
+      <div class="eu-field">
+        <label for="eu-german-price">德国站申报价（RMB）</label>
+        <el-input-number
+          id="eu-german-price"
+          v-model="germanPrice"
+          :min="0"
+          :max="1000000"
+          :step="0.5"
+          :precision="2"
+          controls-position="right"
+        />
+      </div>
       <el-tooltip content="按实重计算，不与体积重取大；续重按整公斤向上取整。" placement="top">
         <el-icon class="eu-weight-help"><InfoFilled /></el-icon>
       </el-tooltip>
@@ -576,7 +713,11 @@ onMounted(load)
 <style scoped>
 .eu-pricing { display: flex; flex-direction: column; gap: 16px; }
 
-.eu-input { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.eu-input { display: flex; align-items: center; gap: 12px 14px; flex-wrap: wrap; }
+.eu-field { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 0 0 auto; }
+.eu-field label { white-space: nowrap; }
+.eu-field .el-input-number { width: 150px; }
+.eu-field--sku .el-input { width: 170px; }
 .eu-input label { font-size: 13px; color: var(--text-regular); font-weight: 600; }
 .eu-input__hint { font-size: 12px; color: var(--text-muted); }
 

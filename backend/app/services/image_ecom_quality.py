@@ -171,23 +171,47 @@ def _pixel_visual_metrics(
             border.append(pixels[y * width + width - 1 - x])
     if not border:
         return {}, []
-    background = (
-        _median_channel([pixel[0] for pixel in border]),
-        _median_channel([pixel[1] for pixel in border]),
-        _median_channel([pixel[2] for pixel in border]),
-    )
-    uniform_ratio = sum(
-        1 for pixel in border if _color_distance_sq(pixel, background) <= 34 ** 2
-    ) / len(border)
+    buckets: dict[tuple[int, int, int], list[tuple[int, int, int]]] = {}
+    for pixel in border:
+        key = (pixel[0] // 48, pixel[1] // 48, pixel[2] // 48)
+        buckets.setdefault(key, []).append(pixel)
+    ranked_buckets = sorted(buckets.values(), key=len, reverse=True)
+    background_centers: list[tuple[int, int, int]] = []
+    covered_border = 0
+    for pixels_in_bucket in ranked_buckets[:5]:
+        center = (
+            _median_channel([pixel[0] for pixel in pixels_in_bucket]),
+            _median_channel([pixel[1] for pixel in pixels_in_bucket]),
+            _median_channel([pixel[2] for pixel in pixels_in_bucket]),
+        )
+        if background_centers and any(
+            _color_distance_sq(center, existing) > 72 ** 2
+            for existing in background_centers
+        ):
+            continue
+        trial_centers = [*background_centers, center]
+        trial_coverage = sum(
+            1
+            for pixel in border
+            if any(_color_distance_sq(pixel, option) <= 42 ** 2 for option in trial_centers)
+        )
+        if trial_coverage >= covered_border:
+            background_centers = trial_centers
+            covered_border = trial_coverage
+        if covered_border / len(border) >= 0.84:
+            break
+    uniform_ratio = covered_border / len(border)
     metrics = {
         "pixel_background_uniform_pct": round(uniform_ratio * 100),
     }
-    # 复杂场景无法靠全局底色稳定区分主体和背景，交给视觉模型判断。
-    if uniform_ratio < 0.64:
+    # 只对边缘颜色集中、近似纯色或平滑渐变的背景做像素测量，复杂场景交给视觉模型。
+    if uniform_ratio < 0.62:
         return metrics, []
 
     raw_mask = [
-        255 if _color_distance_sq(pixel, background) > 42 ** 2 else 0
+        0
+        if any(_color_distance_sq(pixel, center) <= 42 ** 2 for center in background_centers)
+        else 255
         for pixel in pixels
     ]
     mask_image = Image.new("L", (width, height))
@@ -233,6 +257,10 @@ def _pixel_visual_metrics(
             "area": area,
             "width": max_x - min_x + 1,
             "height": max_y - min_y + 1,
+            "x1": min_x,
+            "y1": min_y,
+            "x2": max_x,
+            "y2": max_y,
         })
 
     minimum_area = max(4, int(width * height * 0.0018))
@@ -251,6 +279,13 @@ def _pixel_visual_metrics(
                 item["height"] / max(1, item["width"]) > 7
                 and item["width"] < width * 0.08
             )
+            or (
+                item["area"] / max(1, item["width"] * item["height"]) < 0.16
+                and (
+                    item["width"] >= width * 0.8
+                    or item["height"] >= height * 0.8
+                )
+            )
         )
     ]
     if non_text:
@@ -262,6 +297,20 @@ def _pixel_visual_metrics(
         metrics["pixel_subject_ratio_pct"] = max(
             0,
             min(100, round(sum(item["area"] for item in subject_components) / (width * height) * 100)),
+        )
+        metrics["pixel_subject_component_count"] = len(subject_components)
+        left = min(item["x1"] for item in subject_components)
+        top = min(item["y1"] for item in subject_components)
+        right = max(item["x2"] for item in subject_components)
+        bottom = max(item["y2"] for item in subject_components)
+        metrics["pixel_subject_center_offset_x_pct"] = round(
+            (((left + right) / 2) - width / 2) / max(1, width) * 100
+        )
+        metrics["pixel_subject_center_offset_y_pct"] = round(
+            (((top + bottom) / 2) - height / 2) / max(1, height) * 100
+        )
+        metrics["pixel_subject_touches_edge"] = int(
+            left <= 1 or top <= 1 or right >= width - 2 or bottom >= height - 2
         )
 
     issues: list[dict] = []
@@ -420,6 +469,32 @@ def _local_asset_report(
                     f"像素检测有效留白约 {int(observed_whitespace)}%，"
                     f"低于本槽位目标 {int(target_whitespace)}%"
                 ),
+            })
+        target_subject = visual_plan.get("subject_ratio_pct")
+        observed_subject = metrics.get("pixel_subject_ratio_pct")
+        if (
+            isinstance(target_subject, (int, float))
+            and isinstance(observed_subject, (int, float))
+            and abs(int(observed_subject) - int(target_subject)) > 14
+            and not any(item.get("code") == "COMPOSITION_SUBJECT_RATIO" for item in issues)
+        ):
+            issues.append({
+                "code": "COMPOSITION_SUBJECT_RATIO",
+                "severity": "warning",
+                "message": (
+                    f"像素检测主体占比约 {int(observed_subject)}%，"
+                    f"偏离本槽位目标 {int(target_subject)}%"
+                ),
+            })
+        if (
+            metrics.get("pixel_subject_touches_edge")
+            and str(visual_plan.get("framing") or "") in {"full", "mid"}
+            and not any(item.get("code") == "SUBJECT_CLIPPED" for item in issues)
+        ):
+            issues.append({
+                "code": "SUBJECT_CLIPPED",
+                "severity": "warning",
+                "message": "主体触及画面边缘，可能被裁切",
             })
 
     score = 100
@@ -633,8 +708,8 @@ def _vision_asset_report(
             "8. 存在 structure_spec 时，必须逐项检查 required_elements、information_elements 和 quality_rubric；"
             "缺少必需视觉元素或只完成任务名称而结构不符时报告 TEMPLATE_STRUCTURE_MISMATCH。"
             "issues.code 使用明确且稳定的代码：TEMPLATE_STRUCTURE_MISMATCH、CAMERA_ANGLE_MISMATCH、"
-            "COMPOSITION_SUBJECT_RATIO、COMPOSITION_WHITESPACE_LOW、TEXT_COPY_MISMATCH、TEXT_UNREADABLE、"
-            "FORBIDDEN_CTA、INVENTED_CLAIM、STYLE_LOCK_DRIFT、RESERVED_ZONE_OCCUPIED。"
+            "COMPOSITION_SUBJECT_RATIO、COMPOSITION_WHITESPACE_LOW、SUBJECT_CLIPPED、TEXT_COPY_MISMATCH、"
+            "TEXT_UNREADABLE、FORBIDDEN_CTA、INVENTED_CLAIM、STYLE_LOCK_DRIFT、RESERVED_ZONE_OCCUPIED。"
             "任何模板用途、禁用 CTA、虚构信息、语言错误、预留区被占或严重构图偏离都报告为 error，轻微偏差报告为 warning。"
             f"本次生成要求：{json.dumps(expected, ensure_ascii=False)}"
         ),

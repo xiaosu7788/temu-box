@@ -25,6 +25,8 @@ LogFn = Optional[Callable[[str], None]]
 WorkbookInput = Union[str, Path, bytes, bytearray]
 
 CODE_RE = re.compile(r"MB131-[A-Za-z0-9]+")
+FEISHU_GERMANY_COST_FIELD = "成本核算-德国-海外仓履约（自动）"
+FEISHU_UK_COST_FIELD = "成本核算-英国-海外仓履约（自动）"
 # 后台「添加库存」手工录入的项：只存在于数据库，Excel 里永远没有。
 # 上传新表时不能把它们当成「已删除」，否则每次传表都会清掉手工维护的数据。
 MANUAL_SOURCE_SHEET = "手动维护"
@@ -747,6 +749,13 @@ def filter_catalog_items(
     price_max: Optional[float] = None,
     row_min: Optional[int] = None,
     row_max: Optional[int] = None,
+    supplier: str = "",
+    ship_from: str = "",
+    product_status: str = "",
+    germany_cost_min: Optional[float] = None,
+    germany_cost_max: Optional[float] = None,
+    uk_cost_min: Optional[float] = None,
+    uk_cost_max: Optional[float] = None,
 ) -> list:
     """多条件筛选库存明细。
 
@@ -754,10 +763,42 @@ def filter_catalog_items(
     - query：一个输入框同时匹配 SKU 与类型，命中其一即算匹配
     - set_type / source_sheet：大小写不敏感的包含匹配
     - 价格与行号：区间匹配，缺值记录在启用该区间时被排除
+    - supplier / ship_from / product_status / 成本区间：飞书库存字段筛选
     """
     keyword = (query or "").strip().upper()
     type_keyword = (set_type or "").strip().upper()
     sheet_keyword = (source_sheet or "").strip().upper()
+    supplier_keyword = (supplier or "").strip().casefold()
+    ship_from_keyword = (ship_from or "").strip().casefold()
+    status_keyword = (product_status or "").strip().casefold()
+
+    def item_field_text(item: dict, key: str, field_name: str) -> str:
+        value = item.get(key)
+        if value in (None, ""):
+            fields = item.get("fields")
+            if isinstance(fields, dict):
+                value = fields.get(field_name)
+        return str(value or "").strip()
+
+    def in_range(value: Optional[float], low: Optional[float], high: Optional[float]) -> bool:
+        if low is None and high is None:
+            return True
+        if value is None:
+            return False
+        if low is not None and value < low:
+            return False
+        if high is not None and value > high:
+            return False
+        return True
+
+    def item_field_number(item: dict, field_name: str) -> Optional[float]:
+        fields = item.get("fields")
+        if not isinstance(fields, dict):
+            return None
+        raw = fields.get(field_name)
+        if raw in (None, ""):
+            return None
+        return to_float(str(raw).replace(",", "").strip())
 
     def matches(sku: str, item: dict) -> bool:
         item_type = str(item.get("set_type") or "")
@@ -790,22 +831,54 @@ def filter_catalog_items(
             return False
         if sheet_keyword and sheet_keyword not in str(item.get("source_sheet") or "").upper():
             return False
-        if price_min is not None or price_max is not None:
-            price = item.get("price")
-            if price is None:
-                return False
-            if price_min is not None and price < price_min:
-                return False
-            if price_max is not None and price > price_max:
-                return False
-        if row_min is not None or row_max is not None:
-            row = item.get("source_row")
-            if row is None:
-                return False
-            if row_min is not None and row < row_min:
-                return False
-            if row_max is not None and row > row_max:
-                return False
+        if supplier_keyword and item_field_text(item, "supplier", "供应商").casefold() != supplier_keyword:
+            return False
+        if ship_from_keyword and item_field_text(item, "ship_from", "发货地").casefold() != ship_from_keyword:
+            return False
+        if status_keyword and item_field_text(item, "product_status", "产品状态").casefold() != status_keyword:
+            return False
+        if not in_range(to_float(item.get("price")), price_min, price_max):
+            return False
+        if not in_range(to_float(item.get("source_row")), row_min, row_max):
+            return False
+        if not in_range(item_field_number(item, FEISHU_GERMANY_COST_FIELD), germany_cost_min, germany_cost_max):
+            return False
+        if not in_range(item_field_number(item, FEISHU_UK_COST_FIELD), uk_cost_min, uk_cost_max):
+            return False
         return True
 
     return [item for sku, item in sorted(catalog.items()) if matches(sku, item)]
+
+
+def build_inventory_filter_options(catalog: Dict[str, dict]) -> dict:
+    """返回当前库存里可选的供应商、发货地、产品状态和工作表。"""
+    def distinct_from_items(getter, limit: int) -> list[str]:
+        counts: Dict[str, int] = {}
+        for item in catalog.values():
+            raw_values = getter(item)
+            if not isinstance(raw_values, (list, tuple, set)):
+                raw_values = (raw_values,)
+            for raw in raw_values:
+                text = str(raw or "").strip()
+                if text:
+                    counts[text] = counts.get(text, 0) + 1
+        ordered = sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))
+        return [value for value, _ in ordered[:limit]]
+
+    def field_value(item: dict, key: str, field_name: str) -> str:
+        value = item.get(key)
+        if value in (None, ""):
+            fields = item.get("fields")
+            if isinstance(fields, dict):
+                value = fields.get(field_name)
+        return str(value or "").strip()
+
+    return {
+        "suppliers": distinct_from_items(lambda item: field_value(item, "supplier", "供应商"), 2000),
+        "ship_from": distinct_from_items(lambda item: field_value(item, "ship_from", "发货地"), 1000),
+        "product_statuses": distinct_from_items(
+            lambda item: field_value(item, "product_status", "产品状态"),
+            200,
+        ),
+        "source_sheets": distinct_from_items(lambda item: item.get("source_sheet"), 500),
+    }

@@ -108,6 +108,11 @@ export interface BulkActivityStats {
   removed_rows: number
   skipped_rows: number
   remaining_data_rows: number
+  pricing_mode?: ActivityPricingMode
+  cost_profit_percent_min?: number
+  cost_profit_percent_max?: number
+  removed_low_price_rows?: number
+  removed_missing_cost_rows?: number
   uplift_limit?: number
   custom_skc_rules?: boolean
   id_profit_rule_matches?: number
@@ -149,21 +154,30 @@ export interface ActivityIdProfitRule {
   profit: number
 }
 
-export type ActivitySkuPreviewAction = '上浮' | '不变' | '将被删除' | '无法识别'
+export type ActivitySkuPreviewAction = '上浮' | '调整' | '不变' | '将被删除' | '无法识别'
+
+export type ActivityPricingMode = 'standard' | 'inventory_cost'
 
 export interface ActivitySkuPreviewItem {
   row: number
   skc: string
+  lookup_sku?: string | null
+  country?: string | null
   result: '单品' | '套装' | '无法识别'
   value: number | null
+  cost_price?: number | null
   base_price: number | null
   reference_price: number | null
   final_price_low: number | null
   final_price_high: number | null
   action: ActivitySkuPreviewAction
+  reason?: string | null
   profit_adjustment: number
+  profit_percent_min?: number | null
+  profit_percent_max?: number | null
   matched_id_type: ActivityIdType | null
   matched_id: string | null
+  matched_profit_percent?: number | null
   spu_id?: string | null
   skc_id?: string | null
   sku_id?: string | null
@@ -189,11 +203,16 @@ export interface ActivitySkuPreview {
   unrecognized_skcs_truncated?: boolean
   id_profit_rule_matches: number
   uplift_limit: number
+  pricing_mode?: ActivityPricingMode
+  cost_profit_percent_min?: number | null
+  cost_profit_percent_max?: number | null
   page: number
   page_size: number
   total_items: number
   total_pages: number
   result_filter: '单品' | '套装' | '无法识别' | null
+  site_filter?: string | null
+  site_options?: string[]
   items: ActivitySkuPreviewItem[]
 }
 
@@ -1026,6 +1045,9 @@ export interface AppSettings {
     set_prices: Record<string, number>
     single_tiers: Array<{ min_price: number; profit: number }>
     id_profit_rules: ActivityIdProfitRule[]
+    cost_profit_percent_min: number
+    cost_profit_percent_max: number | null
+    pricing_mode?: ActivityPricingMode
     default_skc_rules: ActivitySkuRules
   }
 }
