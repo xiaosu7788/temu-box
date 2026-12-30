@@ -12,7 +12,7 @@ const query = ref('')
 const items = ref<HalfHeadcostItem[]>([])
 const total = ref(0)
 const page = ref(1)
-const pageSize = 30
+const pageSize = 10
 const loading = ref(false)
 const uploading = ref(false)
 
@@ -155,17 +155,8 @@ defineExpose({ reload })
   </div>
 
   <section class="section-band admin-half-headcost-panel">
-    <div class="section-heading">
-      <div class="subpage-title">
-        <div>
-          <h2>头程减半名单</h2>
-          <p>共 {{ total }} 个 SKU，支持导入合并、单条添加与编辑</p>
-        </div>
-      </div>
-    </div>
-
     <div class="inventory-table-scroll">
-      <el-table v-loading="loading" :data="items" stripe>
+      <el-table v-loading="loading" :data="items" stripe scrollbar-always-on>
         <el-table-column prop="sku" label="SKU" min-width="180" />
         <el-table-column prop="set_type" label="类型" width="130" />
         <el-table-column label="操作" width="150" fixed="right">

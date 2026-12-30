@@ -130,32 +130,31 @@ onMounted(load)
 </script>
 
 <template>
-  <section class="section-band">
-    <div class="section-heading">
-      <div><h2>处理记录</h2><p>共 {{ historyItems.length }} 个任务</p></div>
+  <section class="section-band task-history-page">
+    <div class="section-heading section-heading--actions-only">
       <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
     </div>
 
     <div class="admin-stat-grid history-stat-grid">
-      <button type="button" class="admin-stat-card" :class="{ active: quickFilter === 'all' }" @click="applyQuick('all')">
+      <button type="button" class="admin-stat-card" :class="{ active: quickFilter === 'all' }" :aria-pressed="quickFilter === 'all'" @click="applyQuick('all')">
         <span class="admin-stat-card__icon is-blue"><el-icon><Document /></el-icon></span>
         <span class="admin-stat-card__body"><strong class="admin-stat-card__value">{{ historyStats.total }}</strong><span class="admin-stat-card__label">全部任务</span></span>
       </button>
-      <button type="button" class="admin-stat-card" :class="{ active: quickFilter === 'active' }" @click="applyQuick('active')">
+      <button type="button" class="admin-stat-card" :class="{ active: quickFilter === 'active' }" :aria-pressed="quickFilter === 'active'" @click="applyQuick('active')">
         <span class="admin-stat-card__icon is-orange"><el-icon><Clock /></el-icon></span>
         <span class="admin-stat-card__body"><strong class="admin-stat-card__value">{{ historyStats.active }}</strong><span class="admin-stat-card__label">进行中</span></span>
       </button>
-      <button type="button" class="admin-stat-card" :class="{ active: quickFilter === 'completed' }" @click="applyQuick('completed')">
+      <button type="button" class="admin-stat-card" :class="{ active: quickFilter === 'completed' }" :aria-pressed="quickFilter === 'completed'" @click="applyQuick('completed')">
         <span class="admin-stat-card__icon is-green"><el-icon><CircleCheck /></el-icon></span>
         <span class="admin-stat-card__body"><strong class="admin-stat-card__value">{{ historyStats.completed }}</strong><span class="admin-stat-card__label">已完成</span></span>
       </button>
-      <button type="button" class="admin-stat-card" :class="{ active: quickFilter === 'failed' }" @click="applyQuick('failed')">
+      <button type="button" class="admin-stat-card" :class="{ active: quickFilter === 'failed' }" :aria-pressed="quickFilter === 'failed'" @click="applyQuick('failed')">
         <span class="admin-stat-card__icon is-red"><el-icon><CircleClose /></el-icon></span>
         <span class="admin-stat-card__body"><strong class="admin-stat-card__value">{{ historyStats.failed }}</strong><span class="admin-stat-card__label">失败</span></span>
       </button>
     </div>
 
-    <el-table v-loading="loading" :data="shownItems" stripe>
+    <el-table v-loading="loading" :data="shownItems" row-key="id" stripe scrollbar-always-on>
       <el-table-column label="创建时间" width="120">
         <template #default="scope"><span class="mono">{{ formatTime(scope.row.createdAt) }}</span></template>
       </el-table-column>
@@ -164,8 +163,8 @@ onMounted(load)
       </el-table-column>
       <el-table-column label="任务内容" min-width="260">
         <template #default="scope">
-          <div style="font-weight: 500;">{{ scope.row.title }}</div>
-          <div style="margin-top: 3px;">
+          <div class="history-task-title" :title="scope.row.title">{{ scope.row.title }}</div>
+          <div class="history-task-id">
             <CopyableText :text="scope.row.id" tooltip="点击复制任务ID" />
           </div>
         </template>
@@ -186,9 +185,46 @@ onMounted(load)
           <span v-else class="table-muted">处理中</span>
         </template>
       </el-table-column>
+      <template #empty>
+        <el-empty :image-size="68" :description="quickFilter === 'all' ? '暂无任务记录' : '当前筛选下没有任务'">
+          <el-button v-if="quickFilter === 'all'" type="primary" @click="$router.push('/orders')">创建订单计算</el-button>
+          <el-button v-else @click="quickFilter = 'all'">查看全部</el-button>
+        </el-empty>
+      </template>
     </el-table>
-    <el-empty v-if="!loading && !shownItems.length" description="暂无任务记录">
-      <el-button type="primary" @click="$router.push('/orders')">前往创建订单计算</el-button>
-    </el-empty>
   </section>
 </template>
+
+<style scoped>
+.task-history-page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.task-history-page .section-heading {
+  margin-bottom: 0;
+}
+
+.history-stat-grid {
+  margin-bottom: 0;
+}
+
+.history-task-title {
+  overflow: hidden;
+  color: var(--tb-color-text-strong, #101828);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.history-task-id {
+  margin-top: 4px;
+}
+
+@media (max-width: 720px) {
+  .task-history-page {
+    gap: 12px;
+  }
+}
+</style>

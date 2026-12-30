@@ -228,6 +228,13 @@ function applyQuickFilter(key: 'all' | 'pending' | 'store') {
   permFilter.value = key === 'store' ? 'store' : 'all'
 }
 
+function resetFilters() {
+  keyword.value = ''
+  statusFilter.value = 'all'
+  companyFilter.value = 'all'
+  permFilter.value = 'all'
+}
+
 const activeQuickFilter = computed(() => {
   if (statusFilter.value === 'pending' && permFilter.value === 'all') return 'pending'
   if (statusFilter.value === 'all' && permFilter.value === 'store') return 'store'
@@ -502,7 +509,7 @@ onMounted(() => {
 
 <template>
   <section class="section-band admin-subpage admin-users-page">
-    <AdminPageHeader title="用户管理" description="审核账号与配置功能权限——权限点「权限」单独设置，和账号资料分开">
+    <AdminPageHeader>
       <template #actions>
         <div class="user-toolbar">
         <el-tag v-if="selectedIds.length" type="primary" effect="plain">已选 {{ selectedIds.length }} 人</el-tag>
@@ -527,21 +534,21 @@ onMounted(() => {
 
     <!-- 指标卡：先回答「用户群里现在有几件事要处理」，点卡片即筛选 -->
     <div class="admin-stat-grid">
-      <button type="button" class="admin-stat-card" :class="{ active: activeQuickFilter === 'all' }" @click="applyQuickFilter('all')">
+      <button type="button" class="admin-stat-card" :class="{ active: activeQuickFilter === 'all' }" :aria-pressed="activeQuickFilter === 'all'" @click="applyQuickFilter('all')">
         <span class="admin-stat-card__icon is-blue"><el-icon><UserIcon /></el-icon></span>
         <span class="admin-stat-card__body">
           <strong class="admin-stat-card__value">{{ stats.total }}</strong>
           <span class="admin-stat-card__label">全部用户</span>
         </span>
       </button>
-      <button type="button" class="admin-stat-card" :class="{ active: activeQuickFilter === 'pending' }" @click="applyQuickFilter('pending')">
+      <button type="button" class="admin-stat-card" :class="{ active: activeQuickFilter === 'pending' }" :aria-pressed="activeQuickFilter === 'pending'" @click="applyQuickFilter('pending')">
         <span class="admin-stat-card__icon is-orange"><el-icon><WarningFilled /></el-icon></span>
         <span class="admin-stat-card__body">
           <strong class="admin-stat-card__value">{{ stats.pending }}</strong>
           <span class="admin-stat-card__label">待审核</span>
         </span>
       </button>
-      <button type="button" class="admin-stat-card" :class="{ active: activeQuickFilter === 'store' }" @click="applyQuickFilter('store')">
+      <button type="button" class="admin-stat-card" :class="{ active: activeQuickFilter === 'store' }" :aria-pressed="activeQuickFilter === 'store'" @click="applyQuickFilter('store')">
         <span class="admin-stat-card__icon is-green"><el-icon><Shop /></el-icon></span>
         <span class="admin-stat-card__body">
           <strong class="admin-stat-card__value">{{ stats.store }}</strong>
@@ -583,6 +590,7 @@ onMounted(() => {
       :data="filteredUsers"
       row-key="id"
       stripe
+      scrollbar-always-on
       @selection-change="onSelectionChange"
     >
       <el-table-column type="selection" width="48" :selectable="canSelect" />
@@ -666,8 +674,12 @@ onMounted(() => {
           </div>
         </template>
       </el-table-column>
+      <template #empty>
+        <el-empty :image-size="68" :description="users.length ? '没有匹配的用户' : '暂无用户'">
+          <el-button v-if="users.length" @click="resetFilters">清除筛选</el-button>
+        </el-empty>
+      </template>
     </el-table>
-    <el-empty v-if="!loading && !users.length" description="暂无用户" />
 
     <!-- 权限面板：单个 / 批量共用 -->
     <PermissionEditor
@@ -793,7 +805,7 @@ onMounted(() => {
 <style scoped>
 .approve-group-summary { margin: 6px 0 0; color: var(--text-muted); font-size: 12px; line-height: 1.5; }
 .company-cell {
-  color: var(--text-regular);
+  color: var(--tb-color-text, var(--text-regular));
   font-size: 13px;
 }
 
@@ -830,8 +842,8 @@ onMounted(() => {
   display: grid;
   place-items: center;
   flex: 0 0 32px;
-  color: var(--primary);
-  background: #eff4ff;
+  color: var(--tb-color-primary, #2563eb);
+  background: var(--tb-color-primary-soft, #eef4ff);
   border-radius: 50%;
   font-size: 13px;
   font-weight: 600;
@@ -839,7 +851,7 @@ onMounted(() => {
 
 .user-avatar.is-admin {
   color: #b54708;
-  background: #fff6e8;
+  background: var(--tb-color-warning-soft, #fbf1e6);
 }
 
 .user-cell-copy {
@@ -851,13 +863,13 @@ onMounted(() => {
 
 .user-cell strong {
   font-size: 13px;
-  color: var(--text-strong);
+  color: var(--tb-color-text-strong, #101828);
   font-weight: 600;
 }
 
 .user-cell span {
   font-size: 12px;
-  color: var(--text-muted);
+  color: var(--tb-color-text-muted, #667085);
 }
 
 .user-note {
@@ -881,10 +893,10 @@ onMounted(() => {
 }
 
 .perm-pill {
-  padding: 1px 8px;
+  padding: 2px 8px;
   font-size: 12px;
-  color: var(--text-regular);
-  background: #f2f4f7;
+  color: var(--tb-color-text, #344054);
+  background: var(--tb-color-surface-hover, #f2f4f7);
   border-radius: 999px;
   white-space: nowrap;
 }

@@ -105,14 +105,14 @@ def _write_system_value(key: str, value: Any) -> None:
             session.add(AppSetting(company_id=SYSTEM_COMPANY_ID, key=key, value=encoded))
 
 
-def get_column_order() -> list[str]:
-    value = _load_system_value(COLUMN_ORDER_KEY, [])
+def get_column_order(key: str = COLUMN_ORDER_KEY) -> list[str]:
+    value = _load_system_value(key, [])
     if not isinstance(value, list):
         return []
     return [str(column) for column in value if str(column)]
 
 
-def save_column_order(columns: list[str]) -> list[str]:
+def save_column_order(columns: list[str], *, key: str = COLUMN_ORDER_KEY) -> list[str]:
     normalized: list[str] = []
     seen: set[str] = set()
     for column in columns:
@@ -125,12 +125,12 @@ def save_column_order(columns: list[str]) -> list[str]:
         normalized.append(name)
     if len(normalized) > 1000:
         raise FeishuSettingsError("飞书列数量不能超过 1000")
-    _write_system_value(COLUMN_ORDER_KEY, normalized)
+    _write_system_value(key, normalized)
     return normalized
 
 
-def get_column_widths() -> dict[str, int]:
-    value = _load_system_value(COLUMN_WIDTHS_KEY, {})
+def get_column_widths(key: str = COLUMN_WIDTHS_KEY) -> dict[str, int]:
+    value = _load_system_value(key, {})
     if not isinstance(value, dict):
         return {}
     widths: dict[str, int] = {}
@@ -144,7 +144,7 @@ def get_column_widths() -> dict[str, int]:
     return widths
 
 
-def save_column_widths(widths: dict[str, int]) -> dict[str, int]:
+def save_column_widths(widths: dict[str, int], *, key: str = COLUMN_WIDTHS_KEY) -> dict[str, int]:
     normalized: dict[str, int] = {}
     for column, width in widths.items():
         name = str(column).strip()
@@ -159,7 +159,7 @@ def save_column_widths(widths: dict[str, int]) -> dict[str, int]:
         normalized[name] = number
     if len(normalized) > 1000:
         raise FeishuSettingsError("飞书列宽配置不能超过 1000 列")
-    _write_system_value(COLUMN_WIDTHS_KEY, normalized)
+    _write_system_value(key, normalized)
     return normalized
 
 

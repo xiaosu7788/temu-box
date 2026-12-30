@@ -1,6 +1,6 @@
 import axios, { type InternalAxiosRequestConfig } from 'axios'
 import { activeCompanyId } from './companyState'
-import type { ActivityIdProfitRule, ActivitySkuPreview, ActivitySkuPreviewItem, ActivitySkuRules, ActivityTaskItem, AdminStoreSession, AppSettings, AuditLogPage, BulkActivityResult, CleanupResult, FeishuColumnOrderInfo, FeishuColumnWidthsPayload, FeishuSettingsInfo, FeishuSettingsPayload, HalfHeadcostItem, InventoryDiffItem, InventoryPreview, InventoryStatus, MonitoringSnapshot, ProductCategoryChildren, ProductCategoryPathInfo, ProductConstants, ProductRegions, ProductSizeSpecConfig, ProductSizeTemplate, ProductCategorySuggest, ProductBatchState, ProductCreateForm, ProductCreateResult, ProductDescribeResult, ProductMaterialImage, ProductPreviewResult, PermissionCatalog, ProductStoreEnv, ProductTemplateInfo, RegionProfile, RegionSummary, SkuResult, AdminUserStoreAccounts, AdminUserStoreBinding, StoreAccount, StoreGoodsDetail, StoreGoodsFilters, StoreGoodsLifecycle, StoreGoodsPage, StoreKefuAction, StoreKefuActionPayload, StoreKefuBatchPayload, StoreKefuBatchView, StoreKefuCard, StoreKefuMessage, StoreKefuQueryBatchResult, StoreKefuQueryResult, StoreKefuTool, StoreLoginLog, StoreSession, StoreSite, SystemSettings, SystemSettingsInfo, TaskItem, User, UpdateJobResponse, UpdateStartResponse, UpdateStatusResponse, VersionInfo, WeightHeadcostItem } from './types'
+import type { ActivityIdProfitRule, ActivitySkuPreview, ActivitySkuPreviewItem, ActivitySkuRules, ActivityTaskItem, AdminStoreSession, AppSettings, AuditLogPage, BulkActivityResult, CleanupResult, FeishuColumnOrderInfo, FeishuColumnWidthsPayload, FeishuSettingsInfo, FeishuSettingsPayload, FeishuTableRecordsResponse, FeishuTableSource, HalfHeadcostItem, InventoryDiffItem, InventoryPreview, InventoryStatus, MonitoringSnapshot, ProductCategoryChildren, ProductCategoryPathInfo, ProductConstants, ProductRegions, ProductSizeSpecConfig, ProductSizeTemplate, ProductCategorySuggest, ProductBatchState, ProductCreateForm, ProductCreateResult, ProductDescribeResult, ProductMaterialImage, ProductPreviewResult, PermissionCatalog, ProductStoreEnv, ProductTemplateInfo, RegionProfile, RegionSummary, SkuResult, AdminUserStoreAccounts, AdminUserStoreBinding, StoreAccount, StoreGoodsDetail, StoreGoodsFilters, StoreGoodsLifecycle, StoreGoodsPage, StoreKefuAction, StoreKefuActionPayload, StoreKefuBatchPayload, StoreKefuBatchView, StoreKefuCard, StoreKefuMessage, StoreKefuQueryBatchResult, StoreKefuQueryResult, StoreKefuTool, StoreLoginLog, StoreSession, StoreSite, SystemSettings, SystemSettingsInfo, TaskItem, User, UpdateJobResponse, UpdateStartResponse, UpdateStatusResponse, VersionInfo, WeightHeadcostItem } from './types'
 
 const http = axios.create({
   baseURL: '/api',
@@ -71,6 +71,8 @@ export async function getMe() {
   return data
 }
 
+export type ImageModelCategory = 'image' | 'text' | 'vision'
+
 export interface ImageChannel {
   id: string
   name: string
@@ -97,6 +99,11 @@ export interface ImageChannel {
   base_url: string
   model: string
   models: string[]
+  model_categories: Record<string, {
+    category: ImageModelCategory
+    source: 'auto' | 'manual'
+  }>
+  model_category_overrides: Record<string, ImageModelCategory>
   enabled: boolean
   priority: number
   health_status: string
@@ -442,6 +449,8 @@ export interface EcomVisualPlan {
   creative_direction?: string
   category_direction?: string
   creative_prompt?: string
+  final_prompt?: string
+  prompt_mode?: 'compiled' | 'direct'
   subject_ratio_pct?: number
   whitespace_pct?: number
   headline_pt?: number
@@ -619,7 +628,8 @@ export interface EcomQualityLearningItem {
 }
 
 export interface EcomAssistSuggestion {
-  mode: 'analyze' | 'plan'
+  mode: 'analyze' | 'plan' | 'chat'
+  reply?: string
   product: {
     name: string
     description: string
@@ -632,6 +642,11 @@ export interface EcomAssistSuggestion {
     cta: string
     price: string
     usage_steps: string
+    target_audience?: string
+    usage_scenario?: string
+    brand_restrictions?: string
+    before_state?: string
+    after_state?: string
     copy_language?: 'en' | 'zh' | 'none'
   }
   style_lock: {
@@ -656,19 +671,160 @@ export interface EcomAssistSuggestion {
   package_key?: string
   title?: string
   slots?: EcomPackageSlot[]
+  generate_slot_key?: string
   missing_info?: EcomMissingInfo[]
+  standalone?: EcomStandalonePlan | null
+  generated_results?: EcomAgentGeneratedResult[]
+  generation_attempted?: boolean
+  presentation?: EcomAgentPresentation
+  trace?: EcomAgentTrace[]
+  usage?: EcomAssistantUsage
+  duration_ms?: number
+}
+
+export interface EcomAssistantUsage {
+  prompt_tokens?: number
+  completion_tokens?: number
+  total_tokens?: number
+  cost?: number
+  cost_usd?: number
+}
+
+export interface EcomAgentTrace {
+  id?: string
+  name: string
+  status: 'done' | 'error'
+  detail: string
+  duration_ms?: number
+}
+
+export interface EcomAgentGeneratedResult {
+  kind: 'standalone' | 'slot'
+  project_id: string
+  slot_key: string
+  job_id: string
+  status: string
+  assets: ImageJobAsset[]
+  error?: string
+  title?: string
+  template_id?: string
+  template_name?: string
+  variant?: string
+  size?: string
+  quality?: string
+  output_format?: string
+  prompt?: string
+  negative_prompt?: string
+}
+
+export interface EcomAgentPresentationPlanItem {
+  slot_key: string
+  title: string
+  section?: string
+  template_id?: string
+  template_name?: string
+  variant?: string
+  size?: string
+  purpose?: string
+  status?: string
+  prompt_ready?: boolean
+  prompt?: string
+  negative_prompt?: string
+  assets?: ImageJobAsset[]
+}
+
+export interface EcomAgentPresentationResult {
+  kind: 'standalone' | 'slot'
+  slot_key: string
+  title: string
+  template_id?: string
+  template_name?: string
+  variant?: string
+  size?: string
+  status: string
+  prompt: string
+  negative_prompt?: string
+  assets: ImageJobAsset[]
+}
+
+export interface EcomAgentPresentation {
+  visual_brief: {
+    product_name: string
+    description: string
+    visual_direction: string
+    palette: string[]
+    color_temperature: string
+    lighting: string
+    background: string
+    camera: string
+  }
+  conversion_driver: string
+  conversion_driver_reason: string
+  assumptions: string[]
+  plan: EcomAgentPresentationPlanItem[]
+  results: EcomAgentPresentationResult[]
+}
+
+export interface EcomStandalonePlan {
+  prompt: string
+  negative_prompt: string
+  image_key?: string
+  size: string
+  quality: string
+  output_format: 'png' | 'jpeg' | 'webp'
+  count: number
+}
+
+export interface EcomChatMessage {
+  role: 'user' | 'assistant' | 'tool' | 'system'
+  content: string
+  attachment?: {
+    id: string
+    url: string
+    filename: string
+  }
+  attachments?: Array<{
+    id: string
+    url: string
+    filename: string
+  }>
+  toolName?: string
+  toolStatus?: 'running' | 'done' | 'error'
+  toolDetail?: string
+  toolCallId?: string
+  durationMs?: number
+  usage?: EcomAssistantUsage
+  projectId?: string
+  slotKey?: string
+  reviewKey?: string
+  standaloneJobId?: string
+  presentation?: EcomAgentPresentation
 }
 
 export interface EcomMissingInfo {
   field: 'category' | 'description' | 'material' | 'dimensions' | 'selling_points' | 'usage_steps'
+    | 'target_audience' | 'usage_scenario' | 'brand_restrictions' | 'before_state' | 'after_state'
   label: string
 }
 
 export interface EcomAssistTask {
   id: string
-  action: 'analyze' | 'plan'
-  status: 'queued' | 'running' | 'succeeded' | 'failed'
+  action: 'analyze' | 'plan' | 'chat'
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
+  progress?: {
+    stage: string
+    label: string
+    detail?: Record<string, unknown>
+    updated_at?: string
+  } | null
+  events?: Array<{
+    stage: string
+    label: string
+    detail?: Record<string, unknown>
+    updated_at?: string
+  }>
   result: EcomAssistSuggestion | null
+  stream_text?: string
   error_code: string
   error_message: string
   created_at: string | null
@@ -720,6 +876,9 @@ export interface AdminEcomSettings {
   default_candidate_count: number
   analysis_channel_id: string
   analysis_model: string
+  vision_channel_id: string
+  vision_model: string
+  assistant_capabilities?: Record<string, boolean>
   analysis_path: string
   qa_enabled: boolean
   disabled_template_ids: string[]
@@ -735,6 +894,11 @@ export interface AdminEcomSettings {
     configured: boolean
     reason: string
     model: string
+    vision_channel_id?: string
+    vision_model?: string
+    capabilities?: Record<string, boolean>
+    runtime?: 'pi'
+    pi_available?: boolean
   }
   templates: EcomAdminTemplate[]
   packages: EcomAdminPackage[]
@@ -745,6 +909,11 @@ export interface AdminEcomSettings {
     protocol: string
     enabled: boolean
     models: string[]
+    model_categories: Record<string, {
+      category: ImageModelCategory
+      source: 'auto' | 'manual'
+    }>
+    model_category_overrides: Record<string, ImageModelCategory>
     has_api_key: boolean
   }>
 }
@@ -1046,6 +1215,187 @@ export async function getEcommerceAssistTask(taskId: string) {
   return data.task
 }
 
+export async function cancelEcommerceAssistTask(taskId: string) {
+  const { data } = await http.post<{ task: EcomAssistTask }>(
+    `/image/ecom/assist/tasks/${encodeURIComponent(taskId)}/cancel`,
+    undefined,
+    { timeout: 15 * 1000 },
+  )
+  return data.task
+}
+
+export async function streamEcommerceAssistTask(
+  taskId: string,
+  onTask: (task: EcomAssistTask) => void,
+  signal?: AbortSignal,
+) {
+  const headers: Record<string, string> = {}
+  if (activeCompanyId.value) headers['X-Company-Id'] = String(activeCompanyId.value)
+  const controller = new AbortController()
+  let timedOut = false
+  const timer = globalThis.setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, 420 * 1000)
+  const abortFromCaller = () => controller.abort()
+  if (signal?.aborted) controller.abort()
+  else signal?.addEventListener('abort', abortFromCaller, { once: true })
+  try {
+    const response = await fetch(`/api/image/ecom/assist/tasks/${encodeURIComponent(taskId)}/events`, {
+      credentials: 'same-origin',
+      headers,
+      signal: controller.signal,
+    })
+    if (!response.ok || !response.body) {
+      throw new Error(`AI 实时进度连接失败（HTTP ${response.status}）`)
+    }
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    let latest: EcomAssistTask | null = null
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      const blocks = buffer.split(/\r?\n\r?\n/)
+      buffer = blocks.pop() || ''
+      for (const block of blocks) {
+        const dataLines = block
+          .split(/\r?\n/)
+          .filter((line) => line.startsWith('data:'))
+          .map((line) => line.slice(5).trim())
+        if (!dataLines.length) continue
+        const payload = JSON.parse(dataLines.join('\n')) as EcomAssistTask & { message?: string }
+        if (payload.message) throw new Error(payload.message)
+        latest = payload
+        onTask(payload)
+        if (payload.status === 'succeeded' || payload.status === 'failed' || payload.status === 'cancelled') return payload
+      }
+    }
+    if (latest) return latest
+    throw new Error('AI 实时进度连接已中断')
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      if (signal?.aborted) throw error
+      if (!timedOut) throw error
+      throw new Error('AI 处理超时，请稍后重试')
+    }
+    throw error
+  } finally {
+    globalThis.clearTimeout(timer)
+    signal?.removeEventListener('abort', abortFromCaller)
+  }
+}
+
+export interface EcomGenerationStreamState {
+  project_id?: string
+  slot_id?: string
+  slot_key?: string
+  job_id?: string
+  status?: string
+  progress?: number
+  assets?: ImageJobAsset[]
+  quality?: Record<string, unknown> | null
+  iteration?: number
+  max_iterations?: number
+  auto_pending?: boolean
+  terminal?: boolean
+  name?: string
+  message?: string
+}
+
+async function streamEcommerceEvents(
+  url: string,
+  onEvent: (event: string, payload: EcomGenerationStreamState) => void,
+  timeoutMs: number,
+) {
+  const headers: Record<string, string> = {}
+  if (activeCompanyId.value) headers['X-Company-Id'] = String(activeCompanyId.value)
+  const controller = new AbortController()
+  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    const response = await fetch(url, {
+      credentials: 'same-origin',
+      headers,
+      signal: controller.signal,
+    })
+    if (!response.ok || !response.body) {
+      throw new Error(`实时进度连接失败（HTTP ${response.status}）`)
+    }
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    let latest: EcomGenerationStreamState | null = null
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      const blocks = buffer.split(/\r?\n\r?\n/)
+      buffer = blocks.pop() || ''
+      for (const block of blocks) {
+        let event = 'message'
+        const dataLines: string[] = []
+        for (const line of block.split(/\r?\n/)) {
+          if (line.startsWith('event:')) event = line.slice(6).trim()
+          else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim())
+        }
+        if (!dataLines.length) continue
+        const payload = JSON.parse(dataLines.join('\n')) as EcomGenerationStreamState
+        if (event === 'error') throw new Error(payload.message || '实时进度处理失败')
+        latest = payload
+        onEvent(event, payload)
+        if (event === 'done') return payload
+      }
+    }
+    if (latest) return latest
+    throw new Error('实时进度连接已中断')
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      throw new Error('实时进度等待超时')
+    }
+    throw error
+  } finally {
+    globalThis.clearTimeout(timer)
+  }
+}
+
+export function streamEcommerceSlotGeneration(
+  projectId: string,
+  slotId: string,
+  onEvent: (event: string, payload: EcomGenerationStreamState) => void,
+) {
+  return streamEcommerceEvents(
+    `/api/image/ecom/projects/${encodeURIComponent(projectId)}/slots/${encodeURIComponent(slotId)}/events`,
+    onEvent,
+    15 * 60 * 1000,
+  )
+}
+
+export function streamImageJob(
+  jobId: string,
+  onEvent: (event: string, payload: EcomGenerationStreamState) => void,
+) {
+  return streamEcommerceEvents(
+    `/api/image-jobs/${encodeURIComponent(jobId)}/events`,
+    onEvent,
+    15 * 60 * 1000,
+  )
+}
+
+export async function getEcommerceChatDraft() {
+  const { data } = await http.get<{ messages: EcomChatMessage[]; state?: Record<string, unknown>; updated_at: string }>('/image/ecom/chat-draft', { timeout: 15 * 1000 })
+  return data
+}
+
+export async function saveEcommerceChatDraft(messages: EcomChatMessage[], state?: Record<string, unknown>) {
+  const { data } = await http.put<{ messages: EcomChatMessage[]; state?: Record<string, unknown>; updated_at: string }>(
+    '/image/ecom/chat-draft',
+    { messages, ...(state ? { state } : {}) },
+    { timeout: 15 * 1000 },
+  )
+  return data
+}
+
 export async function getEcommerceProjects(limit = 30) {
   const { data } = await http.get<{ items: EcomProject[] }>('/image/ecom/projects', { params: { limit } })
   return data.items
@@ -1056,6 +1406,14 @@ export async function getEcommerceProject(id: string) {
   return data.project
 }
 
+export async function saveEcommerceProjectConversation(projectId: string, messages: EcomChatMessage[]) {
+  const { data } = await http.put<{ project: EcomProject }>(
+    `/image/ecom/projects/${encodeURIComponent(projectId)}/conversation`,
+    { messages },
+  )
+  return data.project
+}
+
 export async function createEcommerceProject(payload: Record<string, unknown>, idempotencyKey: string) {
   const { data } = await http.post<{ project: EcomProject }>('/image/ecom/projects', payload, { headers: { 'Idempotency-Key': idempotencyKey } })
   return data.project
@@ -1063,6 +1421,21 @@ export async function createEcommerceProject(payload: Record<string, unknown>, i
 
 export async function retryEcommerceSlot(projectId: string, slotId: string) {
   const { data } = await http.post<{ project: EcomProject }>(`/image/ecom/projects/${encodeURIComponent(projectId)}/slots/${encodeURIComponent(slotId)}/retry`)
+  return data.project
+}
+
+export async function generateEcommerceChatSlot(
+  payload: Record<string, unknown>,
+  slotKey: string,
+  projectId = '',
+  instruction = '',
+) {
+  const { data } = await http.post<{ project: EcomProject }>('/image/ecom/projects/chat-generate', {
+    payload,
+    slot_key: slotKey,
+    project_id: projectId,
+    instruction,
+  }, { timeout: 30 * 1000 })
   return data.project
 }
 
@@ -2256,7 +2629,7 @@ function inventoryFilterParams(filters: InventoryItemFilters) {
   }
 }
 
-export async function getInventoryItems(filters: InventoryItemFilters = {}, page = 1, pageSize = 30) {
+export async function getInventoryItems(filters: InventoryItemFilters = {}, page = 1, pageSize = 10) {
   const { data } = await http.get<{ total: number; items: SkuResult[] }>('/inventory/items', {
     params: { ...inventoryFilterParams(filters), page, page_size: pageSize },
   })
@@ -2317,7 +2690,7 @@ export async function getAdminInventory() {
   return data
 }
 
-export async function getAdminInventoryItems(filters: InventoryItemFilters = {}, page = 1, pageSize = 30) {
+export async function getAdminInventoryItems(filters: InventoryItemFilters = {}, page = 1, pageSize = 10) {
   const { data } = await http.get<{ total: number; items: SkuResult[] }>('/admin/inventory/items', {
     params: { ...inventoryFilterParams(filters), page, page_size: pageSize },
   })
@@ -2339,7 +2712,7 @@ export async function deleteInventoryItem(sku: string) {
   return data
 }
 
-export async function getHalfHeadcost(query = '', page = 1, pageSize = 30) {
+export async function getHalfHeadcost(query = '', page = 1, pageSize = 10) {
   const { data } = await http.get<{ total: number; items: HalfHeadcostItem[] }>('/half-headcost', { params: { query, page, page_size: pageSize } })
   return data
 }
@@ -2365,7 +2738,7 @@ export async function updateHalfHeadcost(sku: string, payload: { set_type: strin
   return data
 }
 
-export async function getWeightHeadcost(query = '', page = 1, pageSize = 30) {
+export async function getWeightHeadcost(query = '', page = 1, pageSize = 10) {
   const { data } = await http.get<{ total: number; items: WeightHeadcostItem[] }>('/weight-headcost', { params: { query, page, page_size: pageSize } })
   return data
 }
@@ -2761,6 +3134,83 @@ export async function saveAdminFeishuColumns(columns: string[]) {
 export async function saveAdminFeishuColumnWidths(widths: Record<string, number>) {
   const { data } = await http.put<FeishuColumnWidthsPayload>('/admin/feishu-column-widths', { widths })
   return data
+}
+
+export async function getFeishuTables() {
+  const { data } = await http.get<{ tables: FeishuTableSource[] }>('/feishu-tables')
+  return data.tables
+}
+
+export async function getFeishuTableRecords(sourceId: number, params: { query?: string; page?: number; page_size?: number } = {}) {
+  const { data } = await http.get<FeishuTableRecordsResponse>(`/feishu-tables/${sourceId}/records`, {
+    params: {
+      query: params.query || '',
+      page: params.page || 1,
+      page_size: params.page_size || 10,
+    },
+  })
+  return data
+}
+
+export async function getAdminFeishuTables() {
+  const { data } = await http.get<{ tables: FeishuTableSource[] }>('/admin/feishu-tables')
+  return data.tables
+}
+
+export async function createAdminFeishuTable(payload: { name: string; wiki_url: string; enabled?: boolean }) {
+  const { data } = await http.post<{ table: FeishuTableSource }>('/admin/feishu-tables', payload)
+  return data.table
+}
+
+export async function updateAdminFeishuTable(sourceId: number, payload: { name: string; wiki_url: string; enabled?: boolean | null }) {
+  const { data } = await http.put<{ table: FeishuTableSource }>(`/admin/feishu-tables/${sourceId}`, payload)
+  return data.table
+}
+
+export async function deleteAdminFeishuTable(sourceId: number) {
+  const { data } = await http.delete<{ ok: boolean }>(`/admin/feishu-tables/${sourceId}`)
+  return data
+}
+
+export async function syncAdminFeishuTable(sourceId: number) {
+  const { data } = await http.post<{ table: FeishuTableSource }>(
+    `/admin/feishu-tables/${sourceId}/sync`,
+    null,
+    { timeout: 10 * 60 * 1000 },
+  )
+  return data.table
+}
+
+export async function startAdminFeishuTableSync(sourceId: number) {
+  const { data } = await http.post<{ table: FeishuTableSource; started: boolean }>(
+    `/admin/feishu-tables/${sourceId}/sync`,
+    null,
+    { params: { background: true }, timeout: 15 * 1000 },
+  )
+  return data
+}
+
+export async function getAdminFeishuTableColumnSettings(sourceId: number) {
+  const { data } = await http.get<{ columns: string[]; widths: Record<string, number> }>(
+    `/admin/feishu-tables/${sourceId}/column-settings`,
+  )
+  return data
+}
+
+export async function saveAdminFeishuTableColumns(sourceId: number, columns: string[]) {
+  const { data } = await http.put<{ columns: string[] }>(
+    `/admin/feishu-tables/${sourceId}/columns`,
+    { columns },
+  )
+  return data.columns
+}
+
+export async function saveAdminFeishuTableColumnWidths(sourceId: number, widths: Record<string, number>) {
+  const { data } = await http.put<{ widths: Record<string, number> }>(
+    `/admin/feishu-tables/${sourceId}/column-widths`,
+    { widths },
+  )
+  return data.widths
 }
 
 export async function getAdminAuditLogs(params: {

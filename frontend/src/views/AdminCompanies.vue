@@ -212,10 +212,7 @@ onMounted(load)
 <template>
   <div class="admin-page">
     <section class="section-band">
-      <AdminPageHeader
-        title="公司管理"
-        description="公司是数据域：账号绑定公司后只能访问这家公司的业务配置与数据。一个账号只属于一家公司，换绑请到用户管理。"
-      >
+      <AdminPageHeader>
         <template #actions>
           <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
           <el-button type="primary" :icon="Plus" @click="openCreate">新建公司</el-button>
@@ -231,7 +228,7 @@ onMounted(load)
         style="margin-bottom: 16px"
       />
 
-      <el-table :data="companies" v-loading="loading" stripe>
+      <el-table :data="companies" v-loading="loading" stripe scrollbar-always-on>
         <el-table-column prop="name" label="公司名称" min-width="180">
           <template #default="scope">
             <span>{{ scope.row.name }}</span>
@@ -402,24 +399,24 @@ onMounted(load)
 
 <style scoped>
 .company-code {
-  padding: 1px 6px;
-  color: var(--text-muted);
-  background: var(--surface-subtle);
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  padding: 2px 7px;
+  color: var(--tb-color-text-muted, #667085);
+  background: var(--tb-color-surface-subtle, #f8fafc);
+  border: 1px solid var(--tb-color-border, #e4e7ec);
+  border-radius: var(--tb-radius-xs, 6px);
+  font: 12px/1.55 var(--tb-font-mono, ui-monospace, monospace);
 }
 
 .company-code-hint {
   margin-top: 4px;
-  color: var(--text-muted);
+  color: var(--tb-color-text-muted, #667085);
   font-size: 12px;
   line-height: 1.5;
 }
 
 .company-hint {
   margin: 12px 0 0;
-  color: var(--text-muted);
+  color: var(--tb-color-text-muted, #667085);
   font-size: 12px;
 }
 </style>

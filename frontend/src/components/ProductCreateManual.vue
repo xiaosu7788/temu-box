@@ -1422,7 +1422,7 @@ onMounted(async () => {
     </el-dialog>
 
     <el-dialog v-model="tplManageVisible" title="表单模板管理" width="min(620px, calc(100vw - 32px))">
-      <el-table :data="formTemplates" size="small" max-height="380">
+      <el-table :data="formTemplates" size="small" max-height="380" scrollbar-always-on>
         <el-table-column prop="name" label="名称" min-width="120" show-overflow-tooltip />
         <el-table-column prop="note" label="备注" min-width="140" show-overflow-tooltip>
           <template #default="scope">{{ scope.row.note || '—' }}</template>
@@ -2393,7 +2393,7 @@ onMounted(async () => {
     </div>
 
     <el-dialog v-model="warehouseDialogVisible" title="站点与发货仓关系" width="min(560px, calc(100vw - 32px))">
-      <el-table :data="env?.warehouseRoutes || []" size="small" max-height="380">
+      <el-table :data="env?.warehouseRoutes || []" size="small" max-height="380" scrollbar-always-on>
         <el-table-column label="站点 ID" width="120">
           <template #default="scope">
             <span :class="{ 'pcreate__whactive': scope.row.siteId === form.siteId }">{{ scope.row.siteId }}</span>
@@ -2442,14 +2442,14 @@ onMounted(async () => {
 .pcreate__stocknum {
   font-size: 14px;
   font-weight: 600;
-  color: var(--text, #303133);
+  color: var(--tb-color-text-strong, #101828);
   margin-right: 10px;
 }
 
 .stockdlg__tip {
-  background: #fdf6ec;
-  border: 1px solid #faecd8;
-  border-radius: 4px;
+  background: var(--tb-color-warning-soft, #fbf1e6);
+  border: 1px solid rgba(217, 119, 6, .22);
+  border-radius: var(--tb-radius-md, 10px);
   padding: 10px 12px;
   margin-bottom: 14px;
 }
@@ -2458,7 +2458,7 @@ onMounted(async () => {
   margin: 0;
   font-size: 12px;
   line-height: 1.7;
-  color: #b88230;
+  color: #92400e;
 }
 
 .stockdlg__section {
@@ -2472,15 +2472,16 @@ onMounted(async () => {
   flex: none;
   padding-top: 8px;
   font-size: 13px;
-  color: #606266;
+  color: var(--tb-color-text-muted, #667085);
   text-align: right;
 }
 
 .stockdlg__body {
   flex: 1;
   min-width: 0;
-  border: 1px solid #ebeef5;
-  border-radius: 4px;
+  background: var(--tb-color-surface, #fff);
+  border: 1px solid var(--tb-color-border, #e4e7ec);
+  border-radius: var(--tb-radius-md, 10px);
   padding: 10px 12px;
 }
 
@@ -2499,7 +2500,7 @@ onMounted(async () => {
   width: 90px;
   flex: none;
   font-size: 13px;
-  color: #606266;
+  color: var(--tb-color-text, #344054);
 }
 
 .stockdlg__hint {
@@ -2509,7 +2510,7 @@ onMounted(async () => {
 
 .stockdlg__muted {
   font-size: 12px;
-  color: #909399;
+  color: var(--tb-color-text-muted, #667085);
 }
 
 .stockdlg__save {
@@ -2521,7 +2522,7 @@ onMounted(async () => {
 }
 
 .stockdlg__req {
-  color: #f56c6c;
+  color: var(--tb-color-danger, #d92d20);
   font-size: 13px;
 }
 
@@ -2544,7 +2545,7 @@ onMounted(async () => {
 
 .stockdlg__colhint {
   font-size: 11px;
-  color: #c0c4cc;
+  color: var(--tb-color-text-placeholder, #98a2b3);
   font-weight: normal;
   line-height: 1.3;
 }
@@ -2553,7 +2554,7 @@ onMounted(async () => {
   float: left;
   line-height: 32px;
   font-size: 12px;
-  color: #606266;
+  color: var(--tb-color-text-muted, #667085);
 }
 
 

@@ -9,7 +9,7 @@ const query = ref('')
 const items = ref<HalfHeadcostItem[]>([])
 const total = ref(0)
 const page = ref(1)
-const pageSize = 30
+const pageSize = 10
 const loading = ref(false)
 
 async function load() {
@@ -43,7 +43,7 @@ onMounted(() => { void load() })
 
     <section class="section-band half-headcost-content">
       <div class="section-heading"><div><h2>名单数据</h2><p>共 {{ total }} 个 SKU</p></div></div>
-      <el-table v-loading="loading" :data="items" stripe>
+      <el-table v-loading="loading" :data="items" stripe scrollbar-always-on>
         <el-table-column prop="sku" label="SKU" min-width="180" />
         <el-table-column prop="set_type" label="类型" width="130" />
       </el-table>

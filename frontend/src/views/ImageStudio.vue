@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
 import { ArrowLeft, ArrowRight, Check, Close, Delete, DocumentCopy, Download, Edit, EditPen, FolderAdd, Loading, MagicStick, Picture, Refresh, Search, Setting, Timer, UploadFilled, VideoPlay } from '@element-plus/icons-vue'
 import ImageGalleryDialog from '../components/ImageGalleryDialog.vue'
 import ImageLightbox from '../components/ImageLightbox.vue'
 import ImageMaskEditor from '../components/ImageMaskEditor.vue'
 import ImageQuickMenu from '../components/ImageQuickMenu.vue'
+import ImageWorkbenchModes from '../components/ImageWorkbenchModes.vue'
 import { consumeImageStudioEditHandoff } from '../imageStudioHandoff'
 import { createImageGalleryZip, downloadBlob } from '../imageGalleryArchive'
 import { DEFAULT_IMAGE_SIZES, imageSizeLabel } from '../imageStudioOptions'
@@ -13,7 +13,6 @@ import { bulkDeleteImageJobs, cancelImageJob, controlImageBatch, createImageBatc
 import type { ImageBatch, ImageJob, ImageMaterial, ImagePreset, ImagePresetPayload, ImageUsage } from '../api'
 import { confirmAction, notifyError, notifySuccess } from '../feedback'
 
-const router = useRouter()
 const availability = ref<any>(null)
 const usage = ref<ImageUsage | null>(null)
 const jobs = ref<ImageJob[]>([])
@@ -1629,13 +1628,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="image-studio-page">
-    <div class="image-mode-bar">
-      <div class="image-mode-tabs">
-        <button type="button" class="active">自由创作</button>
-        <button type="button" @click="router.push('/image/ecom')">电商套图</button>
-      </div>
-      <span>提示词自由生图、参考图编辑和多任务结果管理</span>
-    </div>
+    <ImageWorkbenchModes active="free" />
     <div v-if="!configured" class="image-studio-notice">
       <el-icon><Setting /></el-icon><span>管理员尚未配置生图源。你可以先熟悉工作台，配置完成后即可提交真实任务。</span>
     </div>
@@ -2028,10 +2021,10 @@ onBeforeUnmount(() => {
 .creator-panel-actions { display: flex; align-items: center; gap: 8px; }
 .image-studio-header-actions, .results-filters, .result-job-actions, .studio-switch-row, .studio-count-row, .studio-label-row { display: flex; align-items: center; gap: 10px; }
 .image-studio-header-actions { flex-wrap: wrap; justify-content: flex-end; }
-.image-studio-notice { display: flex; align-items: center; gap: 8px; padding: 12px 16px; color: #8a4b00; background: #fff8eb; border: 1px solid #f5c77e; border-radius: 8px; font-size: 13px; }
-.image-studio-notice.is-warning { color: #92400e; background: #fff4e5; border-color: #f0b56a; }
+.image-studio-notice { display: flex; align-items: center; gap: 8px; padding: 11px 14px; color: #8a4b00; background: var(--tb-color-warning-soft, #fbf1e6); border: 1px solid rgba(217, 119, 6, .24); border-radius: var(--tb-radius-md, 10px); font-size: 12.5px; }
+.image-studio-notice.is-warning { color: #92400e; background: #fff4e5; border-color: rgba(217, 119, 6, .34); }
 .image-studio-workspace { min-height: calc(100vh - 190px); display: grid; grid-template-columns: minmax(340px, 42%) minmax(0, 58%); gap: 16px; }
-.image-studio-creator, .image-studio-results { min-height: 0; background: #fff; border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 1px 3px rgba(16,24,40,.04); }
+.image-studio-creator, .image-studio-results { min-height: 0; background: var(--tb-color-surface, #fff); border: 1px solid var(--tb-color-border, #e4e7ec); border-radius: var(--tb-radius-lg, 12px); box-shadow: var(--tb-shadow-sm, 0 1px 3px rgba(16, 24, 40, .06)); }
 .image-studio-creator { padding: 20px; overflow: auto; }
 .image-studio-results { position: relative; display: flex; flex-direction: column; overflow: hidden; }
 .studio-panel-title { color: var(--text-strong); font-size: 16px; font-weight: 700; }
@@ -2117,10 +2110,12 @@ onBeforeUnmount(() => {
 .result-prompt { display: -webkit-box; min-height: 38px; margin: 10px; overflow: hidden; color: var(--text-regular); font-size: 12px; line-height: 1.55; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .result-job-actions { justify-content: flex-end; padding: 4px 8px 8px; }
 .image-studio-page { height: 100%; min-height: 0; gap: 8px; }
-.image-mode-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 7px 10px; background: #fff; border: 1px solid var(--border); border-radius: 9px; color: var(--text-muted); font-size: 12px; }
-.image-mode-tabs { display: inline-flex; gap: 4px; padding: 3px; background: var(--surface-subtle); border-radius: 8px; }
-.image-mode-tabs button { padding: 5px 12px; color: var(--text-muted); background: transparent; border: 0; border-radius: 6px; cursor: pointer; font: inherit; }
-.image-mode-tabs button.active { color: var(--primary); background: #fff; box-shadow: 0 1px 3px rgba(16,24,40,.12); font-weight: 600; }
+.image-mode-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 7px 10px; background: var(--tb-color-surface, #fff); border: 1px solid var(--tb-color-border, #e4e7ec); border-radius: var(--tb-radius-lg, 12px); box-shadow: var(--tb-shadow-xs, 0 1px 2px rgba(16, 24, 40, .05)); color: var(--tb-color-text-muted, #667085); font-size: 12px; }
+.image-mode-tabs { display: inline-flex; gap: 4px; padding: 3px; background: var(--tb-color-surface-subtle, #f8fafc); border: 1px solid var(--tb-color-border-subtle, #edf0f4); border-radius: var(--tb-radius-sm, 8px); }
+.image-mode-tabs button { min-height: 28px; padding: 4px 12px; color: var(--tb-color-text-muted, #667085); background: transparent; border: 0; border-radius: 6px; cursor: pointer; font: inherit; font-weight: 500; transition: color var(--tb-motion-fast, 120ms) ease, background-color var(--tb-motion-fast, 120ms) ease, box-shadow var(--tb-motion-fast, 120ms) ease; }
+.image-mode-tabs button:hover { color: var(--tb-color-text-strong, #101828); background: rgba(255, 255, 255, .7); }
+.image-mode-tabs button:focus-visible { outline: 2px solid rgba(37, 99, 235, .32); outline-offset: 1px; }
+.image-mode-tabs button.active { color: var(--tb-color-primary, #2563eb); background: #fff; box-shadow: var(--tb-shadow-xs, 0 1px 2px rgba(16, 24, 40, .05)); font-weight: 600; }
 .image-studio-workspace { height: auto; min-height: 0; flex: 1; grid-template-columns: minmax(360px, 32%) minmax(0, 1fr); gap: 16px; }
 .image-studio-creator { padding: 16px; }
 .creator-panel-header { padding-bottom: 12px; }
@@ -2153,8 +2148,8 @@ onBeforeUnmount(() => {
 .results-empty-canvas .el-icon { font-size: 36px; }
 .results-empty-canvas strong { color: var(--text-strong); font-size: 16px; font-weight: 500; }
 .results-empty-canvas span { font-size: 12px; }
-.result-job-card { position: relative; min-width: 0; overflow: hidden; display: flex; flex-direction: column; background: #fff; border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 1px 2px rgba(16,24,40,.04); cursor: pointer; user-select: none; transition: border-color .18s, box-shadow .18s, transform .18s; }
-.result-job-card:hover { border-color: color-mix(in srgb, var(--primary) 40%, var(--border)); box-shadow: 0 8px 22px rgba(16,24,40,.10); transform: translateY(-1px); }
+.result-job-card { position: relative; min-width: 0; overflow: hidden; display: flex; flex-direction: column; background: var(--tb-color-surface, #fff); border: 1px solid var(--tb-color-border, #e4e7ec); border-radius: var(--tb-radius-lg, 12px); box-shadow: var(--tb-shadow-xs, 0 1px 2px rgba(16, 24, 40, .05)); cursor: pointer; user-select: none; transition: border-color var(--tb-motion-fast, 120ms) ease, box-shadow var(--tb-motion-base, 180ms) ease, transform var(--tb-motion-base, 180ms) var(--tb-ease-out, ease); }
+.result-job-card:hover { border-color: rgba(37, 99, 235, .32); box-shadow: var(--tb-shadow-md, 0 8px 24px rgba(16, 24, 40, .08)); transform: translateY(-1px); }
 .result-job-card.is-selected { border-color: var(--primary); box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 22%, transparent), 0 10px 24px rgba(16,24,40,.10); }
 .result-image-stage { position: relative; width: 100%; flex: 0 0 auto; overflow: hidden; aspect-ratio: 4 / 3; background: var(--surface-subtle); }
 .result-image-open { display: block; width: 100%; height: 100%; overflow: hidden; padding: 0; background: transparent; border: 0; cursor: zoom-in; }

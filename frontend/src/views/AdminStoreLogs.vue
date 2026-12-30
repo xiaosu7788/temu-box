@@ -108,12 +108,6 @@ onMounted(load)
 <template>
   <section class="section-band admin-subpage">
     <div class="section-heading">
-      <div class="subpage-title">
-        <div>
-          <h2>店铺登录日志</h2>
-          <p>登录、退出、会话失效与 54001 冷却（用于排障与追责）</p>
-        </div>
-      </div>
       <div class="toolbar-row">
         <el-input
           v-model="keyword"
@@ -147,7 +141,7 @@ onMounted(load)
       </div>
     </div>
 
-    <el-table v-loading="loading" :data="items" row-key="id" stripe @selection-change="(v: StoreLoginLog[]) => (picked = v)">
+    <el-table v-loading="loading" :data="items" row-key="id" stripe scrollbar-always-on @selection-change="(v: StoreLoginLog[]) => (picked = v)">
       <el-table-column type="selection" width="44" />
       <el-table-column label="时间" width="168">
         <template #default="scope"><span class="mono">{{ formatTime(scope.row.created_at) }}</span></template>

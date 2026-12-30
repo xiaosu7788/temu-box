@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -11,7 +12,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -27,6 +28,7 @@ from app.config import (
     INVENTORY_DIR,
     INVENTORY_PATH,
     MAX_UPLOAD_BYTES,
+    PI_AGENT_TOKEN,
     SESSION_COOKIE_NAME,
     SESSION_MAX_AGE,
     IMAGE_UPLOADS_DIR,
@@ -78,9 +80,9 @@ from app.database import (
     update_company_business_profile,
     get_activity_skc_rules,
 )
-from app.schemas import ActivitySkuRulesPayload, AdminUserBulkDeleteRequest, AdminUserBulkUpdateRequest, AdminUserUpdateRequest, CompanyBusinessProfileRequest, CompanyCreateRequest, CompanyUpdateRequest, FeishuColumnOrderPayload, FeishuColumnWidthsPayload, FeishuSettingsPayload, HalfHeadcostCreateRequest, HalfHeadcostUpdateRequest, InventoryApplyRequest, InventoryItemCreateRequest, InventoryItemUpdateRequest, LoginRequest, PdfToolSettingsPayload, RegionCreateRequest, RegionUpdateRequest, RegisterRequest, SettingsPayload, SkuQueryRequest, StoreKefuActionRequest, StoreKefuBatchRequest, StoreKefuQueryBatchRequest, StoreKefuQueryRequest, StoreLoginRequest, SystemSettingsPayload, PermissionGroupCreateRequest, PermissionGroupUpdateRequest, UserApproveRequest, WeightHeadcostCreateRequest, WeightHeadcostUpdateRequest
+from app.schemas import ActivitySkuRulesPayload, AdminUserBulkDeleteRequest, AdminUserBulkUpdateRequest, AdminUserUpdateRequest, CompanyBusinessProfileRequest, CompanyCreateRequest, CompanyUpdateRequest, FeishuColumnOrderPayload, FeishuColumnWidthsPayload, FeishuSettingsPayload, FeishuTableCreatePayload, FeishuTableUpdatePayload, HalfHeadcostCreateRequest, HalfHeadcostUpdateRequest, InventoryApplyRequest, InventoryItemCreateRequest, InventoryItemUpdateRequest, LoginRequest, PdfToolSettingsPayload, RegionCreateRequest, RegionUpdateRequest, RegisterRequest, SettingsPayload, SkuQueryRequest, StoreKefuActionRequest, StoreKefuBatchRequest, StoreKefuQueryBatchRequest, StoreKefuQueryRequest, StoreLoginRequest, SystemSettingsPayload, PermissionGroupCreateRequest, PermissionGroupUpdateRequest, UserApproveRequest, WeightHeadcostCreateRequest, WeightHeadcostUpdateRequest
 from app.services.auth import admin_access, admin_user, company_scope, current_user, hash_password, login_user, make_session, public_user, store_user, validate_username
-from app.services import activity_cost, audit, permissions, credential_cipher, feishu_settings, feishu_sync, product_create, product_templates, store_accounts, store_goods, store_kefu, store_kefu_actions, store_kefu_batch, store_kefu_retry, store_session, system, updater
+from app.services import activity_cost, audit, permissions, credential_cipher, feishu_settings, feishu_sync, feishu_tables, product_create, product_templates, store_accounts, store_goods, store_kefu, store_kefu_actions, store_kefu_batch, store_kefu_retry, store_session, system, updater
 from app.services import image_brand_assets, image_ecom, image_studio
 from app.services import pdf_tools
 from app.services.pdf_jobs import pdf_job_manager
@@ -1477,7 +1479,7 @@ def list_inventory_items(
     uk_cost_min: Optional[float] = Query(None, ge=0),
     uk_cost_max: Optional[float] = Query(None, ge=0),
     page: int = Query(1, ge=1),
-    page_size: int = Query(30, ge=10, le=200),
+    page_size: int = Query(10, ge=10, le=200),
     user: dict = Depends(current_user),
     company: Optional[int] = Depends(company_scope),
 ):
@@ -1905,7 +1907,7 @@ def admin_inventory_items(
     uk_cost_min: Optional[float] = Query(None, ge=0),
     uk_cost_max: Optional[float] = Query(None, ge=0),
     page: int = Query(1, ge=1),
-    page_size: int = Query(30, ge=10, le=200),
+    page_size: int = Query(10, ge=10, le=200),
     _admin: dict = Depends(admin_access),
     company: Optional[int] = Depends(company_scope),
 ):
@@ -2011,7 +2013,7 @@ async def query_skus(request: SkuQueryRequest, _user: dict = Depends(current_use
 def list_half_headcost(
     query: str = Query("", max_length=80),
     page: int = Query(1, ge=1),
-    page_size: int = Query(30, ge=10, le=200),
+    page_size: int = Query(10, ge=10, le=200),
     _user: dict = Depends(current_user),
     company: Optional[int] = Depends(company_scope),
 ):
@@ -2093,7 +2095,7 @@ def _weight_item(sku: str, weight_g: float) -> dict:
 def list_weight_headcost(
     query: str = Query("", max_length=80),
     page: int = Query(1, ge=1),
-    page_size: int = Query(30, ge=10, le=200),
+    page_size: int = Query(10, ge=10, le=200),
     _user: dict = Depends(current_user),
     company: Optional[int] = Depends(company_scope),
 ):
@@ -3110,6 +3112,256 @@ def admin_update_feishu_column_widths(
     return {"widths": widths}
 
 
+@app.get("/api/feishu-tables")
+def list_my_feishu_tables(
+    _user: dict = Depends(current_user),
+    company: Optional[int] = Depends(company_scope),
+):
+    if not company:
+        raise HTTPException(status_code=400, detail="请先选择公司")
+    return {"tables": feishu_tables.list_tables(int(company), include_disabled=False)}
+
+
+@app.get("/api/feishu-tables/{source_id}/records")
+def get_my_feishu_table_records(
+    source_id: int,
+    query: str = Query("", max_length=200),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=10, le=200),
+    _user: dict = Depends(current_user),
+    company: Optional[int] = Depends(company_scope),
+):
+    if not company:
+        raise HTTPException(status_code=400, detail="请先选择公司")
+    try:
+        return feishu_tables.get_records(
+            int(company),
+            int(source_id),
+            query=query,
+            page=page,
+            page_size=page_size,
+        )
+    except feishu_tables.FeishuTableError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FeishuInventoryError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.get("/api/feishu-media")
+def get_feishu_media(
+    token: str = Query(..., min_length=1, max_length=1024),
+    extra: str = Query("", max_length=16384),
+    _user: dict = Depends(current_user),
+    company: Optional[int] = Depends(company_scope),
+):
+    if not company:
+        raise HTTPException(status_code=400, detail="请先选择公司")
+    from app.services import feishu_inventory
+
+    try:
+        content, content_type = feishu_inventory.download_media(token, extra)
+    except FeishuInventoryError as exc:
+        if exc.http_status == 404:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return Response(
+        content=content,
+        media_type=content_type,
+        headers={"Cache-Control": "private, max-age=86400"},
+    )
+
+
+@app.get("/api/admin/feishu-tables")
+def admin_list_feishu_tables(
+    _admin: dict = Depends(admin_access),
+    company: Optional[int] = Depends(company_scope),
+):
+    if not company:
+        raise HTTPException(status_code=400, detail="请先选择公司")
+    return {"tables": feishu_tables.list_tables(int(company), include_disabled=True)}
+
+
+@app.post("/api/admin/feishu-tables")
+def admin_create_feishu_table(
+    payload: FeishuTableCreatePayload,
+    request: Request,
+    admin: dict = Depends(admin_access),
+    company: Optional[int] = Depends(company_scope),
+):
+    if not company:
+        raise HTTPException(status_code=400, detail="请先选择公司")
+    try:
+        table = feishu_tables.create_table(
+            int(company),
+            payload.name,
+            payload.wiki_url,
+            enabled=payload.enabled,
+        )
+    except feishu_tables.FeishuTableError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    audit.record(
+        admin,
+        "feishu_tables.create",
+        "feishu_table",
+        str(table["id"]),
+        f"新增飞书数据表 {table['name']}",
+        request,
+    )
+    return {"table": table}
+
+
+@app.put("/api/admin/feishu-tables/{source_id}")
+def admin_update_feishu_table(
+    source_id: int,
+    payload: FeishuTableUpdatePayload,
+    request: Request,
+    admin: dict = Depends(admin_access),
+    company: Optional[int] = Depends(company_scope),
+):
+    if not company:
+        raise HTTPException(status_code=400, detail="请先选择公司")
+    try:
+        table = feishu_tables.update_table(
+            int(company),
+            int(source_id),
+            name=payload.name,
+            wiki_url=payload.wiki_url,
+            enabled=payload.enabled,
+        )
+    except feishu_tables.FeishuTableError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    audit.record(
+        admin,
+        "feishu_tables.update",
+        "feishu_table",
+        str(source_id),
+        f"更新飞书数据表 {table['name']}",
+        request,
+    )
+    return {"table": table}
+
+
+@app.delete("/api/admin/feishu-tables/{source_id}")
+def admin_delete_feishu_table(
+    source_id: int,
+    request: Request,
+    admin: dict = Depends(admin_access),
+    company: Optional[int] = Depends(company_scope),
+):
+    if not company:
+        raise HTTPException(status_code=400, detail="请先选择公司")
+    try:
+        feishu_tables.delete_table(int(company), int(source_id))
+    except feishu_tables.FeishuTableError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    audit.record(
+        admin,
+        "feishu_tables.delete",
+        "feishu_table",
+        str(source_id),
+        "删除飞书数据表",
+        request,
+    )
+    return {"ok": True}
+
+
+@app.post("/api/admin/feishu-tables/{source_id}/sync")
+def admin_sync_feishu_table(
+    source_id: int,
+    request: Request,
+    background: bool = Query(False),
+    admin: dict = Depends(admin_access),
+    company: Optional[int] = Depends(company_scope),
+):
+    if not company:
+        raise HTTPException(status_code=400, detail="请先选择公司")
+    try:
+        if background:
+            result = feishu_tables.start_sync(int(source_id), company_id=int(company))
+            table = result["table"]
+            started = result["started"]
+        else:
+            table = feishu_tables.sync_source(int(source_id), company_id=int(company), force=True)
+            started = True
+    except feishu_tables.FeishuTableError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FeishuInventoryError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    audit.record(
+        admin,
+        "feishu_tables.sync",
+        "feishu_table",
+        str(source_id),
+        f"同步飞书数据表 {table['name']}",
+        request,
+    )
+    return {"table": table, "started": started}
+
+
+@app.get("/api/admin/feishu-tables/{source_id}/column-settings")
+def admin_get_feishu_table_column_settings(
+    source_id: int,
+    _admin: dict = Depends(admin_access),
+    company: Optional[int] = Depends(company_scope),
+):
+    if not company:
+        raise HTTPException(status_code=400, detail="请先选择公司")
+    try:
+        return feishu_tables.get_column_settings(int(company), int(source_id))
+    except feishu_tables.FeishuTableError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.put("/api/admin/feishu-tables/{source_id}/columns")
+def admin_update_feishu_table_columns(
+    source_id: int,
+    payload: FeishuColumnOrderPayload,
+    request: Request,
+    admin: dict = Depends(admin_access),
+    company: Optional[int] = Depends(company_scope),
+):
+    if not company:
+        raise HTTPException(status_code=400, detail="请先选择公司")
+    try:
+        columns = feishu_tables.save_column_order(int(company), int(source_id), payload.columns)
+    except feishu_tables.FeishuTableError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    audit.record(
+        admin,
+        "feishu_table_columns.update",
+        "feishu_table",
+        str(source_id),
+        "更新飞书数据表列顺序",
+        request,
+    )
+    return {"columns": columns}
+
+
+@app.put("/api/admin/feishu-tables/{source_id}/column-widths")
+def admin_update_feishu_table_column_widths(
+    source_id: int,
+    payload: FeishuColumnWidthsPayload,
+    request: Request,
+    admin: dict = Depends(admin_access),
+    company: Optional[int] = Depends(company_scope),
+):
+    if not company:
+        raise HTTPException(status_code=400, detail="请先选择公司")
+    try:
+        widths = feishu_tables.save_column_widths(int(company), int(source_id), payload.widths)
+    except feishu_tables.FeishuTableError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    audit.record(
+        admin,
+        "feishu_table_column_widths.update",
+        "feishu_table",
+        str(source_id),
+        "更新飞书数据表列宽",
+        request,
+    )
+    return {"widths": widths}
+
+
 # ==================== 工具箱 ====================
 # 工具目录是静态的（services/tools.py），参数按公司存在 tool_configs 表；
 # 没保存过就回退到默认参数，所以开箱即用。
@@ -3733,12 +3985,85 @@ def create_image_ecom_assist_task(payload: dict, user: dict = Depends(current_us
         raise _image_error(exc) from exc
 
 
+@app.post("/api/image/ecom/pi/tools")
+async def image_ecom_pi_tool_bridge(payload: dict, request: Request):
+    token = request.headers.get("X-Pi-Agent-Token", "")
+    if not PI_AGENT_TOKEN or token != PI_AGENT_TOKEN:
+        raise HTTPException(status_code=403, detail="Pi Agent 工具调用未授权")
+    result = await run_in_threadpool(image_ecom.execute_pi_tool, payload)
+    return {"result": result}
+
+
 @app.get("/api/image/ecom/assist/tasks/{task_id}")
 def get_image_ecom_assist_task(task_id: str, user: dict = Depends(current_user)):
     task = image_ecom.get_assist_task(user["id"], task_id)
     if task is None:
         raise HTTPException(status_code=404, detail="AI 任务不存在或已过期")
     return {"task": task}
+
+
+@app.post("/api/image/ecom/assist/tasks/{task_id}/cancel")
+def cancel_image_ecom_assist_task(task_id: str, user: dict = Depends(current_user)):
+    task = image_ecom.cancel_assist_task(user["id"], task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="AI 任务不存在或已过期")
+    return {"task": task}
+
+
+@app.get("/api/image/ecom/assist/tasks/{task_id}/events")
+async def stream_image_ecom_assist_task(
+    task_id: str,
+    request: Request,
+    user: dict = Depends(current_user),
+):
+    async def event_stream():
+        last_signature = ""
+        last_emit = asyncio.get_running_loop().time()
+        deadline = asyncio.get_running_loop().time() + 440
+        while asyncio.get_running_loop().time() < deadline:
+            if await request.is_disconnected():
+                return
+            task = await run_in_threadpool(image_ecom.get_assist_task, user["id"], task_id)
+            if task is None:
+                yield f"event: error\ndata: {json.dumps({'message': 'AI 任务不存在或已过期'}, ensure_ascii=False)}\n\n"
+                return
+            signature = json.dumps(task, ensure_ascii=False, sort_keys=True)
+            if signature != last_signature:
+                terminal = task.get("status") in {"succeeded", "failed", "cancelled"}
+                event_name = "done" if terminal else "status"
+                yield f"event: {event_name}\ndata: {json.dumps(task, ensure_ascii=False)}\n\n"
+                last_signature = signature
+                last_emit = asyncio.get_running_loop().time()
+                if terminal:
+                    return
+            elif asyncio.get_running_loop().time() - last_emit >= 10:
+                yield ": ping\n\n"
+                last_emit = asyncio.get_running_loop().time()
+            await asyncio.sleep(0.5)
+        yield f"event: error\ndata: {json.dumps({'message': 'AI 处理超时'}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.get("/api/image/ecom/chat-draft")
+def get_image_ecom_chat_draft(user: dict = Depends(current_user)):
+    return image_ecom.get_chat_draft(user["id"])
+
+
+@app.put("/api/image/ecom/chat-draft")
+def save_image_ecom_chat_draft(payload: dict, user: dict = Depends(current_user)):
+    return image_ecom.save_chat_draft(
+        user["id"],
+        payload.get("messages"),
+        payload.get("state"),
+    )
 
 
 @app.get("/api/image/ecom/projects")
@@ -3755,11 +4080,184 @@ def create_image_ecom_project(request: Request, payload: dict, user: dict = Depe
     return {"project": project}
 
 
+@app.post("/api/image/ecom/projects/chat-generate", status_code=202)
+def generate_image_ecom_chat_slot(payload: dict, user: dict = Depends(current_user)):
+    try:
+        project = image_ecom.generate_chat_slot(
+            user["id"],
+            payload.get("payload") if isinstance(payload.get("payload"), dict) else {},
+            str(payload.get("slot_key") or ""),
+            project_id=str(payload.get("project_id") or ""),
+            instruction=str(payload.get("instruction") or ""),
+        )
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    return {"project": project}
+
+
+@app.post("/api/image/ecom/projects/{project_id}/chat-agent/replan", status_code=202)
+def replan_image_ecom_chat_slot(project_id: str, payload: dict, user: dict = Depends(current_user)):
+    try:
+        project = image_ecom.auto_replan_chat_slot(
+            project_id,
+            str(payload.get("slot_key") or ""),
+            user["id"],
+            note=str(payload.get("note") or ""),
+        )
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    return {"project": project}
+
+
 @app.get("/api/image/ecom/projects/{project_id}")
 def image_ecom_project_detail(project_id: str, user: dict = Depends(current_user)):
     project = image_ecom.get_project(project_id, user["id"])
     if not project:
         raise HTTPException(status_code=404, detail="电商套图项目不存在")
+    return {"project": project}
+
+
+@app.get("/api/image/ecom/projects/{project_id}/slots/{slot_id}/events")
+async def stream_image_ecom_project_slot(
+    project_id: str,
+    slot_id: str,
+    request: Request,
+    user: dict = Depends(current_user),
+):
+    async def event_stream():
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 15 * 60
+        last_job = ""
+        last_status = ""
+        last_progress = -1
+        last_iteration = -1
+        last_quality = ""
+        output_job = ""
+        terminal_job = ""
+        auto_wait_since: Optional[float] = None
+        last_emit = loop.time()
+        while loop.time() < deadline:
+            if await request.is_disconnected():
+                return
+            snapshot = await run_in_threadpool(
+                image_ecom.get_slot_generation_snapshot,
+                project_id,
+                slot_id,
+                user["id"],
+            )
+            if snapshot is None:
+                yield f"event: error\ndata: {json.dumps({'message': '电商套图槽位不存在'}, ensure_ascii=False)}\n\n"
+                return
+            job_id = str(snapshot.get("job_id") or "")
+            status = str(snapshot.get("status") or "")
+            progress = int(snapshot.get("progress") or 0)
+            iteration = int(snapshot.get("iteration") or 0)
+            if job_id and job_id != last_job:
+                payload = {
+                    "name": "replan_slot" if last_job or iteration > 0 else "generate_image",
+                    "job_id": job_id,
+                    "previous_job_id": last_job,
+                    "slot_key": snapshot.get("slot_key") or "",
+                    "iteration": iteration,
+                    "max_iterations": snapshot.get("max_iterations") or 0,
+                }
+                yield f"event: tool_call\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                last_job = job_id
+                last_status = ""
+                last_progress = -1
+                output_job = ""
+                terminal_job = ""
+                auto_wait_since = None
+                last_emit = loop.time()
+            if status != last_status or progress != last_progress or iteration != last_iteration:
+                payload = {
+                    "job_id": job_id,
+                    "status": status,
+                    "progress": progress,
+                    "iteration": iteration,
+                    "max_iterations": snapshot.get("max_iterations") or 0,
+                    "auto_pending": bool(snapshot.get("auto_pending")),
+                }
+                yield f"event: progress\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                last_status = status
+                last_progress = progress
+                last_iteration = iteration
+                last_emit = loop.time()
+            if status == "succeeded" and output_job != job_id:
+                yield f"event: tool_result\ndata: {json.dumps({'name': 'generate_image', 'job_id': job_id, 'status': status}, ensure_ascii=False)}\n\n"
+                payload = {
+                    "job_id": job_id,
+                    "status": status,
+                    "assets": snapshot.get("assets") or [],
+                    "previews": snapshot.get("previews") or [],
+                    "iteration": iteration,
+                }
+                yield f"event: file_output\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                output_job = job_id
+                last_emit = loop.time()
+            quality = snapshot.get("quality") if isinstance(snapshot.get("quality"), dict) else {}
+            quality_status = str(quality.get("status") or "")
+            quality_signature = f"{job_id}:{quality_status}:{iteration}"
+            if (
+                quality_status in {"passed", "warning", "failed", "skipped"}
+                and quality_signature != last_quality
+            ):
+                payload = {
+                    "name": "ecom_quality",
+                    "job_id": job_id,
+                    "quality": quality,
+                    "iteration": iteration,
+                }
+                yield f"event: tool_result\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                last_quality = quality_signature
+                last_emit = loop.time()
+            if status in {"failed", "timed_out", "cancelled"} and terminal_job != job_id:
+                payload = {
+                    "name": "generate_image",
+                    "job_id": job_id,
+                    "status": status,
+                    "message": snapshot.get("error_message") or "图片生成失败",
+                }
+                yield f"event: tool_result\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                terminal_job = job_id
+                last_emit = loop.time()
+            if snapshot.get("terminal"):
+                yield f"event: done\ndata: {json.dumps(snapshot, ensure_ascii=False)}\n\n"
+                return
+            if snapshot.get("auto_pending"):
+                if auto_wait_since is None:
+                    auto_wait_since = loop.time()
+                elif loop.time() - auto_wait_since >= 240:
+                    yield f"event: error\ndata: {json.dumps({'message': '自动重规划等待超时'}, ensure_ascii=False)}\n\n"
+                    return
+            else:
+                auto_wait_since = None
+            if loop.time() - last_emit >= 10:
+                yield ": ping\n\n"
+                last_emit = loop.time()
+            await asyncio.sleep(0.75)
+        yield f"event: error\ndata: {json.dumps({'message': '电商生图实时等待超时'}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.put("/api/image/ecom/projects/{project_id}/conversation")
+def save_image_ecom_project_conversation(project_id: str, payload: dict, user: dict = Depends(current_user)):
+    try:
+        project = image_ecom.save_project_conversation(
+            project_id,
+            user["id"],
+            payload.get("messages"),
+        )
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
     return {"project": project}
 
 
@@ -3860,6 +4358,89 @@ def image_job_detail(job_id: str, user: dict = Depends(current_user)):
     if not result:
         raise HTTPException(status_code=404, detail="生图任务不存在")
     return {"job": result}
+
+
+@app.get("/api/image-jobs/{job_id}/events")
+async def stream_image_job(
+    job_id: str,
+    request: Request,
+    user: dict = Depends(current_user),
+):
+    async def event_stream():
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 15 * 60
+        last_status = ""
+        last_progress = -1
+        sent_call = False
+        emitted_output = False
+        last_emit = loop.time()
+        while loop.time() < deadline:
+            if await request.is_disconnected():
+                return
+            job = await run_in_threadpool(image_studio.get_job, job_id, user["id"])
+            if job is None:
+                yield f"event: error\ndata: {json.dumps({'message': '生图任务不存在'}, ensure_ascii=False)}\n\n"
+                return
+            status = str(job.get("status") or "")
+            progress = int(job.get("progress") or 0)
+            if not sent_call:
+                payload = {
+                    "name": "generate_image",
+                    "job_id": job_id,
+                    "count": job.get("requested_images") or 1,
+                }
+                yield f"event: tool_call\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                sent_call = True
+                last_emit = loop.time()
+            if status != last_status or progress != last_progress:
+                payload = {
+                    "job_id": job_id,
+                    "status": status,
+                    "progress": progress,
+                    "error_message": job.get("error_message") or "",
+                }
+                yield f"event: status\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                last_status = status
+                last_progress = progress
+                last_emit = loop.time()
+            if status == "succeeded" and not emitted_output:
+                yield f"event: tool_result\ndata: {json.dumps({'name': 'generate_image', 'job_id': job_id, 'status': status}, ensure_ascii=False)}\n\n"
+                payload = {
+                    "job_id": job_id,
+                    "status": status,
+                    "assets": job.get("assets") or [],
+                    "previews": job.get("previews") or [],
+                }
+                yield f"event: file_output\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                emitted_output = True
+                last_emit = loop.time()
+            elif status in {"failed", "timed_out", "cancelled"} and not emitted_output:
+                payload = {
+                    "name": "generate_image",
+                    "job_id": job_id,
+                    "status": status,
+                    "message": job.get("error_message") or "",
+                }
+                yield f"event: tool_result\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                emitted_output = True
+                last_emit = loop.time()
+            if status in {"succeeded", "failed", "timed_out", "cancelled"}:
+                yield f"event: done\ndata: {json.dumps(job, ensure_ascii=False)}\n\n"
+                return
+            if loop.time() - last_emit >= 10:
+                yield ": ping\n\n"
+                last_emit = loop.time()
+            await asyncio.sleep(0.5)
+        yield f"event: error\ndata: {json.dumps({'message': '生图实时等待超时'}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.get("/api/image-jobs/{job_id}/previews/{request_index}")

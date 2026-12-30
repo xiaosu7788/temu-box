@@ -236,29 +236,41 @@ onBeforeUnmount(() => pollTimer && window.clearInterval(pollTimer))
 
 <style scoped>
 /* 只有两个文件时用两列，别留一个空列把卡片挤窄 */
-.upload-grid--pair { grid-template-columns: repeat(2, minmax(0, 1fr)); min-width: 0; }
-.order-steps { display: flex; align-items: center; gap: 10px; margin: 0 0 18px; padding: 0; list-style: none; }
-.order-step { display: flex; align-items: center; gap: 9px; min-width: 0; }
-.order-step__index {
-  width: 26px; height: 26px; display: grid; place-items: center; flex: 0 0 26px;
-  color: var(--text-muted); background: var(--surface-subtle); border: 1px solid var(--border);
-  border-radius: 50%; font-size: 12px; font-weight: 600; transition: all .15s ease;
+.upload-grid--pair { grid-template-columns: repeat(2, minmax(0, 1fr)); min-width: 0; gap: 14px; }
+.order-steps {
+  display: flex; align-items: center; gap: 12px; margin: 0 0 16px; padding: 13px 16px; list-style: none;
+  background: var(--tb-color-surface-subtle, #f8fafc);
+  border: 1px solid var(--tb-color-border, #e4e7ec);
+  border-radius: var(--tb-radius-lg, 12px);
 }
-.order-step.done .order-step__index { color: #fff; background: var(--success); border-color: var(--success); }
-.order-step__copy { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
-.order-step__copy strong { font-size: 13px; color: var(--text-regular); font-weight: 600; }
-.order-step.done .order-step__copy strong { color: var(--text-strong); }
-.order-step__copy small { font-size: 12px; color: var(--text-placeholder); }
-.order-step__line { flex: 1 1 auto; min-width: 18px; height: 1px; background: var(--border); }
+.order-step { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.order-step__index {
+  width: 28px; height: 28px; display: grid; place-items: center; flex: 0 0 28px;
+  color: var(--tb-color-text-muted, #667085); background: var(--tb-color-surface, #fff);
+  border: 1px solid var(--tb-color-border-strong, #d0d5dd);
+  border-radius: 50%; font-size: 12px; font-weight: 600;
+  transition: color var(--tb-motion-base, 180ms) ease, background-color var(--tb-motion-base, 180ms) ease, border-color var(--tb-motion-base, 180ms) ease, box-shadow var(--tb-motion-base, 180ms) ease;
+}
+.order-step.done .order-step__index {
+  color: #fff; background: var(--tb-color-success, #16855b); border-color: var(--tb-color-success, #16855b);
+  box-shadow: 0 0 0 3px rgba(22, 133, 91, .12);
+}
+.order-step__copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.order-step__copy strong { font-size: 13px; color: var(--tb-color-text, #344054); font-weight: 600; }
+.order-step.done .order-step__copy strong { color: var(--tb-color-text-strong, #101828); }
+.order-step__copy small { font-size: 12px; color: var(--tb-color-text-placeholder, #98a2b3); white-space: nowrap; }
+.order-step__line { flex: 1 1 auto; min-width: 18px; height: 1px; background: linear-gradient(90deg, var(--tb-color-border, #e4e7ec), var(--tb-color-border-subtle, #edf0f4)); }
 
-.order-submit-row { align-items: center; justify-content: flex-end; gap: 12px; }
-.order-submit-hint { font-size: 12px; color: var(--text-placeholder); }
-.order-submit-hint.is-ready { color: var(--success); }
+.order-submit-row { align-items: center; justify-content: flex-end; gap: 12px; padding-top: 14px; border-top: 1px solid var(--tb-color-border-subtle, #edf0f4); }
+.order-submit-hint { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--tb-color-text-placeholder, #98a2b3); }
+.order-submit-hint::before { width: 6px; height: 6px; content: ""; background: currentColor; border-radius: 50%; opacity: .7; }
+.order-submit-hint.is-ready { color: var(--tb-color-success, #16855b); }
 
 @media (max-width: 720px) {
   .order-steps { flex-direction: column; align-items: stretch; gap: 8px; }
   .order-step__line { width: 1px; height: 10px; min-width: 0; margin-left: 13px; flex: 0 0 10px; }
   .order-submit-row { flex-direction: column-reverse; align-items: stretch; }
+  .order-submit-hint { justify-content: center; }
 }
 
 .task-log-collapse { margin-top: 18px; }
@@ -267,7 +279,13 @@ onBeforeUnmount(() => pollTimer && window.clearInterval(pollTimer))
 .task-log-live { font-size: 12px; color: var(--success); }
 .task-log-count { font-size: 12px; color: var(--text-placeholder); }
 .task-log-tools { display: flex; justify-content: flex-end; margin-bottom: 6px; }
-.task-log-body { max-height: 220px; overflow-y: auto; padding: 10px 12px; background: #111821; border-radius: 6px; font: 12px/1.8 Consolas, monospace; }
+.task-log-body {
+  max-height: 220px; overflow-y: auto; padding: 12px 14px;
+  background: #0f172a; border: 1px solid rgba(148, 163, 184, .18);
+  border-radius: var(--tb-radius-md, 10px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .04);
+  font: 12px/1.8 var(--tb-font-mono, Consolas, monospace);
+}
 .task-log-row { display: flex; gap: 10px; color: #d7dde7; }
 .task-log-index { flex: 0 0 20px; color: #667085; user-select: none; }
 .task-log-empty { color: #667085; }

@@ -18,6 +18,7 @@ data/inventories/*.candidate.xlsx
 data/companies/
 data/images/
 data/pdf_jobs/
+data/cache/
 __pycache__/
 *.py[cod]
 .pytest_cache/
@@ -34,6 +35,7 @@ bridge/runtime/site_table.json
 bridge/runtime/region_sessions.json
 bridge/test/.smoke-data/
 bridge/node_modules/
+pi-agent/node_modules/
 
 
 # bridge 运行时数据：只忽略会话与缓存

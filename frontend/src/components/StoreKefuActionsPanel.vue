@@ -126,7 +126,7 @@ onMounted(load)
       <span class="actions-summary">{{ summary }}</span>
     </div>
 
-    <el-table v-loading="loading" :data="items" row-key="id" stripe>
+    <el-table v-loading="loading" :data="items" row-key="id" stripe scrollbar-always-on>
       <el-table-column label="时间" width="118">
         <template #default="scope">{{ formatTime(scope.row.created_at) }}</template>
       </el-table-column>
@@ -176,9 +176,10 @@ onMounted(load)
           >立即重试</el-button>
         </template>
       </el-table-column>
+      <template #empty>
+        <el-empty :image-size="62" description="还没有操作记录" />
+      </template>
     </el-table>
-
-    <el-empty v-if="!loading && !items.length" description="还没有操作记录" />
 
     <el-drawer v-model="drawerVisible" title="操作详情" size="min(680px, 100vw)" destroy-on-close>
       <template v-if="active">
@@ -239,7 +240,7 @@ onMounted(load)
 }
 
 .actions-summary {
-  color: var(--text-muted, #6b7280);
+  color: var(--tb-color-text-muted, #667085);
   font-size: 12px;
 }
 
@@ -252,13 +253,14 @@ onMounted(load)
 
 .actions-id {
   display: block;
-  color: var(--text-muted, #9ca3af);
+  color: var(--tb-color-text-placeholder, #98a2b3);
   font-size: 11px;
-  font-family: Consolas, Menlo, monospace;
+  font-family: var(--tb-font-mono, Consolas, monospace);
 }
 
 .detail-title {
   margin: 18px 0 8px;
+  color: var(--tb-color-text-strong, #101828);
   font-size: 13px;
 }
 
@@ -266,11 +268,11 @@ onMounted(load)
   margin: 0;
   max-height: 240px;
   overflow: auto;
-  padding: 10px;
-  border-radius: 8px;
+  padding: 12px;
+  border: 1px solid rgba(148, 163, 184, .18);
+  border-radius: var(--tb-radius-md, 10px);
   background: #0f172a;
   color: #e2e8f0;
-  font-size: 12px;
-  line-height: 1.5;
+  font: 12px/1.55 var(--tb-font-mono, Consolas, monospace);
 }
 </style>

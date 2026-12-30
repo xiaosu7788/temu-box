@@ -99,6 +99,57 @@ class FeishuInventoryItem(Base):
     )
 
 
+class FeishuTableSource(Base):
+    __tablename__ = "feishu_table_sources"
+    __table_args__ = (UniqueConstraint("company_id", "wiki_url", name="uq_feishu_table_source_url"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    company_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    wiki_url: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    table_role: Mapped[str] = mapped_column(String(32), nullable=False, default="custom", server_default="custom")
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=sa_true())
+    sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=100, server_default="100")
+    last_synced_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+
+
+class FeishuTableSnapshot(Base):
+    __tablename__ = "feishu_table_snapshots"
+    source_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    company_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    node_title: Mapped[str] = mapped_column(String(255), nullable=False, default="", server_default="")
+    columns_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]", server_default="[]")
+    record_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    synced_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+
+
+class FeishuTableRecord(Base):
+    __tablename__ = "feishu_table_records"
+    source_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    record_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    position: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    payload_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}", server_default="{}")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+
+
 class InventoryExclusion(Base):
     __tablename__ = "inventory_exclusions"
     company_id: Mapped[int] = mapped_column(Integer, primary_key=True, server_default="1", index=True)
@@ -1734,6 +1785,291 @@ def delete_feishu_inventory_snapshot(company_id: Optional[int] = None) -> int:
         removed = query.delete(synchronize_session=False)
         snapshot_query.delete(synchronize_session=False)
         return int(removed or 0)
+
+
+def _feishu_table_source_dict(row: FeishuTableSource) -> dict:
+    return {
+        "id": int(row.id),
+        "company_id": int(row.company_id or 0),
+        "name": row.name or "",
+        "wiki_url": row.wiki_url or "",
+        "table_role": row.table_role or "custom",
+        "is_primary": (row.table_role or "custom") == "inventory",
+        "enabled": bool(row.enabled),
+        "sort_order": int(row.sort_order or 0),
+        "last_synced_at": row.last_synced_at.isoformat() if row.last_synced_at else "",
+        "last_error": row.last_error or "",
+        "created_at": row.created_at.isoformat() if row.created_at else "",
+        "updated_at": row.updated_at.isoformat() if row.updated_at else "",
+    }
+
+
+def list_feishu_table_sources(
+    company_id: Optional[int] = None,
+    *,
+    include_disabled: bool = True,
+) -> list[dict]:
+    with db_session() as session:
+        statement = select(FeishuTableSource).order_by(
+            FeishuTableSource.sort_order,
+            FeishuTableSource.id,
+        )
+        if company_id is not None:
+            statement = statement.where(FeishuTableSource.company_id == int(company_id))
+        if not include_disabled:
+            statement = statement.where(FeishuTableSource.enabled.is_(True))
+        return [_feishu_table_source_dict(row) for row in session.scalars(statement).all()]
+
+
+def get_feishu_table_source(source_id: int) -> Optional[dict]:
+    with db_session() as session:
+        row = session.get(FeishuTableSource, int(source_id))
+        return _feishu_table_source_dict(row) if row else None
+
+
+def get_feishu_primary_table_source(company_id: Optional[int]) -> Optional[dict]:
+    if company_id is None:
+        return None
+    with db_session() as session:
+        row = session.scalars(
+            select(FeishuTableSource)
+            .where(
+                FeishuTableSource.company_id == int(company_id),
+                FeishuTableSource.table_role == "inventory",
+            )
+            .order_by(FeishuTableSource.id)
+            .limit(1)
+        ).first()
+        return _feishu_table_source_dict(row) if row else None
+
+
+def ensure_feishu_primary_table_source(
+    company_id: Optional[int],
+    wiki_url: str,
+    source_name: str,
+) -> Optional[dict]:
+    if company_id is None:
+        return None
+    cid = int(company_id)
+    now = datetime.now(timezone.utc)
+    with db_session() as session:
+        existing = session.scalars(
+            select(FeishuTableSource)
+            .where(
+                FeishuTableSource.company_id == cid,
+                FeishuTableSource.table_role == "inventory",
+            )
+            .order_by(FeishuTableSource.id)
+            .limit(1)
+        ).first()
+        if existing:
+            if not (existing.wiki_url or "").strip() and (wiki_url or "").strip():
+                existing.wiki_url = wiki_url.strip()
+                existing.updated_at = now
+                session.flush()
+            return _feishu_table_source_dict(existing)
+        normalized_url = (wiki_url or "").strip()
+        if normalized_url:
+            same_url = session.scalars(
+                select(FeishuTableSource).where(
+                    FeishuTableSource.company_id == cid,
+                    FeishuTableSource.wiki_url == normalized_url,
+                )
+            ).first()
+            if same_url:
+                same_url.table_role = "inventory"
+                same_url.sort_order = 0
+                same_url.updated_at = now
+                session.flush()
+                return _feishu_table_source_dict(same_url)
+        row = FeishuTableSource(
+            company_id=cid,
+            name=(source_name or "SKU基础信息表").strip() or "SKU基础信息表",
+            wiki_url=normalized_url,
+            table_role="inventory",
+            enabled=True,
+            sort_order=0,
+            last_error="",
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(row)
+        session.flush()
+        return _feishu_table_source_dict(row)
+
+
+def create_feishu_table_source(
+    company_id: int,
+    name: str,
+    wiki_url: str,
+    *,
+    enabled: bool = True,
+) -> dict:
+    cid = int(company_id)
+    now = datetime.now(timezone.utc)
+    with db_session() as session:
+        max_sort = session.scalar(
+            select(func.max(FeishuTableSource.sort_order)).where(FeishuTableSource.company_id == cid)
+        )
+        row = FeishuTableSource(
+            company_id=cid,
+            name=name,
+            wiki_url=wiki_url,
+            table_role="custom",
+            enabled=bool(enabled),
+            sort_order=int(max_sort or 0) + 10,
+            last_error="",
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(row)
+        session.flush()
+        return _feishu_table_source_dict(row)
+
+
+def update_feishu_table_source(source_id: int, **fields) -> Optional[dict]:
+    allowed = {"name", "wiki_url", "enabled", "sort_order", "table_role", "last_synced_at", "last_error"}
+    now = datetime.now(timezone.utc)
+    with db_session() as session:
+        row = session.get(FeishuTableSource, int(source_id))
+        if not row:
+            return None
+        for key, value in fields.items():
+            if key in allowed:
+                setattr(row, key, value)
+        row.updated_at = now
+        session.flush()
+        return _feishu_table_source_dict(row)
+
+
+def mark_feishu_table_source_synced(source_id: int) -> None:
+    with db_session() as session:
+        row = session.get(FeishuTableSource, int(source_id))
+        if not row:
+            return
+        now = datetime.now(timezone.utc)
+        row.last_synced_at = now
+        row.last_error = ""
+        row.updated_at = now
+
+
+def mark_feishu_table_source_error(source_id: int, error: str) -> None:
+    with db_session() as session:
+        row = session.get(FeishuTableSource, int(source_id))
+        if not row:
+            return
+        row.last_error = str(error or "")[:2000]
+        row.updated_at = datetime.now(timezone.utc)
+
+
+def delete_feishu_table_source(source_id: int) -> bool:
+    with db_session() as session:
+        row = session.get(FeishuTableSource, int(source_id))
+        if not row:
+            return False
+        session.query(FeishuTableRecord).filter(
+            FeishuTableRecord.source_id == int(source_id)
+        ).delete(synchronize_session=False)
+        session.query(FeishuTableSnapshot).filter(
+            FeishuTableSnapshot.source_id == int(source_id)
+        ).delete(synchronize_session=False)
+        session.delete(row)
+        return True
+
+
+def _feishu_table_snapshot_dict(row: FeishuTableSnapshot) -> dict:
+    try:
+        columns = json.loads(row.columns_json or "[]")
+    except (json.JSONDecodeError, TypeError):
+        columns = []
+    if not isinstance(columns, list):
+        columns = []
+    return {
+        "source_id": int(row.source_id),
+        "company_id": int(row.company_id or 0),
+        "node_title": row.node_title or "",
+        "columns": [str(column) for column in columns if str(column)],
+        "record_count": int(row.record_count or 0),
+        "synced_at": row.synced_at.isoformat() if row.synced_at else "",
+    }
+
+
+def save_feishu_table_snapshot(
+    source_id: int,
+    company_id: int,
+    records: list[dict],
+    columns: list[str],
+    *,
+    node_title: str = "",
+    record_count: int = 0,
+) -> dict:
+    sid = int(source_id)
+    cid = int(company_id)
+    now = datetime.now(timezone.utc)
+    with db_session() as session:
+        snapshot = session.get(FeishuTableSnapshot, sid)
+        if snapshot is None:
+            snapshot = FeishuTableSnapshot(source_id=sid, company_id=cid)
+            session.add(snapshot)
+        snapshot.company_id = cid
+        snapshot.node_title = (node_title or "")[:255]
+        snapshot.columns_json = json.dumps(
+            [str(column) for column in columns if str(column)],
+            ensure_ascii=False,
+        )
+        snapshot.record_count = int(record_count or len(records))
+        snapshot.synced_at = now
+        session.query(FeishuTableRecord).filter(
+            FeishuTableRecord.source_id == sid
+        ).delete(synchronize_session=False)
+        for position, record in enumerate(records):
+            record_id = str(record.get("record_id") or f"row-{position + 1}")[:255]
+            session.add(
+                FeishuTableRecord(
+                    source_id=sid,
+                    record_id=record_id,
+                    position=position,
+                    payload_json=json.dumps(record, ensure_ascii=False),
+                    updated_at=now,
+                )
+            )
+        session.flush()
+        return _feishu_table_snapshot_dict(snapshot)
+
+
+def get_feishu_table_snapshot(source_id: int) -> Optional[dict]:
+    with db_session() as session:
+        row = session.get(FeishuTableSnapshot, int(source_id))
+        return _feishu_table_snapshot_dict(row) if row else None
+
+
+def load_feishu_table_records(source_id: int) -> list[dict]:
+    with db_session() as session:
+        rows = session.scalars(
+            select(FeishuTableRecord)
+            .where(FeishuTableRecord.source_id == int(source_id))
+            .order_by(FeishuTableRecord.position, FeishuTableRecord.record_id)
+        ).all()
+        records = []
+        for row in rows:
+            try:
+                payload = json.loads(row.payload_json or "{}")
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if isinstance(payload, dict):
+                payload.setdefault("record_id", row.record_id)
+                records.append(payload)
+        return records
+
+
+def delete_feishu_table_snapshot(source_id: int) -> None:
+    with db_session() as session:
+        session.query(FeishuTableRecord).filter(
+            FeishuTableRecord.source_id == int(source_id)
+        ).delete(synchronize_session=False)
+        session.query(FeishuTableSnapshot).filter(
+            FeishuTableSnapshot.source_id == int(source_id)
+        ).delete(synchronize_session=False)
 
 
 def load_half_entries(company_id: int) -> dict:

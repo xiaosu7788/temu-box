@@ -8,6 +8,7 @@ on:
       - "backend/**"
       - "frontend/**"
       - "bridge/**"
+      - "pi-agent/**"
       - "docker/**"
       - "docker-compose.yml"
       - "VERSION"
@@ -48,6 +49,9 @@ jobs:
           - service: bridge
             dockerfile: bridge/Dockerfile
             context: ./bridge
+          - service: pi-agent
+            dockerfile: docker/pi-agent.Dockerfile
+            context: .
     steps:
       - name: 检出代码
         uses: actions/checkout@v4

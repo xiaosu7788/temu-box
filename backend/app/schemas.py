@@ -297,6 +297,18 @@ class FeishuColumnWidthsPayload(BaseModel):
     widths: Dict[str, int] = Field(default_factory=dict)
 
 
+class FeishuTableCreatePayload(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    wiki_url: str = Field(min_length=1, max_length=2048)
+    enabled: bool = True
+
+
+class FeishuTableUpdatePayload(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    wiki_url: str = Field(min_length=1, max_length=2048)
+    enabled: Optional[bool] = None
+
+
 class PdfToolSettingsPayload(BaseModel):
     """PDF 工具共享服务参数。"""
 

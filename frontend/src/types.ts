@@ -1174,6 +1174,37 @@ export interface FeishuColumnWidthsPayload {
   widths: Record<string, number>
 }
 
+export interface FeishuTableSource {
+  id: number
+  company_id: number
+  name: string
+  wiki_url: string
+  table_role: 'inventory' | 'custom'
+  is_primary: boolean
+  enabled: boolean
+  sort_order: number
+  last_synced_at: string
+  synced_at: string
+  record_count: number
+  column_count: number
+  configured: boolean
+  last_error: string
+  syncing?: boolean
+  sync_started_at?: string
+  created_at: string
+  updated_at: string
+}
+
+export interface FeishuTableRecordsResponse {
+  source: FeishuTableSource
+  columns: string[]
+  total: number
+  page: number
+  page_size: number
+  total_pages: number
+  items: SkuResult[]
+}
+
 export interface CleanupResult {
   skipped?: boolean
   reason?: string

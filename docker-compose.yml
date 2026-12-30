@@ -99,6 +99,10 @@ services:
       UPDATER_TOKEN: ${UPDATER_TOKEN:-}
       # 店铺管理模块：bridge 内网地址（留空 = 该模块返回 503 未配置）
       STORE_BRIDGE_URL: ${STORE_BRIDGE_URL:-http://bridge:8898}
+      # Agent 生图 Pi sidecar 内网地址
+      PI_AGENT_URL: ${PI_AGENT_URL:-http://pi-agent:8090}
+      PI_AGENT_TOKEN: ${PI_AGENT_TOKEN:-}
+      PI_AGENT_TIMEOUT: ${PI_AGENT_TIMEOUT:-600}
       # 飞书 Wiki 库存源；凭证也可在后台「系统设置 -> 飞书设置」维护。
       FEISHU_APP_ID: ${FEISHU_APP_ID:-}
       FEISHU_APP_SECRET: ${FEISHU_APP_SECRET:-}
@@ -167,6 +171,31 @@ services:
         condition: service_healthy
       backend:
         condition: service_healthy
+
+  # Pi Agent：只在内网提供 SSE 服务，不 publish 端口。
+  # PI_AGENT_TOKEN 必须与 backend 配置一致，否则 Agent 生图不可用。
+  pi-agent:
+    image: ${TEMUBOX_PI_AGENT_IMAGE:-ghcr.io/xiaosu7788/temu-box-pi-agent:latest}
+    build:
+      context: .
+      dockerfile: docker/pi-agent.Dockerfile
+    restart: unless-stopped
+    environment:
+      PI_AGENT_PORT: 8090
+      PI_AGENT_TOKEN: ${PI_AGENT_TOKEN:-}
+      PI_TOOL_BRIDGE_URL: http://backend:8089
+      PI_TOOL_BRIDGE_TOKEN: ${PI_AGENT_TOKEN:-}
+      PI_TELEMETRY: "0"
+      PI_SKIP_VERSION_CHECK: "1"
+      PI_OFFLINE: "1"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8090/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
 
   frontend:
     image: ${TEMUBOX_FRONTEND_IMAGE:-ghcr.io/xiaosu7788/temu-box-frontend:latest}

@@ -221,10 +221,7 @@ onMounted(load)
 
 <template>
   <div class="admin-page">
-    <AdminPageHeader
-      :title="tool?.name ? `${tool.name} · ${code === 'pdf-tools' ? '运行限制' : '参数'}` : '工具参数'"
-      :description="code === 'pdf-tools' ? '全局运行限制，所有公司共用，保存后立即生效。' : '按公司隔离：切到哪家公司，这里改的就是那家公司的参数。'"
-    >
+    <AdminPageHeader>
       <template #actions>
         <el-tag v-if="tool?.has_config && meta" size="small" :type="meta.customized ? 'warning' : 'info'" effect="plain">
           {{ meta.customized ? `自定义 v${meta.version}` : '默认参数' }}
@@ -490,7 +487,8 @@ onMounted(load)
 .tool-config { display: flex; flex-direction: column; gap: 16px; }
 
 .config-block {
-  padding: 16px; background: #fff; border: 1px solid var(--border); border-radius: 12px;
+  padding: 16px; background: var(--tb-color-surface, #fff); border: 1px solid var(--tb-color-border, #e4e7ec); border-radius: var(--tb-radius-lg, 12px);
+  box-shadow: var(--tb-shadow-xs, 0 1px 2px rgba(16, 24, 40, .05));
   display: flex; flex-direction: column; gap: 12px;
 }
 .config-block h3 { margin: 0; font-size: 14px; color: var(--text-strong); }
@@ -511,7 +509,7 @@ onMounted(load)
 .fee-title { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; font-size: 12px; font-weight: 600; color: var(--text-regular); }
 
 .tier-list { display: flex; flex-direction: column; gap: 12px; }
-.tier-card { padding: 12px; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 10px; display: flex; flex-direction: column; gap: 10px; }
+.tier-card { padding: 12px; background: var(--tb-color-surface-subtle, #f8fafc); border: 1px solid var(--tb-color-border, #e4e7ec); border-radius: var(--tb-radius-md, 10px); display: flex; flex-direction: column; gap: 10px; }
 .tier-card__head { display: flex; align-items: center; gap: 12px; }
 .tier-card__nums { display: flex; gap: 16px; flex-wrap: wrap; }
 .tier-card__nums label { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--text-muted); }
@@ -527,7 +525,7 @@ onMounted(load)
 .preview-table table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .preview-table th, .preview-table td { padding: 6px 8px; border: 1px solid var(--border); text-align: right; }
 .preview-table th:first-child, .preview-table td:first-child { text-align: left; }
-.preview-table thead th { color: var(--text-muted); background: #fafbfd; text-align: center; }
+.preview-table thead th { color: var(--tb-color-text-muted, #667085); background: var(--tb-color-surface-subtle, #f8fafc); text-align: center; }
 .preview-table thead th:first-child { text-align: left; }
-.preview-table .rmb { color: var(--primary); font-weight: 600; background: #f2f7ff; }
+.preview-table .rmb { color: var(--tb-color-primary, #2563eb); font-weight: 600; background: var(--tb-color-primary-softer, #f5f8ff); }
 </style>

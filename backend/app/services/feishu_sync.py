@@ -4,8 +4,8 @@ import logging
 import threading
 from datetime import datetime, timedelta, timezone
 
-from app.database import get_feishu_inventory_snapshot, list_feishu_inventory_company_ids
-from app.services import feishu_inventory, system
+from app.database import get_feishu_inventory_snapshot
+from app.services import feishu_inventory, feishu_tables, system
 
 
 logger = logging.getLogger("temubox.feishu_sync")
@@ -63,23 +63,34 @@ class FeishuSyncScheduler:
             return self.last_result
 
         interval_hours = max(1, int(settings.get("feishu_sync_interval_hours", 24)))
-        company_ids = list_feishu_inventory_company_ids()
-        if not company_ids:
+        sources = [
+            source for source in feishu_tables.list_enabled_sources()
+            if str(source.get("wiki_url") or "").strip()
+        ]
+        if not sources:
             self.last_result = {"skipped": True, "reason": "no_bound_company"}
             self.last_error = ""
             return self.last_result
 
         synced: dict[str, int] = {}
         errors: list[str] = []
-        for company_id in company_ids:
-            if not force and not self._is_due(company_id, interval_hours):
+        for source in sources:
+            if feishu_tables.is_syncing(int(source["id"])):
+                continue
+            if not force and not feishu_tables.source_due(source, interval_hours):
                 continue
             try:
-                catalog = feishu_inventory.load_catalog(company_id, force=True)
-                synced[str(company_id)] = len(catalog)
+                result = feishu_tables.sync_source(int(source["id"]), force=True)
+                synced[f"{source['company_id']}:{source['id']}"] = int(
+                    result.get("record_count") or result.get("sku_count") or 0
+                )
             except Exception as exc:  # noqa: BLE001 - 单家公司失败不阻断其它公司
-                errors.append(f"公司 {company_id}: {exc}")
-                logger.exception("飞书库存定时同步失败，company_id=%s", company_id)
+                errors.append(f"{source.get('name') or source.get('id')}: {exc}")
+                logger.exception(
+                    "飞书数据表定时同步失败，company_id=%s source_id=%s",
+                    source.get("company_id"),
+                    source.get("id"),
+                )
 
         self.last_run_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         self.last_error = "；".join(errors)

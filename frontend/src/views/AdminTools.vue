@@ -11,7 +11,6 @@ import { Box, Coin, Document, EditPen, Grid, Money, Odometer, Refresh, Search, S
 import { getAdminTools, resetAdminToolTitle, updateAdminToolTitle } from '../api'
 import type { ToolCard } from '../api'
 import { confirmAction, notifyError, notifySuccess } from '../feedback'
-import AdminPageHeader from '../components/AdminPageHeader.vue'
 
 const router = useRouter()
 const loading = ref(false)
@@ -51,6 +50,11 @@ function iconOf(tool: ToolCard) {
 
 function open(tool: ToolCard) {
   router.push(`/admin/tools/${tool.code}`)
+}
+
+function clearFilters() {
+  keyword.value = ''
+  activeCategory.value = '全部'
 }
 
 function replaceTool(updated: ToolCard) {
@@ -117,15 +121,6 @@ onMounted(load)
 
 <template>
   <div class="admin-page">
-    <AdminPageHeader
-      title="工具管理"
-      description="工具标题和参数按公司隔离。点「编辑」可修改标题并同步到用户端，点卡片进入参数配置。"
-    >
-      <template #actions>
-        <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
-      </template>
-    </AdminPageHeader>
-
     <div class="tools-toolbar">
       <div class="tools-tabs">
         <button
@@ -134,13 +129,17 @@ onMounted(load)
           type="button"
           class="tools-tab"
           :class="{ on: activeCategory === tab.key }"
+          :aria-pressed="activeCategory === tab.key"
           @click="activeCategory = tab.key"
         >
           {{ tab.label }}
           <span class="tools-tab__count">{{ tab.count }}</span>
         </button>
       </div>
-      <el-input v-model="keyword" :prefix-icon="Search" clearable placeholder="搜索工具…" class="tools-search" />
+      <div class="tools-toolbar__actions">
+        <el-input v-model="keyword" :prefix-icon="Search" clearable placeholder="搜索工具…" class="tools-search" />
+        <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
+      </div>
     </div>
 
     <div v-loading="loading" class="tools-grid">
@@ -173,7 +172,9 @@ onMounted(load)
           <span class="tool-card__action">{{ tool.has_config || tool.has_runtime_settings ? '配置参数 →' : '查看 →' }}</span>
         </span>
       </article>
-      <el-empty v-if="!loading && !filtered.length" description="没有匹配的工具" />
+      <el-empty v-if="!loading && !filtered.length" class="tools-empty" description="没有匹配的工具">
+        <el-button v-if="keyword || activeCategory !== '全部'" @click="clearFilters">清除筛选</el-button>
+      </el-empty>
     </div>
 
     <el-dialog v-model="titleDialogVisible" title="编辑工具标题" width="min(480px, 94vw)" :close-on-click-modal="false">
@@ -193,45 +194,66 @@ onMounted(load)
 </template>
 
 <style scoped>
-.tools-toolbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+.tools-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
 .tools-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
 .tools-tab {
   display: inline-flex; align-items: center; gap: 6px;
-  padding: 5px 12px; color: var(--text-regular); background: #fff;
-  border: 1px solid var(--border); border-radius: 8px; font-size: 13px; cursor: pointer;
-  transition: color .15s ease, border-color .15s ease, background .15s ease;
+  min-height: 32px; padding: 5px 12px; color: var(--tb-color-text, #344054); background: var(--tb-color-surface, #fff);
+  border: 1px solid var(--tb-color-border, #e4e7ec); border-radius: var(--tb-radius-sm, 8px);
+  font-size: 13px; font-weight: 500; cursor: pointer;
+  transition: color var(--tb-motion-fast, 120ms) ease, border-color var(--tb-motion-fast, 120ms) ease, background-color var(--tb-motion-fast, 120ms) ease, box-shadow var(--tb-motion-fast, 120ms) ease;
 }
-.tools-tab:hover { color: var(--primary); border-color: #c7d7f5; }
-.tools-tab.on { color: var(--primary); background: #f2f7ff; border-color: #c7d7f5; font-weight: 600; }
-.tools-tab__count { color: var(--text-muted); font-size: 12px; font-weight: 400; }
-.tools-search { width: 240px; margin-left: auto; }
+.tools-tab:hover { color: var(--tb-color-primary, #2563eb); border-color: #c7d7f5; background: var(--tb-color-primary-softer, #f5f8ff); }
+.tools-tab.on { color: var(--tb-color-primary, #2563eb); background: var(--tb-color-primary-soft, #eef4ff); border-color: rgba(37, 99, 235, .28); font-weight: 600; }
+.tools-tab:focus-visible { outline: 2px solid rgba(37, 99, 235, .3); outline-offset: 1px; }
+.tools-tab__count { color: var(--tb-color-text-muted, #667085); font-size: 11px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.tools-tab.on .tools-tab__count { color: var(--tb-color-primary, #2563eb); }
+.tools-toolbar__actions { display: flex; align-items: center; gap: 8px; margin-left: auto; min-width: 0; }
+.tools-search { width: 240px; }
 
 .tools-grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); }
+.tools-empty { grid-column: 1 / -1; }
 .tool-card {
   display: flex; flex-direction: column; align-items: flex-start; gap: 6px;
-  padding: 18px; text-align: left; background: #fff;
-  border: 1px solid var(--border); border-radius: 12px; cursor: pointer;
-  transition: border-color .15s ease, box-shadow .15s ease, transform .15s ease;
+  padding: 18px; text-align: left; background: var(--tb-color-surface, #fff);
+  border: 1px solid var(--tb-color-border, #e4e7ec); border-radius: var(--tb-radius-lg, 12px);
+  box-shadow: var(--tb-shadow-xs, 0 1px 2px rgba(16, 24, 40, .05));
+  cursor: pointer;
+  transition: border-color var(--tb-motion-fast, 120ms) ease, box-shadow var(--tb-motion-base, 180ms) ease, transform var(--tb-motion-base, 180ms) var(--tb-ease-out, ease);
 }
-.tool-card:hover { border-color: #c7d7f5; box-shadow: 0 6px 18px rgba(31, 78, 168, .08); transform: translateY(-1px); }
+.tool-card:hover { border-color: rgba(37, 99, 235, .28); box-shadow: var(--tb-shadow-md, 0 8px 24px rgba(16, 24, 40, .08)); transform: translateY(-2px); }
 .tool-card:focus-visible { outline: 2px solid color-mix(in srgb, var(--primary) 45%, transparent); outline-offset: 2px; }
 .tool-card__header { display: flex; align-items: flex-start; justify-content: space-between; width: 100%; }
 .tool-card__header .el-button { color: var(--text-muted); }
 .tool-card__icon {
   display: inline-flex; align-items: center; justify-content: center;
-  width: 40px; height: 40px; color: var(--primary);
-  background: #eef4ff; border-radius: 10px;
+  width: 42px; height: 42px; color: var(--tb-color-primary, #2563eb);
+  background: var(--tb-color-primary-soft, #eef4ff); border-radius: 11px;
+  transition: transform var(--tb-motion-base, 180ms) var(--tb-ease-out, ease), background-color var(--tb-motion-fast, 120ms) ease;
 }
+.tool-card:hover .tool-card__icon { background: #e1ecff; transform: scale(1.04); }
 .tool-card__title-row { display: flex; align-items: center; gap: 7px; min-width: 0; }
-.tool-card__name { font-size: 15px; font-weight: 600; color: var(--text-strong); }
-.tool-card__title-custom { padding: 1px 6px; color: #8a4b00; background: #fff7e6; border: 1px solid #f5c77e; border-radius: 999px; font-size: 10px; font-weight: 500; }
-.tool-card__desc { font-size: 12px; line-height: 1.6; color: var(--text-muted); }
+.tool-card__name { font-size: 15px; font-weight: 600; color: var(--tb-color-text-strong, #101828); }
+.tool-card__title-custom { padding: 2px 7px; color: #8a4b00; background: var(--tb-color-warning-soft, #fbf1e6); border: 1px solid rgba(217, 119, 6, .22); border-radius: var(--tb-radius-pill, 999px); font-size: 10px; font-weight: 500; }
+.tool-card__desc { font-size: 12px; line-height: 1.6; color: var(--tb-color-text-muted, #667085); }
 .tool-card__foot { display: flex; align-items: center; justify-content: space-between; width: 100%; margin-top: 8px; }
 .tool-card__badge {
-  padding: 1px 7px; color: var(--text-muted); background: #f2f4f8;
-  border: 1px solid var(--border); border-radius: 999px; font-size: 11px;
+  padding: 2px 8px; color: var(--tb-color-text-muted, #667085); background: var(--tb-color-surface-subtle, #f8fafc);
+  border: 1px solid var(--tb-color-border, #e4e7ec); border-radius: var(--tb-radius-pill, 999px); font-size: 11px;
 }
-.tool-card__badge.custom { color: #8a4b00; background: #fff7e6; border-color: #f5c77e; }
-.tool-card__action { font-size: 12px; color: var(--primary); }
+.tool-card__badge.custom { color: #8a4b00; background: var(--tb-color-warning-soft, #fbf1e6); border-color: rgba(217, 119, 6, .22); }
+.tool-card__action { font-size: 12px; font-weight: 500; color: var(--tb-color-primary, #2563eb); }
 .title-edit-help { margin: 2px 0 0; padding: 10px 12px; color: var(--text-muted); background: var(--surface-subtle); border-radius: 8px; font-size: 12px; line-height: 1.6; }
+
+@media (max-width: 720px) {
+  .tools-toolbar { align-items: stretch; flex-direction: column; }
+  .tools-toolbar__actions { width: 100%; margin-left: 0; }
+  .tools-search { flex: 1; width: auto; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tool-card,
+  .tool-card__icon,
+  .tools-tab { transition: none !important; }
+}
 </style>

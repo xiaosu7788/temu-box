@@ -9,7 +9,7 @@ const query = ref('')
 const items = ref<WeightHeadcostItem[]>([])
 const total = ref(0)
 const page = ref(1)
-const pageSize = 30
+const pageSize = 10
 const loading = ref(false)
 
 async function load() {
@@ -43,7 +43,7 @@ onMounted(() => { void load() })
 
     <section class="section-band half-headcost-content">
       <div class="section-heading"><div><h2>名单数据</h2><p>共 {{ total }} 个编号</p></div></div>
-      <el-table v-loading="loading" :data="items" stripe>
+      <el-table v-loading="loading" :data="items" stripe scrollbar-always-on>
         <el-table-column prop="sku" label="编号" min-width="200" />
         <el-table-column label="克重(g)" width="130" align="right" header-align="right">
           <template #default="scope"><span class="tabular-num">{{ scope.row.weight_g.toFixed(2) }}</span></template>

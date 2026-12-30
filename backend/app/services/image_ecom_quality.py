@@ -8,7 +8,9 @@ from __future__ import annotations
 import io
 import json
 import logging
+import re
 import threading
+import unicodedata
 from collections import deque
 from datetime import timedelta
 from typing import Optional
@@ -597,13 +599,144 @@ def _sanitize_vision_report(value: object) -> Optional[dict]:
             metrics[key] = max(0, min(100, int(round(float(raw_metric)))))
         except (TypeError, ValueError):
             continue
-    return {
+    observed_text: list[str] = []
+    has_observed_text = isinstance(value.get("observed_text"), (str, list))
+    raw_observed = value.get("observed_text")
+    if isinstance(raw_observed, str):
+        raw_observed = [raw_observed]
+    if isinstance(raw_observed, list):
+        for item in raw_observed[:20]:
+            text_value = image_studio._safe_text(item, 160).strip()
+            if text_value and text_value not in observed_text:
+                observed_text.append(text_value)
+    report = {
         "passed": passed,
         "score": score,
         "summary": summary or ("视觉质检通过" if passed else "视觉质检发现问题"),
         "issues": issues,
         "metrics": metrics,
     }
+    if has_observed_text:
+        report["observed_text"] = observed_text
+    return report
+
+
+def _normalized_visible_text(value: object) -> str:
+    normalized = unicodedata.normalize("NFKC", str(value or "")).casefold()
+    normalized = normalized.replace("×", "x").replace("✕", "x")
+    return "".join(
+        character
+        for character in normalized
+        if character.isalnum()
+    )
+
+
+def _expected_visible_copy(slot: dict) -> list[str]:
+    copy = slot.get("copy") if isinstance(slot.get("copy"), dict) else {}
+    values: list[str] = []
+    for key in ("headline", "subtitle", "price", "dimensions"):
+        text_value = image_studio._safe_text(copy.get(key), 160).strip()
+        if text_value:
+            values.append(text_value)
+    for key in ("selling_points", "labels"):
+        entries = copy.get(key)
+        if isinstance(entries, list):
+            values.extend(
+                text_value
+                for entry in entries[:8]
+                if (text_value := image_studio._safe_text(entry, 120).strip())
+            )
+    steps = image_studio._safe_text(copy.get("usage_steps"), 800)
+    if steps:
+        values.extend(
+            line.strip()
+            for line in re.split(r"[\n;；]+", steps)
+            if line.strip()
+        )
+    result: list[str] = []
+    for item in values[:20]:
+        if _normalized_visible_text(item) and item not in result:
+            result.append(item)
+    return result
+
+
+def _apply_observed_text(
+    report: dict,
+    slot: dict,
+    *,
+    copy_language: object = "",
+    assert_no_extra_text: bool = True,
+) -> None:
+    if not isinstance(report, dict) or not isinstance(slot, dict):
+        return
+    raw_observed = report.get("observed_text")
+    if not isinstance(raw_observed, list):
+        return
+    observed = [
+        image_studio._safe_text(item, 160).strip()
+        for item in raw_observed[:20]
+        if image_studio._safe_text(item, 160).strip()
+    ]
+    expected = _expected_visible_copy(slot)
+    issues = report.get("issues")
+    if not isinstance(issues, list):
+        issues = []
+        report["issues"] = issues
+    existing_codes = {
+        str(item.get("code") or "").upper()
+        for item in issues
+        if isinstance(item, dict)
+    }
+    combined = _normalized_visible_text(" ".join(observed))
+    missing = [
+        item
+        for item in expected
+        if len(_normalized_visible_text(item)) >= 2
+        and _normalized_visible_text(item) not in combined
+    ]
+    if missing and "TEXT_COPY_MISMATCH" not in existing_codes:
+        issues.append({
+            "code": "TEXT_COPY_MISMATCH",
+            "severity": "warning",
+            "message": "成图未完整呈现预期文案：" + "、".join(missing[:3]),
+        })
+    if (
+        assert_no_extra_text
+        and not expected
+        and combined
+        and "TEXT_COPY_MISMATCH" not in existing_codes
+    ):
+        issues.append({
+            "code": "TEXT_COPY_MISMATCH",
+            "severity": "warning",
+            "message": "该槽位未设置文案，但成图中识别到可见文字。",
+        })
+
+    language = str(copy_language or "").casefold()
+    copy = slot.get("copy") if isinstance(slot.get("copy"), dict) else {}
+    headline = image_studio._safe_text(copy.get("headline"), 160).strip()
+    headline_cjk = sum(1 for character in headline if "\u4e00" <= character <= "\u9fff")
+    headline_words = len(re.findall(r"[A-Za-z0-9]+", headline))
+    selling_points = copy.get("selling_points") if isinstance(copy.get("selling_points"), list) else []
+    visible_items = len(expected)
+    expected_chars = sum(len(_normalized_visible_text(item)) for item in expected)
+    overload_reasons: list[str] = []
+    if (language == "zh" or headline_cjk > 0) and headline_cjk > 15:
+        overload_reasons.append(f"主标题约 {headline_cjk} 字")
+    if language == "en" and headline_words > 8:
+        overload_reasons.append(f"英文主标题约 {headline_words} 词")
+    if len(selling_points) > 3:
+        overload_reasons.append(f"卖点 {len(selling_points)} 条")
+    if visible_items > 7:
+        overload_reasons.append(f"文字项 {visible_items} 项")
+    if expected_chars > (130 if language == "zh" else 220):
+        overload_reasons.append(f"文字约 {expected_chars} 字符")
+    if overload_reasons and "TEXT_OVERLOAD" not in existing_codes:
+        issues.append({
+            "code": "TEXT_OVERLOAD",
+            "severity": "warning",
+            "message": "图片文案密度偏高：" + "、".join(overload_reasons),
+        })
 
 
 def _apply_composition_metrics(report: dict, visual_plan: object) -> None:
@@ -660,6 +793,8 @@ def _vision_asset_report(
     expected = {
         "slot_key": slot.get("slot_key"),
         "slot_title": slot.get("title"),
+        "section": slot.get("section"),
+        "detail_infographic_required": slot.get("section") == "detail",
         "template_id": slot.get("template_id"),
         "template_name": slot.get("template_name"),
         "size": slot.get("size"),
@@ -673,12 +808,13 @@ def _vision_asset_report(
         "copy": slot.get("copy"),
         "reference_states": project.get("reference_states"),
         "platform_rule": project.get("platform_rule"),
-        "compiled_prompt": image_studio._safe_text(slot.get("compiled_prompt"), 3500),
+        "compiled_prompt": image_studio._safe_text(slot.get("compiled_prompt"), 4200),
         "copy_language": project.get("copy_language"),
         "text_render_mode": project.get("text_render_mode"),
     }
     issues_schema = (
         '{"passed":true,"score":0,"summary":"",'
+        '"observed_text":[""],'
         '"metrics":{"subject_ratio_pct":0,"whitespace_pct":0},'
         '"issues":[{"code":"","severity":"warning|error","message":""}]}'
     )
@@ -700,6 +836,7 @@ def _vision_asset_report(
             "2. 是否存在畸形、缺失关键部件、重复错误产品或商品被裁切；"
             "3. 图片文字是否符合目标语言与 copy 中的预期文案、是否清晰可读、是否有乱码、遗漏、错译或虚构认证/数据，"
             "任何 CTA、Shop Now、立即购买按钮都算错误；没有提供文案的槽位出现额外宣传文字也要报告；"
+            "同时把图片中实际可见的文字逐项转录到 observed_text，保留原语言和数字，不要补全或推测；没有文字时返回空数组。"
             "4. 是否符合给定视觉风格、镜头与构图要求。商品与参考图是否同一 SKU 由独立身份检测处理，本项不要重复判断。"
             "5. 是否遵守该槽位的 visual_plan；参考图含多种产品形态时，成图不得意外带入未选中的其他形态或多辆车/多件商品并排。"
             "6. 请目测估计商品主体占画面面积的比例 subject_ratio_pct，以及未被主体、文字或道具占据的干净留白比例 "
@@ -707,9 +844,12 @@ def _vision_asset_report(
             "7. platform_rule.reserved_zones 中的区域必须保持空白，出现商品、文字、图标或道具时报告 RESERVED_ZONE_OCCUPIED。"
             "8. 存在 structure_spec 时，必须逐项检查 required_elements、information_elements 和 quality_rubric；"
             "缺少必需视觉元素或只完成任务名称而结构不符时报告 TEMPLATE_STRUCTURE_MISMATCH。"
+            "9. 若 section 为 detail 或 detail_infographic_required 为 true，成图必须呈现电商信息图结构，"
+            "包含清晰标题或信息区及至少两类信息组件或预留信息区（卖点标签、图标、步骤、对比或信任模块）；"
+            "只是单张产品照片或缺少信息图结构时报告 TEMPLATE_STRUCTURE_MISMATCH。"
             "issues.code 使用明确且稳定的代码：TEMPLATE_STRUCTURE_MISMATCH、CAMERA_ANGLE_MISMATCH、"
             "COMPOSITION_SUBJECT_RATIO、COMPOSITION_WHITESPACE_LOW、SUBJECT_CLIPPED、TEXT_COPY_MISMATCH、"
-            "TEXT_UNREADABLE、FORBIDDEN_CTA、INVENTED_CLAIM、STYLE_LOCK_DRIFT、RESERVED_ZONE_OCCUPIED。"
+            "TEXT_UNREADABLE、TEXT_OVERLOAD、FORBIDDEN_CTA、INVENTED_CLAIM、STYLE_LOCK_DRIFT、RESERVED_ZONE_OCCUPIED。"
             "任何模板用途、禁用 CTA、虚构信息、语言错误、预留区被占或严重构图偏离都报告为 error，轻微偏差报告为 warning。"
             f"本次生成要求：{json.dumps(expected, ensure_ascii=False)}"
         ),
@@ -734,6 +874,12 @@ def _vision_asset_report(
             "视觉质检响应格式无效。",
             "IMAGE_ECOM_QA_INVALID_RESPONSE",
         )
+    _apply_observed_text(
+        report,
+        slot,
+        copy_language=project.get("copy_language"),
+        assert_no_extra_text=bool(project.get("visible_text_known", True)),
+    )
     _apply_composition_metrics(report, slot.get("visual_plan"))
     return report
 
@@ -928,8 +1074,14 @@ def evaluate_job(job_id: str) -> Optional[dict]:
             return None
         settings = image_ecom._read_ecom_settings(session)
         assistant, channel = image_ecom._assistant_state(session, settings)
+        vision_channel = channel
+        if channel is not None:
+            try:
+                vision_channel = image_ecom._vision_channel(session, settings, channel)
+            except image_studio.ImageStudioError:
+                vision_channel = channel
         channel_payload = (
-            _vision_channel_payload(channel)
+            _vision_channel_payload(vision_channel)
             if settings.get("qa_enabled", True) and assistant["configured"]
             else None
         )
@@ -977,6 +1129,7 @@ def evaluate_job(job_id: str) -> Optional[dict]:
         slot_snapshot = {
             "slot_key": slot.slot_key,
             "title": slot.title,
+            "section": slot.section,
             "template_id": slot.template_id,
             "template_name": slot.template_name,
             "variant": slot.variant,
@@ -1193,6 +1346,206 @@ def evaluate_job(job_id: str) -> Optional[dict]:
     }
 
 
+def evaluate_standalone_job(
+    job_id: str,
+    *,
+    slot: dict,
+    project: dict,
+) -> Optional[dict]:
+    """Agent 独立生图复用套图项目的本地、视觉和商品身份质检。"""
+    from app.services import image_ecom
+
+    with SessionLocal() as session:
+        job = session.get(ImageJob, job_id)
+        if not job or job.deleted_at:
+            return None
+        params = image_studio._json(job.params_json, {})
+        settings = image_ecom._read_ecom_settings(session)
+        assistant, channel = image_ecom._assistant_state(session, settings)
+        vision_channel = channel
+        if channel is not None:
+            try:
+                vision_channel = image_ecom._vision_channel(session, settings, channel)
+            except image_studio.ImageStudioError:
+                vision_channel = channel
+        channel_payload = (
+            _vision_channel_payload(vision_channel)
+            if settings.get("qa_enabled", True) and assistant["configured"]
+            else None
+        )
+        assets = session.scalars(select(ImageAsset).where(
+            ImageAsset.job_id == job_id,
+            ImageAsset.owner_id == job.owner_id,
+            ImageAsset.deleted_at.is_(None),
+        ).order_by(ImageAsset.sort_order)).all()
+        asset_snapshots = [{
+            "id": asset.id,
+            "sort_order": asset.sort_order,
+            "mime": asset.mime,
+            "width": asset.width,
+            "height": asset.height,
+        } for asset in assets]
+        owner_id = job.owner_id
+        references = list(params.get("references") or [])[:image_studio.IMAGE_REFERENCE_MAX]
+
+    if not asset_snapshots:
+        return None
+
+    reference_images = []
+    for reference in references:
+        try:
+            reference_images.append(image_studio._load_image_upload(owner_id, reference))
+        except image_studio.ImageStudioError:
+            continue
+
+    slot_snapshot = {
+        "slot_key": image_studio._safe_text(slot.get("slot_key"), 120) or "standalone",
+        "title": image_studio._safe_text(slot.get("title"), 160) or "独立图片",
+        "section": image_studio._safe_text(slot.get("section"), 24) or "hero",
+        "template_id": image_studio._safe_text(slot.get("template_id"), 80),
+        "template_name": image_studio._safe_text(slot.get("template_name"), 160),
+        "visual_plan": slot.get("visual_plan") if isinstance(slot.get("visual_plan"), dict) else {},
+        "structure_spec": slot.get("structure_spec") if isinstance(slot.get("structure_spec"), dict) else {},
+        "template_basis": slot.get("template_basis") if isinstance(slot.get("template_basis"), list) else [],
+        "copy": slot.get("copy") if isinstance(slot.get("copy"), dict) else {},
+        "size": image_studio._safe_text(slot.get("size"), 24) or "1:1",
+        "compiled_prompt": image_studio._safe_text(slot.get("compiled_prompt"), 4200),
+    }
+    project_snapshot = {
+        "conversion_driver": image_studio._safe_text(project.get("conversion_driver"), 24) or "visual",
+        "product": project.get("product") if isinstance(project.get("product"), dict) else {},
+        "style_lock": project.get("style_lock") if isinstance(project.get("style_lock"), dict) else {},
+        "copy_language": image_studio._safe_text(project.get("copy_language"), 16) or "zh",
+        "text_render_mode": image_studio._safe_text(project.get("text_render_mode"), 16) or "ai",
+        "reference_states": project.get("reference_states") if isinstance(project.get("reference_states"), list) else [],
+        "platform_rule": project.get("platform_rule") if isinstance(project.get("platform_rule"), dict) else {},
+        "shot_plan": {},
+        "visible_text_known": bool(project.get("visible_text_known", False)),
+    }
+
+    reports = []
+    vision_disabled_reason = ""
+    identity_disabled_reason = ""
+    for asset in asset_snapshots:
+        item = image_studio.get_asset(asset["id"], owner_id)
+        if not item:
+            continue
+        content = image_studio.read_asset_bytes(item)
+        local = _local_asset_report(
+            content,
+            expected_size=item.get("size") or slot_snapshot["size"],
+            slot_key=slot_snapshot["slot_key"],
+            compiled_prompt=slot_snapshot["compiled_prompt"],
+            visual_plan=slot_snapshot["visual_plan"],
+            platform_rule=project_snapshot["platform_rule"],
+        )
+        identity = None
+        vision = None
+        if reference_images:
+            if channel_payload and not identity_disabled_reason:
+                try:
+                    with _VISION_SEMAPHORE:
+                        identity = _identity_asset_report(
+                            channel_payload,
+                            settings,
+                            generated_image={"mime": asset["mime"], "bytes": content},
+                            reference_images=reference_images,
+                            slot=slot_snapshot,
+                        )
+                except Exception as exc:  # noqa: BLE001 - 身份检测故障不阻断视觉质检
+                    identity_disabled_reason = type(exc).__name__
+                    logger.warning("独立生图身份检测降级：%s (%s)", job_id, type(exc).__name__)
+            if identity is None:
+                identity = {
+                    "status": "unverified",
+                    "verdict": "uncertain",
+                    "confidence": 0,
+                    "summary": "身份检测不可用",
+                    "differences": [],
+                }
+        if channel_payload and not vision_disabled_reason:
+            try:
+                with _VISION_SEMAPHORE:
+                    vision = _vision_asset_report(
+                        channel_payload,
+                        settings,
+                        generated_image={"mime": asset["mime"], "bytes": content},
+                        reference_images=reference_images,
+                        slot=slot_snapshot,
+                        project=project_snapshot,
+                    )
+            except Exception as exc:  # noqa: BLE001 - 视觉模型故障降级为本地检查
+                vision_disabled_reason = type(exc).__name__
+                logger.warning("独立生图视觉质检降级：%s (%s)", job_id, type(exc).__name__)
+        combined = _combine_asset_report(local, vision, identity)
+        reports.append({
+            "asset_id": asset["id"],
+            "request_index": asset["sort_order"],
+            **combined,
+        })
+
+    if not reports:
+        return None
+    status_order = {"passed": 0, "warning": 1, "failed": 2}
+    worst = max(reports, key=lambda item: status_order[item["status"]])
+    modes = {item["mode"] for item in reports}
+    if any("vision" in mode for mode in modes):
+        mode = "local+vision+identity" if any("identity" in mode for mode in modes) else "local+vision"
+    elif any("identity" in mode for mode in modes):
+        mode = "local+identity"
+    else:
+        mode = "local"
+    issues = [
+        {
+            "asset_id": item["asset_id"],
+            "request_index": item["request_index"],
+            **issue,
+        }
+        for item in reports
+        for issue in item["issues"]
+    ][:12]
+    identities = [
+        item.get("identity")
+        for item in reports
+        if isinstance(item.get("identity"), dict)
+    ]
+    if any(item.get("status") == "failed" for item in identities):
+        identity_status = "failed"
+    elif any(item.get("status") == "uncertain" for item in identities):
+        identity_status = "uncertain"
+    elif any(item.get("status") == "passed" for item in identities):
+        identity_status = "passed"
+    else:
+        identity_status = "unverified"
+    return {
+        "status": worst["status"],
+        "score": min(item["score"] for item in reports),
+        "mode": mode,
+        "summary": worst["summary"],
+        "issues": issues,
+        "assets": reports,
+        "metrics": [
+            {
+                "asset_id": item["asset_id"],
+                "request_index": item["request_index"],
+                **(item.get("metrics") or {}),
+            }
+            for item in reports
+            if item.get("metrics")
+        ],
+        "identity_status": identity_status,
+        "vision_note": (
+            "视觉模型不可用，已完成本地规则检查"
+            if vision_disabled_reason else ""
+        ),
+        "identity_note": (
+            "身份检测模型不可用，未完成商品身份核验"
+            if identity_disabled_reason else ""
+        ),
+        "checked_at": image_studio.now().isoformat(),
+    }
+
+
 def store_report(job_id: str, report: dict) -> None:
     with SessionLocal.begin() as session:
         job = session.get(ImageJob, job_id)
@@ -1205,6 +1558,25 @@ def store_report(job_id: str, report: dict) -> None:
         render_spec = image_studio._json(slot.render_json, {})
         if not isinstance(render_spec, dict):
             render_spec = {}
+        replan = render_spec.get("replan") if isinstance(render_spec.get("replan"), dict) else None
+        if replan:
+            outcome = {
+                "score": report.get("score"),
+                "status": image_studio._safe_text(report.get("status"), 40),
+                "checked_at": image_studio._safe_text(report.get("checked_at"), 80)
+                or image_studio.now().isoformat(),
+            }
+            outcomes = list(replan.get("outcomes") or [])[-4:]
+            outcomes.append(outcome)
+            replan["outcomes"] = outcomes
+            replan["outcome_score"] = outcome["score"]
+            replan["outcome_status"] = outcome["status"]
+            render_spec["replan"] = replan
+            history = render_spec.get("replan_history")
+            if isinstance(history, list) and history and isinstance(history[-1], dict):
+                if history[-1].get("revision") == replan.get("revision"):
+                    history[-1]["outcome_score"] = outcome["score"]
+                    history[-1]["outcome_status"] = outcome["status"]
         render_spec["qa"] = report
         slot.render_json = json.dumps(render_spec, ensure_ascii=False)
         slot.updated_at = image_studio.now()

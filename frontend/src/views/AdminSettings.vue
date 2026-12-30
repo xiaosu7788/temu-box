@@ -157,7 +157,7 @@ onMounted(bootstrap)
 <template>
   <div class="admin-page admin-settings-page">
     <section class="section-band">
-      <AdminPageHeader title="成本参数" description="参数保存后，后续新任务立即生效">
+      <AdminPageHeader>
         <template #actions>
           <el-select v-model="regionCode" class="admin-region-select" placeholder="选择区域" @change="onScopeChange">
             <el-option v-for="region in regions" :key="region.code" :label="region.name" :value="region.code" />

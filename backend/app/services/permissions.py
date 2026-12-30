@@ -434,6 +434,7 @@ ADMIN_PATH_MODULES = (
     ("/api/admin/users", "users"),
     ("/api/admin/system-settings", "system"),
     ("/api/admin/feishu-settings", "system"),
+    ("/api/admin/feishu-tables", "system"),
     ("/api/admin/feishu-oauth", "system"),
     ("/api/admin/feishu-columns", "system"),
     ("/api/admin/feishu-column-widths", "system"),

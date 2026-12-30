@@ -10,3 +10,44 @@ export function formatFeishuField(column: string, value: string) {
   const formatted = parsed.toFixed(2)
   return formatted === '-0.00' ? '0.00' : formatted
 }
+
+export function primaryLink(value: string) {
+  return value
+    .split(/(?:,\s+|\n)/)
+    .map((part) => part.trim())
+    .find(Boolean) || ''
+}
+
+export function normalizeFeishuMediaUrl(value: string) {
+  const first = primaryLink(value)
+  if (!first) return ''
+  if (first.startsWith('/api/feishu-media?')) return first
+  try {
+    const parsed = new URL(first)
+    const match = parsed.pathname.match(/^\/open-apis\/drive\/v1\/medias\/([^/]+)\/download\/?$/i)
+    if (!match) return ''
+    const params = new URLSearchParams({ token: decodeURIComponent(match[1]) })
+    const extra = parsed.searchParams.get('extra')
+    if (extra) params.set('extra', extra)
+    return `/api/feishu-media?${params.toString()}`
+  } catch {
+    return ''
+  }
+}
+
+export function isLinkValue(value: string) {
+  const first = primaryLink(value)
+  return /^https?:\/\//i.test(first) || first.startsWith('/api/feishu-media?')
+}
+
+export function linkHref(value: string) {
+  return normalizeFeishuMediaUrl(value) || primaryLink(value)
+}
+
+export function imagePreviewUrl(value: string) {
+  const proxy = normalizeFeishuMediaUrl(value)
+  if (proxy) return proxy
+  const first = primaryLink(value)
+  if (!first) return ''
+  return /\.(png|jpe?g|gif|webp|bmp|avif)(\?|#|$)/i.test(first) ? first : ''
+}

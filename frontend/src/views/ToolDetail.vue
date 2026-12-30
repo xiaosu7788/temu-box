@@ -70,8 +70,38 @@ onMounted(load)
 </template>
 
 <style scoped>
-.tool-detail { display: flex; flex-direction: column; gap: 16px; }
-.tool-detail__head { display: flex; flex-direction: column; gap: 2px; align-items: flex-start; }
-.tool-detail__head h2 { margin: 4px 0 0; }
-.tool-detail__meta { font-size: 12px; color: var(--text-muted); }
+.tool-detail { display: flex; flex-direction: column; gap: 18px; }
+.tool-detail .section-heading {
+  gap: 16px;
+  margin-bottom: 0;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--tb-color-border-subtle, #edf0f4);
+}
+.tool-detail__head { display: flex; flex-direction: column; gap: 5px; align-items: flex-start; }
+.tool-detail__head h2 {
+  margin: 2px 0 0;
+  color: var(--tb-color-text-strong, #101828);
+  font-size: 20px;
+  letter-spacing: -.01em;
+}
+.tool-detail__head p {
+  margin: 0;
+  color: var(--tb-color-text-muted, #667085);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.tool-detail__meta {
+  flex: 0 0 auto;
+  padding: 4px 10px;
+  color: var(--tb-color-text-muted, #667085);
+  background: var(--tb-color-surface-subtle, #f8fafc);
+  border: 1px solid var(--tb-color-border, #e4e7ec);
+  border-radius: var(--tb-radius-pill, 999px);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+@media (max-width: 720px) {
+  .tool-detail .section-heading { flex-direction: column; gap: 10px; }
+}
 </style>

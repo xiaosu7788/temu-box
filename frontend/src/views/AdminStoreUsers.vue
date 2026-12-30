@@ -184,13 +184,7 @@ onMounted(load)
 
 <template>
   <section class="section-band admin-subpage">
-    <div class="section-heading">
-      <div class="subpage-title">
-        <div>
-          <h2>用户管理</h2>
-          <p>开通店铺的用户、建品统计、表单模板与店铺会话</p>
-        </div>
-      </div>
+    <div class="section-heading section-heading--actions-only">
       <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
     </div>
 
@@ -217,7 +211,7 @@ onMounted(load)
       </div>
     </div>
 
-    <el-table v-loading="loading" :data="items" row-key="user_id" stripe>
+    <el-table v-loading="loading" :data="items" row-key="user_id" stripe scrollbar-always-on>
       <el-table-column label="用户" min-width="160">
         <template #default="scope">
           <div class="user">
@@ -338,7 +332,7 @@ onMounted(load)
               {{ showAccountPasswords ? '隐藏密码' : '显示密码' }}
             </el-button>
           </el-divider>
-          <el-table v-loading="accountsLoading" :data="savedAccounts" size="small">
+          <el-table v-loading="accountsLoading" :data="savedAccounts" size="small" scrollbar-always-on>
             <el-table-column label="店铺" min-width="180">
               <template #default="row">
                 <div class="acct-main">
@@ -371,7 +365,7 @@ onMounted(load)
     <el-drawer v-model="drawerVisible" size="480px" :title="`${drawerUser?.display_name || drawerUser?.username || ''} 的表单模板`">
       <div v-loading="templatesLoading">
         <el-empty v-if="!templatesLoading && !templates.length" description="该用户还没有保存模板" :image-size="60" />
-        <el-table v-else :data="templates" size="small" row-key="id">
+        <el-table v-else :data="templates" size="small" row-key="id" scrollbar-always-on>
           <el-table-column prop="name" label="名称" min-width="120" show-overflow-tooltip />
           <el-table-column prop="note" label="备注" min-width="120" show-overflow-tooltip>
             <template #default="scope">{{ scope.row.note || '—' }}</template>

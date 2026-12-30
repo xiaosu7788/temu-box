@@ -12,7 +12,7 @@ const query = ref('')
 const items = ref<WeightHeadcostItem[]>([])
 const total = ref(0)
 const page = ref(1)
-const pageSize = 30
+const pageSize = 10
 const loading = ref(false)
 const uploading = ref(false)
 
@@ -171,17 +171,8 @@ defineExpose({ reload })
   </div>
 
   <section class="section-band admin-weight-headcost-panel">
-    <div class="section-heading">
-      <div class="subpage-title">
-        <div>
-          <h2>克重计算头程</h2>
-          <p>共 {{ total }} 个编号，头程 = 克重 × 0.017，支持导入、单条添加与编辑</p>
-        </div>
-      </div>
-    </div>
-
     <div class="inventory-table-scroll">
-      <el-table v-loading="loading" :data="items" stripe>
+      <el-table v-loading="loading" :data="items" stripe scrollbar-always-on>
         <el-table-column prop="sku" label="编号" min-width="200" />
         <el-table-column label="克重(g)" width="130" align="right" header-align="right">
           <template #default="scope"><span class="tabular-num">{{ scope.row.weight_g.toFixed(2) }}</span></template>

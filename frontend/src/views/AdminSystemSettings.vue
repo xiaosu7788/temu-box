@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
-import { Brush, Delete, Refresh, Setting } from '@element-plus/icons-vue'
-import { getAdminFeishuSettings, getAdminSystemSettings, runAdminCleanup, runAdminPurge, saveAdminFeishuSettings, saveAdminSystemSettings } from '../api'
+import { useRouter } from 'vue-router'
+import { Brush, Delete, Plus, Refresh, Setting } from '@element-plus/icons-vue'
+import { createAdminFeishuTable, deleteAdminFeishuTable, getAdminFeishuSettings, getAdminFeishuTables, getAdminSystemSettings, runAdminCleanup, runAdminPurge, saveAdminFeishuSettings, saveAdminSystemSettings, startAdminFeishuTableSync, updateAdminFeishuTable } from '../api'
 import { confirmAction, notifyError, notifySuccess } from '../feedback'
-import type { CleanupResult, FeishuSettingsInfo, FeishuSettingsPayload, SystemSettings, SystemSettingsInfo, TaskPoolStats } from '../types'
+import type { CleanupResult, FeishuSettingsInfo, FeishuSettingsPayload, FeishuTableSource, SystemSettings, SystemSettingsInfo, TaskPoolStats } from '../types'
 import AdminPageHeader from '../components/AdminPageHeader.vue'
 
+const router = useRouter()
 const loading = ref(false)
 const saving = ref(false)
 const cleaning = ref(false)
@@ -14,6 +16,18 @@ const pools = ref<{ orders: TaskPoolStats; activities: TaskPoolStats } | null>(n
 const cleanupInfo = ref<{ interval_seconds: number; last_run_at: string | null; last_result: CleanupResult | null } | null>(null)
 const feishuInfo = ref<FeishuSettingsInfo | null>(null)
 const feishuSyncInfo = ref<SystemSettingsInfo['feishu_sync'] | null>(null)
+const feishuTables = ref<FeishuTableSource[]>([])
+const tablesLoading = ref(false)
+const tableDialogVisible = ref(false)
+const tableEditing = ref<FeishuTableSource | null>(null)
+const tableSaving = ref(false)
+const pollingTableIds = new Set<number>()
+let disposed = false
+const tableForm = reactive({
+  name: '',
+  wiki_url: '',
+  enabled: true,
+})
 
 const form = reactive<SystemSettings>({
   task_workers: 2,
@@ -79,11 +93,158 @@ async function load() {
     feishuForm.user_access_token = ''
     feishuForm.refresh_token = ''
     feishuBaseline.value = JSON.stringify(feishuForm)
+    await loadFeishuTables()
   } catch (error) {
     notifyError(error)
   } finally {
     loading.value = false
   }
+}
+
+async function loadFeishuTables() {
+  tablesLoading.value = true
+  try {
+    const tables = await getAdminFeishuTables()
+    if (disposed) return
+    feishuTables.value = tables
+    for (const table of tables) {
+      if (table.syncing) void pollTableSync(table.id, table.last_synced_at || '')
+    }
+  } catch (error) {
+    notifyError(error)
+  } finally {
+    tablesLoading.value = false
+  }
+}
+
+async function pollTableSync(tableId: number, previousSyncedAt: string) {
+  if (pollingTableIds.has(tableId) || disposed) return
+  pollingTableIds.add(tableId)
+  try {
+    while (!disposed) {
+      await new Promise((resolve) => window.setTimeout(resolve, 2000))
+      if (disposed) return
+      const tables = await getAdminFeishuTables()
+      if (disposed) return
+      feishuTables.value = tables
+      const current = tables.find((table) => table.id === tableId)
+      if (!current) return
+      if (current.syncing) continue
+      if (current.last_synced_at && current.last_synced_at !== previousSyncedAt) {
+        notifySuccess(`已同步「${current.name}」`)
+      } else if (current.last_error) {
+        notifyError(new Error(current.last_error))
+      } else {
+        notifyError('同步未完成，请重试')
+      }
+      return
+    }
+  } catch (error) {
+    notifyError(error)
+  } finally {
+    pollingTableIds.delete(tableId)
+  }
+}
+
+function openCreateTable() {
+  tableEditing.value = null
+  tableForm.name = ''
+  tableForm.wiki_url = ''
+  tableForm.enabled = true
+  tableDialogVisible.value = true
+}
+
+function openEditTable(table: FeishuTableSource) {
+  tableEditing.value = table
+  tableForm.name = table.name
+  tableForm.wiki_url = table.wiki_url
+  tableForm.enabled = table.enabled
+  tableDialogVisible.value = true
+}
+
+async function saveTable() {
+  const name = tableForm.name.trim()
+  const wikiUrl = tableForm.wiki_url.trim()
+  if (!name || !wikiUrl) {
+    notifyError('请填写数据表名称和 Wiki 链接')
+    return
+  }
+  let syncTarget: FeishuTableSource | null = null
+  tableSaving.value = true
+  try {
+    const editing = tableEditing.value
+    const urlChanged = Boolean(editing && editing.wiki_url.trim() !== wikiUrl)
+    const saved = editing
+      ? await updateAdminFeishuTable(editing.id, {
+          name,
+          wiki_url: wikiUrl,
+          enabled: editing.is_primary ? undefined : tableForm.enabled,
+        })
+      : await createAdminFeishuTable({ name, wiki_url: wikiUrl, enabled: tableForm.enabled })
+    tableDialogVisible.value = false
+    await loadFeishuTables()
+    notifySuccess('数据表已保存')
+    if (saved.enabled && (!editing || urlChanged)) syncTarget = saved
+  } catch (error) {
+    notifyError(error)
+  } finally {
+    tableSaving.value = false
+  }
+  if (!syncTarget) return
+  const target = feishuTables.value.find((table) => table.id === syncTarget.id) || syncTarget
+  void syncTable(target)
+}
+
+async function toggleTableEnabled(table: FeishuTableSource, value: string | number | boolean) {
+  try {
+    await updateAdminFeishuTable(table.id, {
+      name: table.name,
+      wiki_url: table.wiki_url,
+      enabled: Boolean(value),
+    })
+    await loadFeishuTables()
+  } catch (error) {
+    notifyError(error)
+  }
+}
+
+async function syncTable(table: FeishuTableSource) {
+  if (table.syncing) return
+  const previousSyncedAt = table.last_synced_at || ''
+  try {
+    const result = await startAdminFeishuTableSync(table.id)
+    const index = feishuTables.value.findIndex((item) => item.id === table.id)
+    if (index >= 0) feishuTables.value[index] = result.table
+    if (result.table.syncing) {
+      void pollTableSync(table.id, previousSyncedAt)
+    } else if (result.table.last_synced_at && result.table.last_synced_at !== previousSyncedAt) {
+      notifySuccess(`已同步「${result.table.name}」`)
+    } else if (result.table.last_error) {
+      notifyError(new Error(result.table.last_error))
+    } else {
+      void pollTableSync(table.id, previousSyncedAt)
+    }
+  } catch (error) {
+    notifyError(error)
+  }
+}
+
+async function removeTable(table: FeishuTableSource) {
+  if (!await confirmAction(`删除数据表「${table.name}」及其本地快照？`, '删除飞书数据表')) return
+  try {
+    await deleteAdminFeishuTable(table.id)
+    notifySuccess('数据表已删除')
+    await loadFeishuTables()
+  } catch (error) {
+    notifyError(error)
+  }
+}
+
+function viewTable(table: FeishuTableSource) {
+  void router.push({
+    path: '/inventory',
+    query: table.is_primary ? {} : { table: String(table.id) },
+  })
 }
 
 async function save() {
@@ -198,6 +359,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  disposed = true
   window.removeEventListener('message', handleFeishuOAuthMessage)
 })
 </script>
@@ -205,7 +367,7 @@ onBeforeUnmount(() => {
 <template>
   <div class="admin-page admin-system-page">
     <section class="section-band">
-      <AdminPageHeader title="系统设置" description="后台任务并发、队列限制、飞书凭证与自动清理策略">
+      <AdminPageHeader>
         <template #actions>
           <el-button :icon="Refresh" :loading="loading" @click="reload">刷新</el-button>
           <el-button :icon="Brush" :loading="cleaning" @click="cleanupNow">立即清理</el-button>
@@ -347,6 +509,62 @@ onBeforeUnmount(() => {
               />
               <span class="form-hint">{{ sourceLabel(feishuInfo?.refresh_token_source) }}</span>
             </el-form-item>
+            <h3>飞书数据表</h3>
+            <div class="feishu-tables-section">
+              <div class="feishu-tables-toolbar">
+                <el-button type="primary" :icon="Plus" @click="openCreateTable">新增数据表</el-button>
+                <el-button :icon="Refresh" :loading="tablesLoading" @click="loadFeishuTables">刷新</el-button>
+              </div>
+              <el-table v-loading="tablesLoading" :data="feishuTables" row-key="id" class="feishu-tables-table" scrollbar-always-on>
+                <el-table-column label="名称" min-width="210">
+                  <template #default="{ row }">
+                    <div class="feishu-table-name">
+                      <span class="feishu-table-name__text">{{ row.name }}</span>
+                      <el-tag v-if="row.is_primary" size="small" effect="plain">主表</el-tag>
+                      <el-tooltip v-if="row.last_error" :content="row.last_error" placement="top">
+                        <el-tag type="danger" size="small" effect="plain">同步失败</el-tag>
+                      </el-tooltip>
+                    </div>
+                  </template>
+                </el-table-column>
+                <el-table-column label="Wiki" width="110">
+                  <template #default="{ row }">
+                    <a class="feishu-table-link" :href="row.wiki_url" target="_blank" rel="noopener noreferrer">打开链接</a>
+                  </template>
+                </el-table-column>
+                <el-table-column label="记录数" width="90" align="right">
+                  <template #default="{ row }">{{ row.record_count }}</template>
+                </el-table-column>
+                <el-table-column label="最近同步" width="170">
+                  <template #default="{ row }">
+                    <span v-if="row.syncing" class="sync-in-progress">
+                      <span class="sync-in-progress__dot" />
+                      同步中
+                    </span>
+                    <span v-else>{{ row.synced_at || '-' }}</span>
+                  </template>
+                </el-table-column>
+                <el-table-column label="启用" width="80" align="center">
+                  <template #default="{ row }">
+                    <el-switch
+                      :model-value="row.enabled"
+                      :disabled="row.is_primary"
+                      @change="toggleTableEnabled(row, $event)"
+                    />
+                  </template>
+                </el-table-column>
+                <el-table-column label="操作" width="230" fixed="right">
+                  <template #default="{ row }">
+                    <el-button link type="primary" :disabled="!row.enabled || row.syncing" @click="syncTable(row)">
+                      {{ row.syncing ? '同步中' : '同步' }}
+                    </el-button>
+                    <el-button link type="primary" :disabled="!row.enabled" @click="viewTable(row)">查看</el-button>
+                    <el-button link type="primary" @click="openEditTable(row)">编辑</el-button>
+                    <el-button v-if="!row.is_primary" link type="danger" @click="removeTable(row)">删除</el-button>
+                  </template>
+                </el-table-column>
+              </el-table>
+            </div>
             <h3>用户授权</h3>
             <el-form-item label="飞书用户授权">
               <el-button type="primary" @click="startFeishuOAuth">跳转飞书授权</el-button>
@@ -381,6 +599,28 @@ onBeforeUnmount(() => {
             </p>
             <p v-if="feishuInfo?.updated_at" class="pool-status">最近更新时间：{{ feishuInfo.updated_at }}</p>
           </el-form>
+          <el-dialog
+            v-model="tableDialogVisible"
+            :title="tableEditing ? '编辑飞书数据表' : '新增飞书数据表'"
+            width="520px"
+            append-to-body
+          >
+            <el-form label-position="top" @submit.prevent>
+              <el-form-item label="数据表名称">
+                <el-input v-model="tableForm.name" maxlength="255" placeholder="例如：供应商管理" @keyup.enter="saveTable" />
+              </el-form-item>
+              <el-form-item label="Wiki 链接">
+                <el-input v-model="tableForm.wiki_url" maxlength="2048" placeholder="https://.../wiki/..." @keyup.enter="saveTable" />
+              </el-form-item>
+              <el-form-item v-if="!tableEditing?.is_primary" label="启用">
+                <el-switch v-model="tableForm.enabled" />
+              </el-form-item>
+            </el-form>
+            <template #footer>
+              <el-button @click="tableDialogVisible = false">取消</el-button>
+              <el-button type="primary" :loading="tableSaving" @click="saveTable">保存</el-button>
+            </template>
+          </el-dialog>
         </el-tab-pane>
       </el-tabs>
     </section>
@@ -389,24 +629,84 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .system-form h3 {
-  margin: 26px 0 18px;
+  margin: 26px 0 16px;
+  padding-bottom: 10px;
+  color: var(--tb-color-text-strong, #101828);
   font-size: 15px;
+  border-bottom: 1px solid var(--tb-color-border-subtle, #edf0f4);
 }
 .system-form h3:first-child {
   margin-top: 6px;
 }
 .form-hint {
   margin-left: 12px;
-  color: #98a2b3;
+  color: var(--tb-color-text-placeholder, #98a2b3);
   font-size: 12px;
 }
 .pool-status {
   margin: 4px 0 12px;
-  color: #667085;
+  color: var(--tb-color-text-muted, #667085);
   font-size: 13px;
 }
 .form-error {
   margin-left: 12px;
-  color: #c45656;
+  color: var(--tb-color-danger, #d92d20);
+}
+.feishu-tables-section {
+  margin-bottom: 8px;
+}
+.feishu-tables-toolbar {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.feishu-tables-table {
+  width: 100%;
+}
+.feishu-table-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.feishu-table-name__text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.feishu-table-link {
+  color: var(--tb-color-primary, #2563eb);
+  font-weight: 500;
+  text-decoration: none;
+}
+.feishu-table-link:hover {
+  color: var(--tb-color-primary-hover, #1d4ed8);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.sync-in-progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--tb-color-primary, #2563eb);
+  font-size: 13px;
+}
+.sync-in-progress__dot {
+  width: 6px;
+  height: 6px;
+  background: currentColor;
+  border-radius: 50%;
+  animation: sync-pulse 1.2s ease-in-out infinite;
+}
+@keyframes sync-pulse {
+  0%,
+  100% {
+    opacity: .35;
+    transform: scale(.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1);
+  }
 }
 </style>

@@ -3,8 +3,9 @@ import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { Check, Delete, Download, EditPen, Picture, Plus, Refresh, Search, Setting, VideoPlay } from '@element-plus/icons-vue'
 import { DEFAULT_IMAGE_SIZES, imageSizeLabel } from '../imageStudioOptions'
 import { addAdminImageBillingEntry, backupAdminImageAsset, cancelAdminImageJob, confirmAdminImageJobFailed, createAdminImageChannel, createAdminEcommerceTemplate, deleteAdminImageAssets, deleteAdminImageBillingEntry, deleteAdminImageChannel, deleteAdminEcommerceTemplate, discoverAdminImageModels, getAdminEcommerceSettings, getAdminEcommerceStatistics, getAdminImageAssets, getAdminImageAttempts, getAdminImageBasicSettings, getAdminImageBilling, getAdminImageCapabilityMatrix, getAdminImageJob, getAdminImageJobs, getAdminImageLogicalModels, getAdminImagePoints, getAdminImageStorageConfiguration, getAdminImageSummary, grantAdminImagePoints, probeAdminImageChannel, provideAdminImageJobResults, restoreAdminImageAsset, resumeAdminImageJobQuery, retryAdminImageJob, runAdminImageRestoreDrill, saveAdminImageLogicalModel, scanAdminImageBackup, syncAdminImageLogicalModels, toggleAdminImageChannel, updateAdminEcommerceSettings, updateAdminEcommerceTemplate, updateAdminImageBasicSettings, updateAdminImageChannel, updateAdminImagePointsRule, updateAdminImageStorageLifecycle, updateAdminImageStorageVersioning } from '../api'
-import type { AdminEcomSettings, AdminEcomStatistics, ChannelCapabilityRow, EcomAdminPackage, EcomAdminPackageSlot, EcomAdminTemplate, EcomPlatformRule, EcomReservedZone, ImageBackupScan, ImageBillingSummary, ImageChannel, ImageJob, ImageJobAttempt, ImageLogicalModel, ImagePointsOverview, ImageStorageConfiguration, ImageStudioDefaults } from '../api'
+import type { AdminEcomSettings, AdminEcomStatistics, ChannelCapabilityRow, EcomAdminPackage, EcomAdminPackageSlot, EcomAdminTemplate, EcomPlatformRule, EcomReservedZone, ImageBackupScan, ImageBillingSummary, ImageChannel, ImageJob, ImageJobAttempt, ImageLogicalModel, ImageModelCategory, ImagePointsOverview, ImageStorageConfiguration, ImageStudioDefaults } from '../api'
 import { confirmAction, notifyError, notifySuccess, notifyWarning } from '../feedback'
+import TablePaginationBar from '../components/ui/TablePaginationBar.vue'
 
 type AdminTab = 'overview' | 'basic' | 'ecom' | 'jobs' | 'attempts' | 'channels' | 'storage' | 'points'
 const activeTab = ref<AdminTab>('overview')
@@ -83,6 +84,7 @@ const query = ref('')
 const status = ref('')
 const channelQuery = ref('')
 const channelStatus = ref('')
+const channelCategory = ref<'' | 'image' | 'text' | 'vision'>('')
 const channelDrawerVisible = ref(false)
 const channelSection = ref<'overview' | 'config' | 'models'>('overview')
 const editing = ref<ImageChannel | null>(null)
@@ -92,6 +94,7 @@ const discoveryMessage = ref<{ ok: boolean; text: string } | null>(null)
 type ChannelProtocol = ImageChannel['protocol'] | 'fake'
 type ChannelModelRoute = ImageChannel['model_routes'][number]
 const form = reactive({ name: '', protocol: 'openai' as ChannelProtocol, auth_mode: 'bearer' as ImageChannel['auth_mode'], auth_header: '', auth_prefix: '', create_path: '', edit_path: '', query_path: '', base_url: '', model: 'temu-box-demo', models_text: 'temu-box-demo', api_key: '', cost_per_image: 0, cost_currency: 'USD', enabled: true, priority: 100 })
+const modelCategoryOverrides = reactive<Record<string, ImageModelCategory | ''>>({})
 const modelRoutes = ref<ChannelModelRoute[]>([])
 const routeModel = ref('')
 const routeDraft = reactive({ api_format: 'openai' as 'openai' | 'compatible', protocol: '' as '' | ImageChannel['protocol'], create_path: '', edit_path: '', query_path: '', result_field: '', request_template: '', supports_reference_image: true, stream_previews: false })
@@ -103,9 +106,39 @@ const protocolDefinitions = [
 ] as const
 const selectedProtocol = computed(() => protocolDefinitions.find((item) => item.id === form.protocol) || protocolDefinitions[0])
 const modelOptions = computed(() => [...new Set([form.model, ...form.models_text.split(/[\n,，]+/).map((model) => model.trim())].filter(Boolean))])
+const imageModelOptions = computed(() => modelOptions.value.filter((item) => formModelCategory(item) === 'image'))
+const hasImageModelInForm = computed(() => imageModelOptions.value.length > 0)
+
+function autoModelCategory(model: string, protocol: ChannelProtocol = 'openai') {
+  const value = model.trim().toLowerCase()
+  if (protocol === 'fake' || protocol === 'stable-diffusion') return 'image' as const
+  if (['gpt-image', 'dall-e', 'stable-diffusion', 'sdxl', 'flux', 'midjourney', 'imagen', 'ideogram', 'seedream', 'seededit', 'kolors', 'wanx', 'cogview', 'hidream', 'recraft', 'qwen-image', 'image-gen', 'playground', 'nano-banana'].some((item) => value.includes(item))) return 'image' as const
+  if (['vision', '-vl', '_vl', 'vl-', 'llava', 'pixtral', 'glm-4v', 'qwen-vl', 'omni'].some((item) => value.includes(item))) return 'vision' as const
+  if (['gpt-', 'chatgpt', 'o1-', 'o3-', 'o4-', 'claude', 'gemini', 'deepseek', 'qwen', 'llama', 'mistral', 'mixtral', 'text-', 'embedding', 'rerank', 'tts', 'whisper', 'transcribe', 'speech'].some((item) => value.includes(item))) return 'text' as const
+  return 'image' as const
+}
+
+function formModelCategory(model: string): ImageModelCategory {
+  const override = modelCategoryOverrides[model]
+  if (override) return override
+  if (form.protocol === 'fake' || form.protocol === 'stable-diffusion') return 'image'
+  const existing = editing.value?.model_categories?.[model]
+  if (existing?.source === 'auto') return existing.category
+  return autoModelCategory(model, form.protocol)
+}
+
+function modelCategoryForChannel(channel: Pick<ImageChannel, 'model_categories'>, model: string): ImageModelCategory {
+  return channel.model_categories?.[model]?.category || autoModelCategory(model)
+}
+
+function channelHasModelCategory(channel: Pick<ImageChannel, 'models' | 'model_categories'>, category: ImageModelCategory) {
+  return channel.models.some((model) => modelCategoryForChannel(channel, model) === category)
+}
+
 const filteredChannels = computed(() => (summary.value?.channels || []).filter((channel) => {
   if (channelStatus.value === 'enabled' && !channel.enabled) return false
   if (channelStatus.value === 'disabled' && channel.enabled) return false
+  if (channelCategory.value && !channelHasModelCategory(channel, channelCategory.value)) return false
   const term = channelQuery.value.trim().toLocaleLowerCase()
   if (!term) return true
   return [channel.name, channel.base_url, channel.provider, channel.model, ...channel.models]
@@ -170,6 +203,8 @@ const ecomSettings = reactive<AdminEcomSettings>({
   default_candidate_count: 1,
   analysis_channel_id: '',
   analysis_model: '',
+  vision_channel_id: '',
+  vision_model: '',
   analysis_path: 'chat/completions',
   qa_enabled: true,
   disabled_template_ids: [],
@@ -184,7 +219,23 @@ const ecomSettings = reactive<AdminEcomSettings>({
   channels: [],
 })
 const selectedEcomChannel = computed(() => ecomSettings.channels.find((channel) => channel.id === ecomSettings.analysis_channel_id))
-const ecomModelSuggestions = computed(() => selectedEcomChannel.value?.models || [])
+const selectedEcomVisionChannel = computed(() => ecomSettings.channels.find((channel) => channel.id === ecomSettings.vision_channel_id))
+const ecomTextChannels = computed(() => ecomSettings.channels.filter((channel) => (
+  channel.models.some((model) => ['text', 'vision'].includes(modelCategoryForChannel(channel, model)))
+)))
+const ecomVisionChannels = computed(() => ecomSettings.channels.filter((channel) => (
+  channelHasModelCategory(channel, 'vision')
+)))
+const ecomModelSuggestions = computed(() => (selectedEcomChannel.value?.models || []).filter((model) => (
+  ['text', 'vision'].includes(modelCategoryForChannel(selectedEcomChannel.value!, model))
+)))
+const ecomVisionModelSuggestions = computed(() => (
+  (selectedEcomVisionChannel.value?.models || selectedEcomChannel.value?.models || [])
+    .filter((model) => {
+      const channel = selectedEcomVisionChannel.value || selectedEcomChannel.value
+      return channel ? modelCategoryForChannel(channel, model) === 'vision' : false
+    })
+))
 const ecomEnabledPackages = computed(() => ecomSettings.packages.filter((item) => item.enabled))
 const ecomPackageTemplateOptions = computed(() => ecomSettings.templates)
 const ecomTemplateDialogVisible = ref(false)
@@ -289,6 +340,37 @@ function hydrateEcomSettings(settings: AdminEcomSettings) {
     custom_packages: settings.custom_packages.map((item) => cloneEcomValue(item)),
     channels: settings.channels.map((item) => ({ ...item, models: [...item.models] })),
   })
+  normalizeEcomVisionSelection()
+}
+
+function normalizeEcomVisionSelection() {
+  const channel = ecomSettings.channels.find((item) => item.id === ecomSettings.vision_channel_id)
+  if (!channel || !channelHasModelCategory(channel, 'vision')) {
+    ecomSettings.vision_channel_id = ''
+    if (ecomSettings.vision_model && !ecomModelSuggestions.value.includes(ecomSettings.vision_model)) {
+      ecomSettings.vision_model = ''
+    }
+    return
+  }
+  const visionModels = ecomVisionModelSuggestions.value
+  if (ecomSettings.vision_model && !visionModels.includes(ecomSettings.vision_model)) {
+    ecomSettings.vision_model = ''
+  }
+  if (!ecomSettings.vision_model && channel.id !== ecomSettings.analysis_channel_id) {
+    ecomSettings.vision_model = visionModels[0] || ''
+  }
+}
+
+function handleEcomAnalysisChannelChange() {
+  const channel = selectedEcomChannel.value
+  if (channel && ecomSettings.analysis_model && !channel.models.includes(ecomSettings.analysis_model)) {
+    ecomSettings.analysis_model = ''
+  }
+  normalizeEcomVisionSelection()
+}
+
+function handleEcomVisionChannelChange() {
+  normalizeEcomVisionSelection()
 }
 
 function mergeSavedEcomTemplates(saved: AdminEcomSettings) {
@@ -393,6 +475,32 @@ function queryEcomModels(query: string, callback: (items: Array<{ value: string 
       .filter((item) => item.toLowerCase().includes(value))
       .map((item) => ({ value: item })),
   )
+}
+
+function queryEcomVisionModels(query: string, callback: (items: Array<{ value: string }>) => void) {
+  const value = query.trim().toLowerCase()
+  callback(
+    ecomVisionModelSuggestions.value
+      .filter((item) => item.toLowerCase().includes(value))
+      .map((item) => ({ value: item })),
+  )
+}
+
+function modelCategoryLabel(category?: ImageModelCategory) {
+  if (category === 'text') return '文字模型'
+  if (category === 'vision') return '视觉模型'
+  return '图片模型'
+}
+
+function modelCategoryTag(category?: ImageModelCategory): 'primary' | 'warning' | 'success' {
+  if (category === 'text') return 'primary'
+  if (category === 'vision') return 'warning'
+  return 'success'
+}
+
+function setModelCategoryOverride(model: string, category: ImageModelCategory | '') {
+  if (category) modelCategoryOverrides[model] = category
+  else delete modelCategoryOverrides[model]
 }
 
 function setEcomTemplateEnabled(templateId: string, value: string | number | boolean) {
@@ -1081,6 +1189,7 @@ function openCreate(defaultProtocol: ChannelProtocol = 'openai') {
   editing.value = null
   discoveryMessage.value = null
   Object.assign(form, { name: '', protocol: defaultProtocol, auth_mode: defaultProtocol === 'stable-diffusion' || defaultProtocol === 'fake' ? 'none' : 'bearer', auth_header: '', auth_prefix: '', create_path: '', edit_path: '', query_path: '', base_url: '', model: defaultProtocol === 'fake' ? 'temu-box-demo' : '', models_text: defaultProtocol === 'fake' ? 'temu-box-demo' : '', api_key: '', cost_per_image: 0, cost_currency: 'USD', enabled: true, priority: 100 })
+  for (const model of Object.keys(modelCategoryOverrides)) delete modelCategoryOverrides[model]
   modelRoutes.value = []
   routeModel.value = ''
   loadRouteDraft('')
@@ -1093,8 +1202,10 @@ function openEdit(channel: ImageChannel) {
   editing.value = channel
   discoveryMessage.value = null
   Object.assign(form, { name: channel.name, protocol: channel.provider === 'fake' ? 'fake' : channel.protocol || 'openai', auth_mode: channel.auth_mode || 'bearer', auth_header: channel.auth_header || '', auth_prefix: channel.auth_prefix || '', create_path: channel.create_path || '', edit_path: channel.edit_path || '', query_path: channel.query_path || '', base_url: channel.base_url, model: channel.model, models_text: (channel.models?.length ? channel.models : [channel.model]).join('\n'), api_key: '', cost_per_image: channel.cost_per_image_cents / 100, cost_currency: channel.cost_currency || 'USD', enabled: channel.enabled, priority: channel.priority })
+  for (const model of Object.keys(modelCategoryOverrides)) delete modelCategoryOverrides[model]
+  Object.assign(modelCategoryOverrides, channel.model_category_overrides || {})
   modelRoutes.value = [...(channel.model_routes || [])]
-  routeModel.value = channel.models?.[0] || channel.model
+  routeModel.value = imageModelOptions.value[0] || ''
   loadRouteDraft(routeModel.value)
   channelSection.value = 'config'
   channelDrawerVisible.value = true
@@ -1118,12 +1229,15 @@ async function saveChannel() {
       create_path: form.create_path,
       edit_path: form.edit_path,
       query_path: form.query_path,
-      model_routes: modelRoutes.value,
+      model_routes: modelRoutes.value.filter((route) => formModelCategory(route.model) === 'image'),
       cost_per_image_cents: Math.round(form.cost_per_image * 100),
       cost_currency: form.cost_currency.toUpperCase(),
       base_url: form.base_url,
       model: form.model,
       models: modelOptions.value,
+      model_categories: Object.fromEntries(
+        Object.entries(modelCategoryOverrides).filter(([item]) => modelOptions.value.includes(item)),
+      ),
       enabled: form.enabled,
       priority: form.priority,
       ...(form.api_key ? { api_key: form.api_key } : {}),
@@ -1133,6 +1247,8 @@ async function saveChannel() {
       : await createAdminImageChannel(payload)
     editing.value = saved
     Object.assign(form, { ...form, api_key: '', models_text: saved.models.join('\n') })
+    for (const model of Object.keys(modelCategoryOverrides)) delete modelCategoryOverrides[model]
+    Object.assign(modelCategoryOverrides, saved.model_category_overrides || {})
     channelSection.value = 'overview'
     notifySuccess('生图渠道已保存')
     await loadSummary()
@@ -1190,7 +1306,17 @@ async function remove(channel: ImageChannel) {
 
 function providerLabel(channel: ImageChannel) {
   if (channel.provider === 'fake') return '本地模拟'
+  if (channel.protocol === 'openai' && (
+    channelHasModelCategory(channel, 'text') || channelHasModelCategory(channel, 'vision')
+  )) return 'OpenAI 兼容'
   return ({ openai: 'OpenAI Images', sub2api: 'sub2api', 'stable-diffusion': 'Stable Diffusion', compatible: '通用兼容' } as Record<string, string>)[channel.protocol] || 'OpenAI Images'
+}
+
+function channelCatalogStatus(channel: ImageChannel) {
+  if (channel.last_probe_ok === true) return '目录已同步'
+  if (channel.last_probe_ok === false && channel.models.length) return '目录未同步'
+  if (channel.last_probe_ok === false) return '探测失败'
+  return '未探测'
 }
 
 function percentLabel(value: number | undefined) {
@@ -1225,6 +1351,9 @@ function setProtocol(protocol: ChannelProtocol) {
     form.base_url = ''
     form.api_key = ''
   }
+  if (protocol === 'fake' || protocol === 'stable-diffusion') {
+    for (const model of Object.keys(modelCategoryOverrides)) delete modelCategoryOverrides[model]
+  }
 }
 
 function loadRouteDraft(model: string) {
@@ -1244,7 +1373,7 @@ function loadRouteDraft(model: string) {
 }
 
 function saveModelRoute() {
-  if (!routeModel.value) return
+  if (!routeModel.value || formModelCategory(routeModel.value) !== 'image') return
   const effectiveProtocol = routeDraft.protocol || (form.protocol === 'fake' ? 'openai' : form.protocol)
   const route: ChannelModelRoute = {
     model: routeModel.value,
@@ -1298,7 +1427,7 @@ onMounted(() => { void loadSummary() })
 
 <template>
   <div class="admin-image-page">
-    <div class="admin-image-head"><div><div class="admin-image-eyebrow"><el-icon><Setting /></el-icon> 资源与集成</div><h1>生图运维</h1><p>统一管理生图任务、渠道配置、模型健康和结果链路。</p></div><div class="admin-image-head-actions"><el-button :icon="Refresh" :loading="loading" @click="refreshActiveTab">刷新</el-button></div></div>
+    <div class="admin-image-head"><div class="admin-image-head-actions"><el-button :icon="Refresh" :loading="loading" @click="refreshActiveTab">刷新</el-button></div></div>
     <el-tabs v-model="activeTab" class="admin-image-tabs" @tab-change="(tab: string) => tab === 'basic' ? refreshActiveTab() : tab === 'ecom' ? loadEcomSettings() : tab === 'jobs' ? loadJobs() : tab === 'attempts' ? loadAttempts() : tab === 'storage' ? refreshActiveTab() : tab === 'points' ? loadImagePoints() : undefined">
       <el-tab-pane name="overview" label="运行概览" />
       <el-tab-pane name="basic" label="基础配置" />
@@ -1418,22 +1547,41 @@ onMounted(() => { void loadSummary() })
               <el-form-item label="默认每槽候选数">
                 <el-input-number v-model="ecomSettings.default_candidate_count" :min="1" :max="4" controls-position="right" style="width: 100%" />
               </el-form-item>
-              <el-form-item label="策划渠道">
-                <el-select v-model="ecomSettings.analysis_channel_id" clearable placeholder="选择 OpenAI 兼容渠道" style="width: 100%">
+              <el-form-item label="策划模型渠道">
+                <el-select v-model="ecomSettings.analysis_channel_id" clearable placeholder="选择策划模型渠道" style="width: 100%" @change="handleEcomAnalysisChannelChange">
                   <el-option
-                    v-for="channel in ecomSettings.channels"
+                    v-for="channel in ecomTextChannels"
                     :key="channel.id"
-                    :label="`${channel.name} · ${channel.provider}`"
+                    :label="channel.name"
                     :value="channel.id"
                   />
                 </el-select>
               </el-form-item>
-              <el-form-item label="策划模型">
+              <el-form-item label="文字模型">
                 <el-autocomplete
                   v-model="ecomSettings.analysis_model"
                   :fetch-suggestions="queryEcomModels"
                   clearable
                   placeholder="例如 agnes-2.0-flash、gpt-4o-mini"
+                  style="width: 100%"
+                />
+              </el-form-item>
+              <el-form-item label="视觉模型渠道">
+                <el-select v-model="ecomSettings.vision_channel_id" clearable placeholder="沿用文字模型渠道" style="width: 100%" @change="handleEcomVisionChannelChange">
+                  <el-option
+                    v-for="channel in ecomVisionChannels"
+                    :key="channel.id"
+                    :label="channel.name"
+                    :value="channel.id"
+                  />
+                </el-select>
+              </el-form-item>
+              <el-form-item label="视觉模型">
+                <el-autocomplete
+                  v-model="ecomSettings.vision_model"
+                  :fetch-suggestions="queryEcomVisionModels"
+                  clearable
+                  placeholder="沿用文字模型"
                   style="width: 100%"
                 />
               </el-form-item>
@@ -1578,7 +1726,7 @@ onMounted(() => { void loadSummary() })
           <el-table-column label="时间 / 结果" min-width="150"><template #default="scope"><div class="admin-job-primary"><span>{{ new Date(scope.row.created_at).toLocaleString() }}</span><span>{{ scope.row.assets.length }} / {{ scope.row.requested_images }} 张</span></div></template></el-table-column>
           <el-table-column label="操作" width="132" fixed="right"><template #default="scope"><el-button link type="primary" @click.stop="openJobDetails(scope.row)">详情</el-button><el-button v-if="['queued', 'running', 'needs_review'].includes(scope.row.status)" link type="warning" @click.stop="runJobAction('cancel', scope.row)">取消</el-button><el-button v-if="['failed', 'timed_out', 'cancelled'].includes(scope.row.status)" link type="primary" @click.stop="runJobAction('retry', scope.row)">重试</el-button></template></el-table-column>
         </el-table>
-        <div class="job-pagination"><span>共 {{ jobsTotal }} 条任务</span><el-pagination v-model:current-page="jobsPage" v-model:page-size="jobsPageSize" :page-sizes="[20, 50, 100]" :total="jobsTotal" layout="sizes, prev, pager, next" @current-change="loadJobs" @size-change="jobsPage = 1; loadJobs()" /></div>
+        <TablePaginationBar v-model:page="jobsPage" v-model:page-size="jobsPageSize" :total="jobsTotal" :page-sizes="[20, 50, 100]" @current-change="loadJobs" @size-change="jobsPage = 1; loadJobs()" />
       </section>
     </template>
 
@@ -1598,7 +1746,7 @@ onMounted(() => { void loadSummary() })
           <el-table-column prop="provider_task_id" label="上游任务 ID" min-width="150" show-overflow-tooltip />
           <el-table-column prop="error_message" label="错误信息" min-width="220" show-overflow-tooltip />
         </el-table>
-        <div class="job-pagination"><span>共 {{ attemptsTotal }} 条调用记录</span><el-pagination v-model:current-page="attemptsPage" v-model:page-size="attemptsPageSize" :page-sizes="[20, 50, 100]" :total="attemptsTotal" layout="sizes, prev, pager, next" @current-change="loadAttempts" @size-change="attemptsPage = 1; loadAttempts()" /></div>
+        <TablePaginationBar v-model:page="attemptsPage" v-model:page-size="attemptsPageSize" :total="attemptsTotal" :page-sizes="[20, 50, 100]" @current-change="loadAttempts" @size-change="attemptsPage = 1; loadAttempts()" />
       </section>
     </template>
 
@@ -1644,6 +1792,11 @@ onMounted(() => { void loadSummary() })
             <el-option label="已启用" value="enabled" />
             <el-option label="已停用" value="disabled" />
           </el-select>
+          <el-select v-model="channelCategory" clearable placeholder="包含模型类型">
+            <el-option label="图片模型" value="image" />
+            <el-option label="文字模型" value="text" />
+            <el-option label="视觉模型" value="vision" />
+          </el-select>
         </div>
         <el-table :data="filteredChannels" v-loading="loading" stripe>
           <el-table-column label="渠道" min-width="230">
@@ -1662,13 +1815,19 @@ onMounted(() => { void loadSummary() })
           </el-table-column>
           <el-table-column label="默认模型" min-width="180">
             <template #default="scope">
-              <div class="channel-model-cell"><code>{{ scope.row.model }}</code><span>{{ scope.row.models.length }} 个模型 · 目录{{ scope.row.last_probe_ok === false ? '探测失败' : scope.row.last_probe_ok ? '已同步' : '未探测' }}</span></div>
+              <div class="channel-model-cell">
+                <div class="channel-model-line">
+                  <code>{{ scope.row.model }}</code>
+                  <el-tag size="small" :type="modelCategoryTag(modelCategoryForChannel(scope.row, scope.row.model))" effect="plain">{{ modelCategoryLabel(modelCategoryForChannel(scope.row, scope.row.model)) }}</el-tag>
+                </div>
+                <span>{{ scope.row.models.length }} 个模型 · {{ channelCatalogStatus(scope.row) }}</span>
+              </div>
             </template>
           </el-table-column>
           <el-table-column label="密钥" width="110">
             <template #default="scope"><el-tag size="small" :type="scope.row.has_api_key ? 'success' : 'info'">{{ scope.row.has_api_key ? '已配置' : '未配置' }}</el-tag></template>
           </el-table-column>
-          <el-table-column label="单张成本" width="125"><template #default="scope">{{ scope.row.cost_currency }} {{ (scope.row.cost_per_image_cents / 100).toFixed(2) }}</template></el-table-column>
+          <el-table-column label="模型成本" width="125"><template #default="scope">{{ channelHasModelCategory(scope.row, 'image') ? `${scope.row.cost_currency} ${(scope.row.cost_per_image_cents / 100).toFixed(2)}` : '—' }}</template></el-table-column>
           <el-table-column prop="priority" label="优先级" width="90" />
           <el-table-column label="健康" width="110">
             <template #default="scope"><el-tag size="small" :type="scope.row.health_status === 'healthy' || scope.row.health_status === 'degraded' ? 'success' : scope.row.health_status === 'cooling' ? 'warning' : 'info'">{{ scope.row.health_status === 'healthy' ? '健康' : scope.row.health_status === 'degraded' ? '降级可用' : scope.row.health_status === 'cooling' ? '冷却中' : scope.row.health_status }}</el-tag></template>
@@ -1772,7 +1931,7 @@ onMounted(() => { void loadSummary() })
           </article>
           <el-empty v-if="!loading && !assets.length" description="还没有生成图片" />
         </div>
-        <div class="job-pagination"><span>共 {{ assetSummary.total }} 个结果对象</span><el-pagination v-model:current-page="assetsPage" v-model:page-size="assetsPageSize" :page-sizes="[40, 100, 200]" :total="assetSummary.total" layout="sizes, prev, pager, next" @current-change="loadAssets" @size-change="assetsPage = 1; loadAssets()" /></div>
+        <TablePaginationBar v-model:page="assetsPage" v-model:page-size="assetsPageSize" :total="assetSummary.total" :page-sizes="[40, 100, 200]" @current-change="loadAssets" @size-change="assetsPage = 1; loadAssets()" />
       </section>
       </template>
       </template>
@@ -1862,14 +2021,16 @@ onMounted(() => { void loadSummary() })
                 <article><span>默认模型</span><code>{{ editing.model }}</code></article>
                 <article><span>优先级</span><strong>{{ editing.priority }}</strong></article>
                 <article><span>API Key</span><strong>{{ editing.auth_mode === 'none' ? '无需配置' : editing.masked_api_key || '未配置' }}</strong></article>
-                <article><span>单张上游成本</span><strong>{{ editing.cost_currency }} {{ (editing.cost_per_image_cents / 100).toFixed(2) }}</strong></article>
+                <article v-if="channelHasModelCategory(editing, 'image')"><span>单张上游成本</span><strong>{{ editing.cost_currency }} {{ (editing.cost_per_image_cents / 100).toFixed(2) }}</strong></article>
                 <article><span>密钥更新时间</span><strong>{{ editing.api_key_updated_at ? new Date(editing.api_key_updated_at).toLocaleString() : '—' }}</strong></article>
                 <article><span>健康状态</span><strong>{{ editing.health_status }}</strong></article>
                 <article><span>连续失败</span><strong>{{ editing.consecutive_failures }}</strong></article>
                 <article><span>最近探测</span><strong>{{ editing.last_probe_at ? (editing.last_probe_ok ? '通过' : '失败') : '尚未探测' }}</strong></article>
-                <article><span>文生图路径</span><code>{{ editing.create_path || '按协议默认' }}</code></article>
-                <article><span>图生图路径</span><code>{{ editing.edit_path || '按协议默认' }}</code></article>
-                <article v-if="editing.query_path"><span>异步查询路径</span><code>{{ editing.query_path }}</code></article>
+                <template v-if="channelHasModelCategory(editing, 'image')">
+                  <article><span>文生图路径</span><code>{{ editing.create_path || '按协议默认' }}</code></article>
+                  <article><span>图生图路径</span><code>{{ editing.edit_path || '按协议默认' }}</code></article>
+                  <article v-if="editing.query_path"><span>异步查询路径</span><code>{{ editing.query_path }}</code></article>
+                </template>
               </div>
               <p v-if="editing.last_probe_message" class="channel-notice">{{ editing.last_probe_message }}</p>
               <p v-if="editing.last_error" class="channel-notice is-error">{{ editing.last_error }}</p>
@@ -1887,8 +2048,10 @@ onMounted(() => { void loadSummary() })
                   </el-select>
                 </el-form-item>
                 <el-form-item label="优先级"><el-input-number v-model="form.priority" :min="0" :max="10000" controls-position="right" /></el-form-item>
-                <el-form-item label="单张上游成本"><el-input-number v-model="form.cost_per_image" :min="0" :max="1000000" :precision="2" :step="0.01" controls-position="right" /></el-form-item>
-                <el-form-item label="成本币种"><el-input v-model="form.cost_currency" maxlength="3" placeholder="USD" /></el-form-item>
+                <template v-if="hasImageModelInForm">
+                  <el-form-item label="单张上游成本"><el-input-number v-model="form.cost_per_image" :min="0" :max="1000000" :precision="2" :step="0.01" controls-position="right" /></el-form-item>
+                  <el-form-item label="成本币种"><el-input v-model="form.cost_currency" maxlength="3" placeholder="USD" /></el-form-item>
+                </template>
                 <el-form-item label="Base URL" :required="form.protocol !== 'fake'" class="wide-field"><el-input v-model="form.base_url" :disabled="form.protocol === 'fake'" :placeholder="selectedProtocol.baseUrl" /></el-form-item>
                 <el-form-item label="API Key" class="wide-field"><el-input v-model="form.api_key" type="password" show-password :disabled="form.protocol === 'fake' || form.auth_mode === 'none'" :placeholder="form.auth_mode === 'none' ? '当前鉴权方式无需 API Key' : editing?.has_api_key ? `${editing.masked_api_key}，留空表示保持原密钥` : '输入 API Key'" /></el-form-item>
                 <el-form-item label="鉴权方式">
@@ -1899,15 +2062,15 @@ onMounted(() => { void loadSummary() })
                 <el-form-item v-if="form.auth_mode === 'custom'" label="鉴权请求头"><el-input v-model="form.auth_header" placeholder="例如 X-Token" /></el-form-item>
                 <el-form-item v-if="form.auth_mode === 'custom' || form.auth_mode === 'bearer'" label="鉴权值前缀"><el-input v-model="form.auth_prefix" :placeholder="form.auth_mode === 'bearer' ? 'Bearer' : '例如 Token'" /></el-form-item>
                 <el-form-item label="渠道状态"><el-switch v-model="form.enabled" active-text="启用" inactive-text="停用" /></el-form-item>
-                <el-form-item label="图片模型" class="wide-field"><el-select v-model="form.model" filterable allow-create default-first-option style="width: 100%" placeholder="先拉取或填写模型名"><el-option v-for="item in modelOptions" :key="item" :label="item" :value="item" /></el-select></el-form-item>
+                <el-form-item label="默认模型" class="wide-field"><el-select v-model="form.model" filterable allow-create default-first-option style="width: 100%" placeholder="先拉取或填写模型名"><el-option v-for="item in modelOptions" :key="item" :label="item" :value="item" /></el-select></el-form-item>
                 <el-form-item label="上游模型目录" class="wide-field">
                   <el-input v-model="form.models_text" type="textarea" :rows="5" resize="vertical" placeholder="一行一个模型名称" />
                   <template #label><div class="model-list-label"><span>模型列表</span><el-button link type="primary" :loading="discoveringModels" :disabled="form.protocol === 'fake' || !form.base_url" @click="discoverModels">{{ discoveringModels ? '正在拉取…' : '拉取模型' }}</el-button></div></template>
                 </el-form-item>
               </div>
               <p v-if="discoveryMessage" class="channel-notice" :class="{ 'is-error': !discoveryMessage.ok }">{{ discoveryMessage.text }}</p>
-              <p class="channel-config-note">{{ selectedProtocol.description }} {{ selectedProtocol.reference }} API Key 会加密存储。</p>
-              <details class="channel-advanced-settings">
+              <p class="channel-config-note">{{ hasImageModelInForm ? '图片模型使用 Images API，文字和视觉模型使用 Chat Completions。' : 'OpenAI 兼容 Chat Completions 接口。' }} API Key 会加密存储。</p>
+              <details v-if="hasImageModelInForm" class="channel-advanced-settings">
                 <summary>高级设置</summary>
                 <div class="channel-advanced-grid">
                   <el-form-item label="文生图路径"><el-input v-model="form.create_path" :disabled="form.protocol === 'fake'" :placeholder="form.protocol === 'stable-diffusion' ? 'sdapi/v1/txt2img' : 'images/generations'" /></el-form-item>
@@ -1916,7 +2079,7 @@ onMounted(() => { void loadSummary() })
                 </div>
                 <div class="model-route-editor">
                   <div class="model-route-heading"><div><h3>模型级路由</h3><p>单个模型可覆盖渠道协议、请求格式和接口路径。</p></div><el-tag size="small" effect="plain">{{ modelRoutes.length }} 个覆盖</el-tag></div>
-                  <el-form-item label="路由模型"><el-select :model-value="routeModel" style="width: 100%" placeholder="先添加上游模型" @update:model-value="loadRouteDraft"><el-option v-for="item in modelOptions" :key="item" :label="item" :value="item" /></el-select></el-form-item>
+                  <el-form-item label="路由模型"><el-select :model-value="routeModel" style="width: 100%" placeholder="先添加上游模型" @update:model-value="loadRouteDraft"><el-option v-for="item in imageModelOptions" :key="item" :label="item" :value="item" /></el-select></el-form-item>
                   <div class="channel-route-grid">
                     <el-form-item label="API 格式"><el-select v-model="routeDraft.api_format" style="width: 100%"><el-option label="OpenAI Images" value="openai" /><el-option label="JSON 参考图兼容格式" value="compatible" /></el-select></el-form-item>
                     <el-form-item label="路由协议"><el-select v-model="routeDraft.protocol" clearable style="width: 100%"><el-option v-for="protocol in protocolDefinitions" :key="protocol.id" :label="protocol.label" :value="protocol.id" /></el-select></el-form-item>
@@ -1938,10 +2101,20 @@ onMounted(() => { void loadSummary() })
               <el-tag effect="plain">{{ modelOptions.length }} 个模型</el-tag>
             </div>
             <div v-if="modelOptions.length" class="model-catalog-list">
-              <div v-for="(item, index) in modelOptions" :key="item" class="model-catalog-row">
-                <div><code>{{ item }}</code><span>图片生成</span></div>
-                <el-tag v-if="item === form.model" size="small" type="primary">默认模型</el-tag>
-                <span v-else class="model-index">模型 {{ index + 1 }}</span>
+              <div v-for="item in modelOptions" :key="item" class="model-catalog-row">
+                <div>
+                  <code>{{ item }}</code>
+                  <span>{{ modelCategoryLabel(formModelCategory(item)) }} · {{ modelCategoryOverrides[item] ? '手动' : '自动识别' }}</span>
+                </div>
+                <div class="model-catalog-actions">
+                  <el-select :model-value="modelCategoryOverrides[item] || ''" size="small" style="width: 118px" @update:model-value="setModelCategoryOverride(item, $event)">
+                    <el-option label="自动识别" value="" />
+                    <el-option label="图片模型" value="image" />
+                    <el-option label="文字模型" value="text" />
+                    <el-option label="视觉模型" value="vision" />
+                  </el-select>
+                  <el-tag v-if="item === form.model" size="small" type="primary">默认</el-tag>
+                </div>
               </div>
             </div>
             <el-empty v-else description="渠道模型目录为空，请先在渠道配置中添加模型。" />
@@ -2131,10 +2304,13 @@ onMounted(() => { void loadSummary() })
 
 <style scoped>
 .admin-image-page { display: flex; flex-direction: column; gap: 16px; }.admin-image-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; }.admin-image-eyebrow { display: flex; gap: 6px; align-items: center; color: var(--primary); font-size: 12px; font-weight: 600; }.admin-image-head h1 { margin: 6px 0 4px; font-size: 24px; }.admin-image-head p { margin: 0; color: var(--text-muted); font-size: 13px; }.admin-image-head-actions { display: flex; gap: 10px; }.admin-image-tabs { margin-bottom: -4px; }.image-stat-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }.image-stat-card, .admin-image-card { padding: 18px; background: #fff; border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 1px 3px rgba(16,24,40,.04); }.image-stat-card { display: grid; gap: 8px; }.image-stat-card span { color: var(--text-muted); font-size: 12px; }.image-stat-card strong { font-size: 26px; }.image-stat-card.is-blue strong { color: var(--primary); }.image-stat-card.is-green strong { color: var(--success); }.image-stat-card.is-red strong { color: var(--danger); }.admin-image-overview-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }.admin-image-card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 16px; }.admin-image-card-head h2 { margin: 0; font-size: 16px; }.admin-image-card-head p { margin: 5px 0 0; color: var(--text-muted); font-size: 12px; line-height: 1.5; }.channel-list { display: grid; gap: 10px; }.channel-row { display: flex; align-items: center; gap: 10px; padding: 11px 0; border-bottom: 1px solid var(--border); }.channel-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--success); }.channel-dot.off { background: var(--text-placeholder); }.channel-dot.warn { background: #f79009; }.channel-main { min-width: 0; flex: 1; display: grid; gap: 3px; }.channel-main strong { font-size: 13px; }.channel-main span, .channel-priority { color: var(--text-muted); font-size: 11px; }.image-ops-list { display: grid; gap: 16px; margin: 22px 0 0; padding: 0; list-style: none; }.image-ops-list li { display: flex; gap: 10px; color: var(--text-regular); font-size: 13px; line-height: 1.55; }.image-ops-list .el-icon { color: var(--primary); }.admin-image-filter { display: flex; gap: 10px; margin-bottom: 16px; }.admin-image-filter .el-input { width: min(360px, 100%); }.admin-image-filter .el-select { width: 130px; }.attempt-total { margin: 12px 0 0; color: var(--text-muted); font-size: 12px; }
+.admin-image-head { justify-content: flex-end; }
 .channel-management { padding: 0; overflow: hidden; }
 .channel-management .admin-image-card-head { margin: 0; padding: 18px 20px; }
-.channel-toolbar { display: grid; grid-template-columns: minmax(220px, 1fr) 150px; gap: 8px; padding: 12px 16px; background: var(--surface-subtle); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+.channel-toolbar { display: grid; grid-template-columns: minmax(220px, 1fr) 150px 150px; gap: 8px; padding: 12px 16px; background: var(--surface-subtle); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
 .channel-name-cell, .channel-model-cell { display: grid; min-width: 0; gap: 4px; }
+.channel-model-line { display: flex; align-items: center; min-width: 0; gap: 6px; }
+.channel-model-line code { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .channel-name-line { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .channel-name-line strong { font-size: 13px; }
 .channel-name-cell code, .channel-model-cell code { overflow: hidden; color: var(--text-muted); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
@@ -2392,10 +2568,43 @@ onMounted(() => { void loadSummary() })
 .model-catalog-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border-bottom: 1px solid var(--border); }
 .model-catalog-row:last-child { border-bottom: 0; }
 .model-catalog-row > div { display: grid; min-width: 0; gap: 4px; }
+.model-catalog-actions { display: flex !important; align-items: center; flex-shrink: 0; gap: 8px; }
 .model-catalog-row code { overflow-wrap: anywhere; color: var(--text-strong); font-size: 11px; }
 .model-catalog-row span, .model-index { color: var(--text-muted); font-size: 10px; }
 @media (max-width: 850px) { .image-stat-grid { grid-template-columns: repeat(2, 1fr); }.admin-image-overview-grid { grid-template-columns: 1fr; }.admin-image-head { flex-direction: column; }.admin-image-head-actions { align-self: stretch; }.admin-image-filter { flex-wrap: wrap; }.admin-image-filter .el-input { width: 100%; } }
 @media (max-width: 900px) { .basic-settings-grid, .ecom-admin-config, .ecom-admin-dialog-grid { grid-template-columns: 1fr; }.ecom-platform-rule-head { display: none; }.ecom-platform-rule-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }.ecom-platform-rule-row strong { grid-column: 1 / -1; } }
 @media (max-width: 620px) { .channel-toolbar { grid-template-columns: 1fr; }.channel-form-grid, .channel-info-grid, .logical-config-grid, .image-basic-form-grid, .ecom-template-admin-grid, .ecom-package-slot-row { grid-template-columns: 1fr; }.ecom-package-slot-meta { grid-template-columns: 1fr 1fr; }.ecom-prompt-field-row { grid-template-columns: 1fr; }.wide-field, .image-basic-form-grid .wide-field { grid-column: auto; }.channel-drawer-header, .channel-drawer-tabs, .logical-drawer-content { padding-right: 16px; padding-left: 16px; }.channel-drawer-footer { padding-right: 16px; padding-left: 16px; }.logical-binding-row { grid-template-columns: minmax(0, 1fr) 80px 80px 40px; gap: 5px; } }
 @media (max-width: 720px) { .protocol-center-grid, .channel-advanced-grid, .channel-route-grid { grid-template-columns: 1fr; }.route-editor-actions { align-items: flex-start; flex-direction: column; }.route-editor-actions > div { width: 100%; justify-content: flex-end; } }
+
+.admin-image-card,
+.image-stat-card {
+  border-color: var(--tb-color-border, #e4e7ec);
+  border-radius: var(--tb-radius-lg, 12px);
+  box-shadow: var(--tb-shadow-xs, 0 1px 2px rgba(16, 24, 40, .05));
+  transition: border-color var(--tb-motion-fast, 120ms) ease, box-shadow var(--tb-motion-base, 180ms) ease;
+}
+
+.admin-image-card:hover,
+.image-stat-card:hover {
+  border-color: rgba(37, 99, 235, .18);
+  box-shadow: var(--tb-shadow-sm, 0 1px 3px rgba(16, 24, 40, .06));
+}
+
+.admin-image-card-head h2,
+.image-stat-card strong {
+  color: var(--tb-color-text-strong, #101828);
+}
+
+.admin-image-card-head p,
+.image-stat-card span {
+  color: var(--tb-color-text-muted, #667085);
+}
+
+.channel-row {
+  border-bottom-color: var(--tb-color-border-subtle, #edf0f4);
+}
+
+.admin-image-page .el-scrollbar__bar {
+  opacity: .8;
+}
 </style>

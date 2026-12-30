@@ -100,26 +100,26 @@ onMounted(load)
 <template>
   <div class="admin-page admin-tasks-page">
     <section class="section-band">
-      <AdminPageHeader title="任务记录" description="查看所有用户的订单计算和批量报名活动任务">
+      <AdminPageHeader>
         <template #actions>
           <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
         </template>
       </AdminPageHeader>
 
       <div class="admin-stat-grid">
-        <button type="button" class="admin-stat-card" :class="{ active: statusQuickFilter === 'all' }" @click="applyQuick('all')">
+        <button type="button" class="admin-stat-card" :class="{ active: statusQuickFilter === 'all' }" :aria-pressed="statusQuickFilter === 'all'" @click="applyQuick('all')">
           <span class="admin-stat-card__icon is-blue"><el-icon><Document /></el-icon></span>
           <span class="admin-stat-card__body"><strong class="admin-stat-card__value">{{ taskStats.total }}</strong><span class="admin-stat-card__label">全部任务</span></span>
         </button>
-        <button type="button" class="admin-stat-card" :class="{ active: statusQuickFilter === 'active' }" @click="applyQuick('active')">
+        <button type="button" class="admin-stat-card" :class="{ active: statusQuickFilter === 'active' }" :aria-pressed="statusQuickFilter === 'active'" @click="applyQuick('active')">
           <span class="admin-stat-card__icon is-orange"><el-icon><Clock /></el-icon></span>
           <span class="admin-stat-card__body"><strong class="admin-stat-card__value">{{ taskStats.active }}</strong><span class="admin-stat-card__label">进行中</span></span>
         </button>
-        <button type="button" class="admin-stat-card" :class="{ active: statusQuickFilter === 'completed' }" @click="applyQuick('completed')">
+        <button type="button" class="admin-stat-card" :class="{ active: statusQuickFilter === 'completed' }" :aria-pressed="statusQuickFilter === 'completed'" @click="applyQuick('completed')">
           <span class="admin-stat-card__icon is-green"><el-icon><CircleCheck /></el-icon></span>
           <span class="admin-stat-card__body"><strong class="admin-stat-card__value">{{ taskStats.completed }}</strong><span class="admin-stat-card__label">已完成</span></span>
         </button>
-        <button type="button" class="admin-stat-card" :class="{ active: statusQuickFilter === 'failed' }" @click="applyQuick('failed')">
+        <button type="button" class="admin-stat-card" :class="{ active: statusQuickFilter === 'failed' }" :aria-pressed="statusQuickFilter === 'failed'" @click="applyQuick('failed')">
           <span class="admin-stat-card__icon is-red"><el-icon><CircleClose /></el-icon></span>
           <span class="admin-stat-card__body"><strong class="admin-stat-card__value">{{ taskStats.failed }}</strong><span class="admin-stat-card__label">失败</span></span>
         </button>
@@ -127,7 +127,7 @@ onMounted(load)
 
       <el-tabs>
         <el-tab-pane label="订单计算任务">
-          <el-table v-loading="loading" :data="shownOrderTasks" stripe>
+          <el-table v-loading="loading" :data="shownOrderTasks" row-key="id" stripe scrollbar-always-on>
             <el-table-column label="用户" min-width="180">
               <template #default="scope">
                 <div class="task-owner">
@@ -143,11 +143,13 @@ onMounted(load)
             <el-table-column label="进度" width="150"><template #default="scope"><el-progress :percentage="scope.row.progress" :stroke-width="8" /></template></el-table-column>
             <el-table-column label="结果" width="90"><template #default="scope"><el-button v-if="scope.row.download_ready" type="success" link :icon="Download" tag="a" :href="adminDownloadUrl(scope.row.id)">下载</el-button><span v-else>-</span></template></el-table-column>
             <el-table-column label="操作" width="110" fixed="right"><template #default="scope"><el-button v-if="!['preparing', 'queued', 'running'].includes(scope.row.status)" link type="danger" :icon="Delete" :loading="deleting === `order:${scope.row.id}`" @click="removeOrderTask(scope.row)">删除</el-button><span v-else class="table-muted">处理中</span></template></el-table-column>
+            <template #empty>
+              <el-empty :image-size="68" :description="statusQuickFilter === 'all' ? '暂无订单计算任务' : '当前筛选下没有订单计算任务'" />
+            </template>
           </el-table>
-          <el-empty v-if="!loading && !shownOrderTasks.length" :description="statusQuickFilter === 'all' ? '暂无订单计算任务' : '当前筛选下没有订单计算任务'" />
         </el-tab-pane>
         <el-tab-pane label="批量报名活动任务">
-          <el-table v-loading="loading" :data="shownActivityTasks" stripe>
+          <el-table v-loading="loading" :data="shownActivityTasks" row-key="id" stripe scrollbar-always-on>
             <el-table-column label="用户" min-width="180">
               <template #default="scope">
                 <div class="task-owner">
@@ -163,8 +165,10 @@ onMounted(load)
             <el-table-column label="进度" width="150"><template #default="scope"><el-progress :percentage="scope.row.progress" :stroke-width="8" /></template></el-table-column>
             <el-table-column label="结果" width="90"><template #default="scope"><el-button v-if="scope.row.download_ready" type="success" link :icon="Download" tag="a" :href="adminActivityDownloadUrl(scope.row.id)">下载</el-button><span v-else>-</span></template></el-table-column>
             <el-table-column label="操作" width="110" fixed="right"><template #default="scope"><el-button v-if="!['queued', 'running'].includes(scope.row.status)" link type="danger" :icon="Delete" :loading="deleting === `activity:${scope.row.id}`" @click="removeActivityTask(scope.row)">删除</el-button><span v-else class="table-muted">处理中</span></template></el-table-column>
+            <template #empty>
+              <el-empty :image-size="68" :description="statusQuickFilter === 'all' ? '暂无报名活动任务' : '当前筛选下没有报名活动任务'" />
+            </template>
           </el-table>
-          <el-empty v-if="!loading && !shownActivityTasks.length" :description="statusQuickFilter === 'all' ? '暂无报名活动任务' : '当前筛选下没有报名活动任务'" />
         </el-tab-pane>
       </el-tabs>
     </section>
@@ -173,8 +177,8 @@ onMounted(load)
 
 <style scoped>
 .task-owner { display: flex; align-items: center; gap: 10px; min-width: 0; }
-.task-owner__avatar { width: 32px; height: 32px; display: grid; place-items: center; flex: 0 0 32px; color: var(--primary); background: #eff4ff; border-radius: 50%; font-size: 13px; font-weight: 600; }
+.task-owner__avatar { width: 32px; height: 32px; display: grid; place-items: center; flex: 0 0 32px; color: var(--tb-color-primary, #2563eb); background: var(--tb-color-primary-soft, #eef4ff); border-radius: 50%; font-size: 13px; font-weight: 600; }
 .task-owner__copy { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.task-owner__copy strong { color: var(--text-strong); font-size: 13px; font-weight: 600; }
-.task-owner__copy small { color: var(--text-muted); font-size: 12px; }
+.task-owner__copy strong { color: var(--tb-color-text-strong, #101828); font-size: 13px; font-weight: 600; }
+.task-owner__copy small { color: var(--tb-color-text-muted, #667085); font-size: 12px; }
 </style>

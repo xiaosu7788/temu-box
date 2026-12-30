@@ -95,12 +95,6 @@ onMounted(load)
 <template>
   <section class="section-band admin-subpage">
     <div class="section-heading">
-      <div class="subpage-title">
-        <div>
-          <h2>店铺会话</h2>
-          <p>每个用户一个 Temu 店铺会话；同一账号全系统只允许一个活跃会话</p>
-        </div>
-      </div>
       <div class="toolbar-row">
         <el-select v-model="statusFilter" class="status-filter">
           <el-option v-for="option in statusOptions" :key="option.value" :label="option.label" :value="option.value" />
@@ -120,7 +114,7 @@ onMounted(load)
       强制退出会销毁 bridge 侧的会话文件并释放该 Temu 账号；用户下次使用需要重新输入账号密码。
     </el-alert>
 
-    <el-table v-loading="loading" :data="filtered" row-key="user_id" stripe>
+    <el-table v-loading="loading" :data="filtered" row-key="user_id" stripe scrollbar-always-on>
       <el-table-column label="用户" min-width="150">
         <template #default="scope">
           <strong>{{ scope.row.display_name || scope.row.username }}</strong>

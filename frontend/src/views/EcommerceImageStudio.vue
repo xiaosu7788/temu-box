@@ -2,10 +2,13 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { Check, Close, Collection, CopyDocument, Delete, Download, EditPen, FolderAdd, MagicStick, Picture, Refresh, Search, UploadFilled, VideoPlay, View } from '@element-plus/icons-vue'
+import ImageWorkbenchModes from '../components/ImageWorkbenchModes.vue'
 import { createImageGalleryZip, downloadBlob } from '../imageGalleryArchive'
 import { storeImageStudioEditHandoff } from '../imageStudioHandoff'
 import {
+  cancelEcommerceAssistTask,
   controlEcommerceProject,
+  createImageJob,
   createAdminEcommerceTemplate,
   createEcommerceProject,
   createEcommerceAssistTask,
@@ -15,11 +18,15 @@ import {
   deleteEcommerceStylePreset,
   deleteImageBrandAsset,
   deleteImageUpload,
+  saveEcommerceProjectConversation,
   getEcommerceCatalog,
+  getEcommerceChatDraft,
   getEcommerceAssistTask,
   getEcommerceLibraries,
   getEcommerceProject,
   getEcommerceProjects,
+  getImageJob,
+  generateEcommerceChatSlot,
   getImageBrandAssets,
   getImageAvailability,
   getImageMaterials,
@@ -27,14 +34,18 @@ import {
   markImageMaterialsUsed,
   previewEcommerceProject,
   retryEcommerceSlot,
+  saveEcommerceChatDraft,
   saveEcommerceProductArchive,
   saveEcommerceStylePreset,
   saveImageAssetsAsMaterials,
   selectEcommerceSlotAsset,
+  streamEcommerceAssistTask,
+  streamEcommerceSlotGeneration,
+  streamImageJob,
   uploadImageReference,
   uploadImageBrandAsset,
 } from '../api'
-import type { EcomAssistSuggestion, EcomAssistTask, EcomCatalog, EcomLibraries, EcomMissingInfo, EcomPackageSlot, EcomPlatformRule, EcomProject, EcomProjectSlot, EcomReferenceState, EcomSlotCopy, EcomStructureSpec, EcomTemplate, EcomVisualPlan, EcomWorkflowMode, EcomWorkflowReview, ImageBrandAsset, ImageJobAsset, ImageMaterial, ImageUsage } from '../api'
+import type { EcomAgentGeneratedResult, EcomAssistSuggestion, EcomAssistTask, EcomCatalog, EcomChatMessage, EcomLibraries, EcomMissingInfo, EcomPackageSlot, EcomPlatformRule, EcomProject, EcomProjectSlot, EcomReferenceState, EcomSlotCopy, EcomStandalonePlan, EcomStructureSpec, EcomTemplate, EcomVisualPlan, EcomWorkflowMode, EcomWorkflowReview, ImageBrandAsset, ImageJob, ImageJobAsset, ImageMaterial, ImageUsage } from '../api'
 import { confirmAction, notifyError, notifySuccess, notifyWarning, promptText } from '../feedback'
 import { canAdminModule } from '../permissions'
 
@@ -95,6 +106,8 @@ const WORKFLOW_MODE_LABELS: Record<EcomWorkflowMode, string> = {
   step: '逐张确认',
   auto: '自动迭代',
 }
+const CHAT_DRAFT_STORAGE_KEY = 'temu-box:ecom-chat-draft-v1'
+const CHAT_HISTORY_STORAGE_LIMIT = 300
 const STATUS_LABELS: Record<string, string> = {
   creating: '创建中',
   running: '生成中',
@@ -130,7 +143,25 @@ const router = useRouter()
 const loading = ref(true)
 const submitting = ref(false)
 const previewing = ref(false)
-const assistantBusy = ref<'' | 'analyze' | 'plan'>('')
+const assistantBusy = ref<'' | 'analyze' | 'plan' | 'chat'>('')
+const assistantProgress = ref('')
+const assistantStreamText = ref('')
+const assistantToolEvents = ref<Array<{ stage: string; label: string; tool: string }>>([])
+const assistantLiveResults = ref<EcomAgentGeneratedResult[]>([])
+let assistantAbortController: AbortController | null = null
+let assistantTaskId = ''
+let assistantStopRequested = false
+const assistantSessionId = typeof crypto.randomUUID === 'function'
+  ? crypto.randomUUID()
+  : `ecom-${Date.now()}-${Math.random().toString(36).slice(2)}`
+const workspaceMode = ref<'chat' | 'form'>('form')
+const agentMessagesEl = ref<HTMLElement | null>(null)
+const assistantChatInput = ref('')
+const assistantChatMessages = ref<EcomChatMessage[]>(readChatDraft())
+const standaloneJobs = ref<Record<string, ImageJob>>({})
+const chatSlotMonitors = new Set<string>()
+const standaloneJobMonitors = new Set<string>()
+let chatDraftSaveTimer: number | undefined
 const missingInfoDialogVisible = ref(false)
 const missingInfoFields = ref<EcomMissingInfo[]>([])
 const missingInfoKeys = computed(() => new Set(missingInfoFields.value.map((item) => item.field)))
@@ -198,6 +229,8 @@ const visualPlanForm = reactive({
   creative_direction: '',
   category_direction: '',
   creative_prompt: '',
+  final_prompt: '',
+  prompt_mode: 'compiled' as 'compiled' | 'direct',
   camera_angle: '',
   framing: '',
   subject_ratio_pct: undefined as number | undefined,
@@ -247,6 +280,11 @@ const form = reactive({
   cta: '',
   price: '',
   usageStepsText: '',
+  targetAudience: '',
+  usageScenario: '',
+  brandRestrictions: '',
+  beforeState: '',
+  afterState: '',
   packageKey: 'full',
   visualDirection: DEFAULT_STYLE.visual_direction,
   paletteText: DEFAULT_STYLE.palette.join(', '),
@@ -339,12 +377,13 @@ const totalImages = computed(() => adaptiveWorkflow.value
   ? enabledSlots.value.length
   : enabledSlots.value.reduce((total, item) => total + Math.max(1, Number(item.candidate_count || 1)), 0))
 const pointsRule = computed(() => availability.value?.points || { enabled: false, default_base_points: 0, quality_multipliers: {} })
-const estimatedPoints = computed(() => {
+function pointsForImages(imageCount: number, quality = form.quality) {
   if (!pointsRule.value.enabled) return 0
   const base = Number(selectedModel.value?.base_points || pointsRule.value.default_base_points || 0)
-  const multiplier = Number(pointsRule.value.quality_multipliers?.[form.quality] ?? 100)
-  return Math.ceil(base * multiplier * totalImages.value / 100)
-})
+  const multiplier = Number(pointsRule.value.quality_multipliers?.[quality] ?? 100)
+  return Math.ceil(base * multiplier * Math.max(1, imageCount) / 100)
+}
+const estimatedPoints = computed(() => pointsForImages(totalImages.value))
 const insufficientPoints = computed(() => pointsRule.value.enabled && estimatedPoints.value > Number(usage.value?.points_balance || 0))
 const visibleTemplates = computed(() => {
   const keyword = templateKeyword.value.trim().toLowerCase()
@@ -465,6 +504,11 @@ function projectPayload() {
       cta: form.cta.trim(),
       price: form.price.trim(),
       usage_steps: form.usageStepsText.trim(),
+      target_audience: form.targetAudience.trim(),
+      usage_scenario: form.usageScenario.trim(),
+      brand_restrictions: form.brandRestrictions.trim(),
+      before_state: form.beforeState.trim(),
+      after_state: form.afterState.trim(),
     },
     style_lock: {
       visual_direction: form.visualDirection.trim(),
@@ -512,7 +556,10 @@ function applyPackage(packageKey: string, markManual = true) {
       Math.max(1, Number(catalog.value?.default_candidate_count || slot.candidate_count || 1)),
     ),
   }))
-  if (markManual) slotsManuallyEdited.value = true
+  if (markManual) {
+    slotsManuallyEdited.value = true
+    assistantChatMessages.value = []
+  }
 }
 
 function addTemplate(template: EcomTemplate, section?: 'hero' | 'detail' | 'marketing') {
@@ -622,6 +669,8 @@ function openVisualPlanDialog(index: number) {
   visualPlanForm.creative_direction = plan.creative_direction || ''
   visualPlanForm.category_direction = plan.category_direction || ''
   visualPlanForm.creative_prompt = plan.creative_prompt || ''
+  visualPlanForm.final_prompt = plan.final_prompt || ''
+  visualPlanForm.prompt_mode = plan.prompt_mode === 'direct' ? 'direct' : 'compiled'
   visualPlanForm.camera_angle = plan.camera_angle || ''
   visualPlanForm.framing = plan.framing || ''
   visualPlanForm.subject_ratio_pct = plan.subject_ratio_pct
@@ -671,9 +720,13 @@ function saveVisualPlanDialog() {
   const index = visualPlanIndex.value
   const slot = slots.value[index]
   if (!slot) return
-  const original = JSON.stringify(slot.visual_plan || {})
+  const originalPlan = slot.visual_plan || {}
+  const original = JSON.stringify(originalPlan)
   const originalStructure = JSON.stringify(slot.structure_spec || {})
-  const nextPlan: Record<string, unknown> = { ...(slot.visual_plan || {}) }
+  const nextPlan: Record<string, unknown> = { ...originalPlan }
+  const nextStructure = visualPlanHasStructure.value
+    ? structureFromForm(slot.structure_spec)
+    : undefined
   const textValues: Record<string, string> = {
     scene: visualPlanForm.scene.trim(),
     pose: visualPlanForm.pose.trim(),
@@ -686,9 +739,20 @@ function saveVisualPlanDialog() {
     creative_direction: visualPlanForm.creative_direction.trim(),
     category_direction: visualPlanForm.category_direction.trim(),
     creative_prompt: visualPlanForm.creative_prompt.trim(),
+    final_prompt: visualPlanForm.final_prompt.trim(),
     camera_angle: visualPlanForm.camera_angle,
     framing: visualPlanForm.framing,
   }
+  const visualFieldsChanged = Object.entries(textValues).some(([key, value]) => (
+    key !== 'final_prompt' && value !== String(originalPlan[key as keyof EcomVisualPlan] || '').trim()
+  )) || ['subject_ratio_pct', 'whitespace_pct'].some((key) => {
+    const formValue = visualPlanForm[key as 'subject_ratio_pct' | 'whitespace_pct']
+    const originalValue = originalPlan[key as 'subject_ratio_pct' | 'whitespace_pct']
+    return (typeof formValue === 'number' ? formValue : undefined)
+      !== (typeof originalValue === 'number' ? originalValue : undefined)
+  }) || Boolean(
+    nextStructure && JSON.stringify(nextStructure) !== originalStructure,
+  )
   for (const [key, value] of Object.entries(textValues)) {
     if (value) nextPlan[key] = value
     else delete nextPlan[key]
@@ -698,9 +762,21 @@ function saveVisualPlanDialog() {
     if (typeof value === 'number' && Number.isFinite(value)) nextPlan[key] = value
     else delete nextPlan[key]
   }
-  const nextStructure = visualPlanHasStructure.value
-    ? structureFromForm(slot.structure_spec)
-    : undefined
+  const originalFinalPrompt = String(originalPlan.final_prompt || '').trim()
+  const finalPromptValue = visualPlanForm.final_prompt.trim()
+  if (finalPromptValue) {
+    if (visualPlanForm.prompt_mode === 'direct' || finalPromptValue !== originalFinalPrompt) {
+      nextPlan.prompt_mode = 'direct'
+    } else {
+      nextPlan.prompt_mode = 'compiled'
+    }
+  } else {
+    delete nextPlan.prompt_mode
+  }
+  if (visualFieldsChanged && String(nextPlan.final_prompt || '').trim() === originalFinalPrompt) {
+    delete nextPlan.final_prompt
+    delete nextPlan.prompt_mode
+  }
   if (JSON.stringify(nextPlan) !== original || (nextStructure && JSON.stringify(nextStructure) !== originalStructure)) {
     const nextSlot = { ...slot }
     if (Object.keys(nextPlan).length) {
@@ -908,6 +984,7 @@ async function loadData() {
       getImageBrandAssets(),
     ])
     catalog.value = catalogData
+    if (!catalogData.assistant?.configured) workspaceMode.value = 'form'
     availability.value = availabilityData
     usage.value = usageData
     projects.value = projectItems
@@ -926,6 +1003,9 @@ async function loadData() {
     if (!activeProjectId.value && projectItems.length) {
       activeProjectId.value = projectItems[0].id
       activeProject.value = await getEcommerceProject(projectItems[0].id)
+      assistantChatMessages.value = normalizeChatMessages(activeProject.value.params?.chat_history)
+      resumeChatSlotMonitors(activeProject.value)
+      resumeStandaloneJobMessages(assistantChatMessages.value)
     }
   } catch (error) {
     notifyError(error)
@@ -934,55 +1014,144 @@ async function loadData() {
   }
 }
 
-function applyAssistantProduct(product: EcomAssistSuggestion['product']) {
-  if (product.name) form.productName = product.name
-  if (product.description) form.description = product.description
-  if (product.material) form.material = product.material
-  if (product.selling_points?.length) form.sellingPointsText = product.selling_points.join('\n')
-  if (product.brand_colors?.length) form.brandColorsText = product.brand_colors.join(', ')
-  if (product.dimensions) form.dimensions = product.dimensions
-  if (product.headline) form.headline = product.headline
-  if (product.subtitle) form.subtitle = product.subtitle
-  if (product.cta) form.cta = product.cta
-  if (product.price) form.price = product.price
-  if (product.usage_steps) form.usageStepsText = product.usage_steps
+function applyAssistantProduct(product: EcomAssistSuggestion['product'], replace = false) {
+  if (replace || product.name) form.productName = product.name || ''
+  if (replace || product.description) form.description = product.description || ''
+  if (replace || product.material) form.material = product.material || ''
+  if (replace || product.selling_points?.length) form.sellingPointsText = (product.selling_points || []).join('\n')
+  if (replace || product.brand_colors?.length) form.brandColorsText = (product.brand_colors || []).join(', ')
+  if (replace || product.dimensions) form.dimensions = product.dimensions || ''
+  if (replace || product.headline) form.headline = product.headline || ''
+  if (replace || product.subtitle) form.subtitle = product.subtitle || ''
+  if (replace || product.cta) form.cta = product.cta || ''
+  if (replace || product.price) form.price = product.price || ''
+  if (replace || product.usage_steps) form.usageStepsText = product.usage_steps || ''
+  if (replace || product.target_audience) form.targetAudience = product.target_audience || ''
+  if (replace || product.usage_scenario) form.usageScenario = product.usage_scenario || ''
+  if (replace || product.brand_restrictions) form.brandRestrictions = product.brand_restrictions || ''
+  if (replace || product.before_state) form.beforeState = product.before_state || ''
+  if (replace || product.after_state) form.afterState = product.after_state || ''
 }
 
-function applyAssistantStyle(style: EcomAssistSuggestion['style_lock']) {
-  if (style.visual_direction) form.visualDirection = style.visual_direction
-  if (style.palette?.length) form.paletteText = style.palette.join(', ')
-  if (style.color_temperature) form.colorTemperature = style.color_temperature
-  if (style.lighting) form.lighting = style.lighting
-  if (style.background) form.background = style.background
-  if (style.typography) form.typography = style.typography
-  if (style.layout_system) form.layoutSystem = style.layout_system
-  if (style.icon_system) form.iconSystem = style.icon_system
-  if (style.product_presentation) form.productPresentation = style.product_presentation
-  if (style.camera) form.camera = style.camera
-  if (style.negative) form.negative = style.negative
+function applyAssistantStyle(style: EcomAssistSuggestion['style_lock'], replace = false) {
+  if (replace || style.visual_direction) form.visualDirection = style.visual_direction || ''
+  if (replace || style.palette?.length) form.paletteText = (style.palette || []).join(', ')
+  if (replace || style.color_temperature) form.colorTemperature = style.color_temperature || ''
+  if (replace || style.lighting) form.lighting = style.lighting || ''
+  if (replace || style.background) form.background = style.background || ''
+  if (replace || style.typography) form.typography = style.typography || ''
+  if (replace || style.layout_system) form.layoutSystem = style.layout_system || ''
+  if (replace || style.icon_system) form.iconSystem = style.icon_system || ''
+  if (replace || style.product_presentation) form.productPresentation = style.product_presentation || ''
+  if (replace || style.camera) form.camera = style.camera || ''
+  if (replace || style.negative) form.negative = style.negative || ''
 }
 
-async function waitForAssistantTask(initial: EcomAssistTask) {
+async function waitForAssistantTask(
+  initial: EcomAssistTask,
+  onProgress?: (
+    label: string,
+    streamText: string,
+    events: Array<{
+      stage: string
+      label: string
+      tool: string
+      slotKey?: string
+      artifact?: EcomAgentGeneratedResult
+    }>,
+  ) => void,
+  signal?: AbortSignal,
+) {
   let task = initial
+  const readableEvents = (source: EcomAssistTask) => {
+    const events = (source.events || [])
+      .map((event) => {
+      const artifact = event.stage === 'file_output'
+        && event.detail?.artifact
+        && typeof event.detail.artifact === 'object'
+        ? event.detail.artifact as unknown as EcomAgentGeneratedResult
+        : undefined
+      return {
+        stage: event.stage,
+        label: event.label,
+        tool: typeof event.detail?.tool === 'string' ? event.detail.tool : '',
+        slotKey: typeof event.detail?.slot_key === 'string' ? event.detail.slot_key : undefined,
+        ...(artifact ? { artifact } : {}),
+      }
+    })
+    .filter((event) => event.stage === 'file_output' && event.artifact
+      || ['template', 'tool'].includes(event.stage)
+      || Boolean(event.tool && event.tool !== 'ecom_agent'))
+    const latest = new Map<string, (typeof events)[number]>()
+    for (const event of events) {
+      const key = event.artifact
+        ? `file:${event.artifact.job_id || event.artifact.slot_key || event.label}`
+        : `${event.stage}:${event.tool || event.label}:${event.slotKey || ''}`
+      latest.set(key, event)
+    }
+    return [...latest.values()]
+  }
+  if (task.progress?.label) {
+    onProgress?.(task.progress.label, task.stream_text || '', readableEvents(task))
+  }
+  try {
+    task = await streamEcommerceAssistTask(initial.id, (next) => {
+      task = next
+      if (next.progress?.label || next.stream_text) {
+        onProgress?.(next.progress?.label || '', next.stream_text || '', readableEvents(next))
+      }
+    }, signal)
+    if (task.status === 'succeeded' && task.result) return task.result
+    if (task.status === 'cancelled') throw new Error('已停止生成')
+    if (task.status === 'failed') {
+      throw new Error(task.error_message || 'AI 处理失败，请稍后重试')
+    }
+  } catch (streamError) {
+    if (signal?.aborted) throw new Error('已停止生成')
+    if (streamError instanceof Error && streamError.message === 'AI 处理超时，请稍后重试') {
+      throw streamError
+    }
+    // 实时连接不可用时回退到原有轮询，兼容旧版后端和代理环境
+  }
   let pollFailures = 0
-  const deadline = Date.now() + 260 * 1000
+  const deadline = Date.now() + 430 * 1000
   while (task.status === 'queued' || task.status === 'running') {
+    if (signal?.aborted) throw new Error('已停止生成')
     if (Date.now() > deadline) {
       throw new Error('AI 处理超时，请稍后重试')
     }
     await new Promise((resolve) => window.setTimeout(resolve, pollFailures ? 1500 : 800))
+    if (signal?.aborted) throw new Error('已停止生成')
     try {
       task = await getEcommerceAssistTask(task.id)
+      if (task.progress?.label || task.stream_text) {
+        onProgress?.(task.progress?.label || '', task.stream_text || '', readableEvents(task))
+      }
       pollFailures = 0
     } catch (error) {
       pollFailures += 1
       if (pollFailures >= 3) throw error
     }
   }
+  if (task.status === 'cancelled') throw new Error('已停止生成')
   if (task.status !== 'succeeded' || !task.result) {
     throw new Error(task.error_message || 'AI 处理失败，请稍后重试')
   }
   return task.result
+}
+
+function applyAssistantSlots(items: EcomPackageSlot[]) {
+  slots.value = items.map((slot) => {
+    const section: EcomPackageSlot['section'] = slot.section || (slot.slot_key.startsWith('detail') ? 'detail' : 'hero')
+    return {
+      ...slot,
+      section,
+      size: slot.size || (section === 'detail' ? currentPlatformRule.value.detail_size : currentPlatformRule.value.hero_size),
+      enabled: slot.enabled !== false,
+      candidate_count: Math.max(1, Math.min(maxCandidateCount.value, Number(slot.candidate_count || 1))),
+    }
+  })
+  slotsManuallyEdited.value = false
 }
 
 async function runAssistant(mode: 'analyze' | 'plan') {
@@ -996,13 +1165,16 @@ async function runAssistant(mode: 'analyze' | 'plan') {
     return false
   }
   assistantBusy.value = mode
+  assistantProgress.value = ''
   try {
     const task = await createEcommerceAssistTask({
       ...projectPayload(),
       mode,
       brief: form.description.trim(),
     })
-    const suggestion = await waitForAssistantTask(task)
+    const suggestion = await waitForAssistantTask(task, (label) => {
+      assistantProgress.value = label
+    })
     applyAssistantProduct(suggestion.product)
     applyAssistantStyle(suggestion.style_lock)
     if (form.conversionDriver === 'auto' && suggestion.conversion_driver) {
@@ -1022,19 +1194,8 @@ async function runAssistant(mode: 'analyze' | 'plan') {
     }
     if (mode === 'plan') {
       if (suggestion.package_key) form.packageKey = suggestion.package_key
-      if (suggestion.slots?.length) {
-        slots.value = suggestion.slots.map((slot) => {
-          const section: EcomPackageSlot['section'] = slot.section || (slot.slot_key.startsWith('detail') ? 'detail' : 'hero')
-          return {
-            ...slot,
-            section,
-            size: slot.size || (section === 'detail' ? currentPlatformRule.value.detail_size : currentPlatformRule.value.hero_size),
-            enabled: slot.enabled !== false,
-            candidate_count: Math.max(1, Math.min(maxCandidateCount.value, Number(slot.candidate_count || 1))),
-          }
-        })
-        slotsManuallyEdited.value = false
-      }
+      if (suggestion.slots?.length) applyAssistantSlots(suggestion.slots)
+      assistantChatMessages.value = []
     }
     missingInfoFields.value = suggestion.missing_info || []
     missingInfoDialogVisible.value = missingInfoFields.value.length > 0
@@ -1045,7 +1206,392 @@ async function runAssistant(mode: 'analyze' | 'plan') {
     return false
   } finally {
     assistantBusy.value = ''
+    assistantProgress.value = ''
   }
+}
+
+async function sendAssistantChat() {
+  const message = assistantChatInput.value.trim()
+  if (!message || !assistantConfigured.value || assistantBusy.value) return
+  const history = assistantChatMessages.value.map((item) => {
+    const slot = chatMessageSlot(item)
+    const standalone = chatMessageStandaloneJob(item)
+    return {
+      role: item.role,
+      content: slot
+        ? `${item.content}\n[Generated slot: ${slot.title}; slot_key=${slot.slot_key}; status=${slot.status}]`
+        : standalone
+          ? `${item.content}\n[Standalone job: ${standalone.id}; status=${standalone.status}]`
+          : item.content,
+      ...(item.toolName ? { toolName: item.toolName } : {}),
+      ...(item.toolStatus ? { toolStatus: item.toolStatus } : {}),
+      ...(item.toolDetail ? { toolDetail: item.toolDetail } : {}),
+      ...(item.toolCallId ? { toolCallId: item.toolCallId } : {}),
+      ...(item.durationMs ? { durationMs: item.durationMs } : {}),
+    }
+  })
+  assistantChatMessages.value.push({ role: 'user', content: message })
+  assistantChatInput.value = ''
+  assistantBusy.value = 'chat'
+  assistantProgress.value = ''
+  assistantStreamText.value = ''
+  assistantToolEvents.value = []
+  assistantLiveResults.value = []
+  const abortController = new AbortController()
+  assistantAbortController = abortController
+  assistantStopRequested = false
+  assistantTaskId = ''
+  try {
+    const task = await createEcommerceAssistTask({
+      ...projectPayload(),
+      mode: 'chat',
+      session_id: activeProject.value
+        ? `${assistantSessionId}:${activeProject.value.id}`
+        : assistantSessionId,
+      message,
+      conversation: history,
+      active_project: activeProject.value
+        ? {
+            id: activeProject.value.id,
+            slots: activeProject.value.slots.map((slot) => ({
+              slot_key: slot.slot_key,
+              title: slot.title,
+              status: slot.status,
+              has_assets: slot.assets.length > 0,
+            })),
+          }
+        : null,
+      result_context: chatResultContext(),
+    })
+    assistantTaskId = task.id
+    const suggestion = await waitForAssistantTask(task, (label, streamText, events) => {
+      if (label) assistantProgress.value = label
+      if (streamText) assistantStreamText.value = streamText
+      const toolEvents = events.filter((event) => !event.artifact)
+      if (toolEvents.length) assistantToolEvents.value = toolEvents.slice(-5)
+      const liveResults = events
+        .map((event) => event.artifact)
+        .filter((item): item is EcomAgentGeneratedResult => Boolean(item))
+      if (liveResults.length) assistantLiveResults.value = liveResults
+    }, abortController.signal)
+    applyAssistantProduct(suggestion.product, true)
+    applyAssistantStyle(suggestion.style_lock, true)
+    if (suggestion.conversion_driver) form.conversionDriver = suggestion.conversion_driver
+    if (suggestion.reference_states?.length) referenceStates.value = suggestion.reference_states
+    if (suggestion.reference_views?.length) referenceViews.value = suggestion.reference_views
+    if (suggestion.title) form.title = suggestion.title
+    if (suggestion.package_key) form.packageKey = suggestion.package_key
+    if (suggestion.slots?.length) applyAssistantSlots(suggestion.slots)
+    missingInfoFields.value = suggestion.missing_info || []
+    const agentResults = suggestion.generated_results || []
+    const targetSlotKey = suggestion.generate_slot_key
+      && slots.value.some((slot) => slot.slot_key === suggestion.generate_slot_key)
+      ? suggestion.generate_slot_key
+      : ''
+    let generatedProject: EcomProject | null = null
+    let generatedStandaloneJob: ImageJob | null = null
+    let reply = suggestion.reply || '已更新套图方案。'
+    let generatedSlotKey = targetSlotKey
+    if (agentResults.length) {
+      const slotResult = agentResults.find((item) => item.kind === 'slot' && item.project_id)
+      const standaloneResult = agentResults.find((item) => item.kind === 'standalone' && item.job_id)
+      if (slotResult) {
+        generatedProject = await getEcommerceProject(slotResult.project_id)
+        generatedSlotKey = slotResult.slot_key
+        activeProjectId.value = generatedProject.id
+        activeProject.value = generatedProject
+        saveChatDraft([])
+        projects.value = [
+          generatedProject,
+          ...projects.value.filter((item) => item.id !== generatedProject!.id),
+        ]
+      }
+      if (standaloneResult) {
+        generatedStandaloneJob = await getImageJob(standaloneResult.job_id)
+        standaloneJobs.value = {
+          ...standaloneJobs.value,
+          [generatedStandaloneJob.id]: generatedStandaloneJob,
+        }
+        monitorStandaloneJob(generatedStandaloneJob.id)
+      }
+      usage.value = await getImageUsage()
+    } else if (targetSlotKey) {
+      const targetSlot = slots.value.find((slot) => slot.slot_key === targetSlotKey)
+      const runningSlot = activeProject.value?.slots.find((slot) => (
+        slot.slot_key === targetSlotKey && ['queued', 'running'].includes(slot.status)
+      ))
+      const generationCount = adaptiveWorkflow.value
+        ? 1
+        : Math.max(1, Number(targetSlot?.candidate_count || 1))
+      const targetPoints = pointsForImages(generationCount)
+      if (runningSlot) {
+        reply = '该槽位正在生成，请等待当前任务完成。'
+        notifyWarning(reply)
+      } else if (
+        pointsRule.value.enabled
+        && targetPoints > Number(usage.value?.points_balance || 0)
+      ) {
+        reply = `积分不足，需要 ${targetPoints} 积分，未提交生成。`
+        notifyError(new Error(reply))
+      } else {
+        const confirmMessage = pointsRule.value.enabled
+          ? `生成「${targetSlot?.title || targetSlotKey}」，预计 ${targetPoints} 积分？`
+          : `生成「${targetSlot?.title || targetSlotKey}」？`
+        if (!await confirmAction(confirmMessage, '确认生成')) {
+          reply = '已取消生成，方案修改已保留。'
+        } else {
+          generatedProject = await generateEcommerceChatSlot(
+            {
+              ...projectPayload(),
+              chat_history: assistantChatMessages.value,
+            },
+            targetSlotKey,
+            activeProjectId.value,
+            message,
+          )
+          activeProjectId.value = generatedProject.id
+          activeProject.value = generatedProject
+          saveChatDraft([])
+          projects.value = [
+            generatedProject,
+            ...projects.value.filter((item) => item.id !== generatedProject!.id),
+          ]
+          usage.value = await getImageUsage()
+          reply = suggestion.reply || '已提交生成。'
+        }
+      }
+    } else if (suggestion.standalone) {
+      const plan: EcomStandalonePlan = suggestion.standalone
+      const count = Math.max(1, Math.min(4, Number(plan.count || 1)))
+      const targetPoints = pointsForImages(count, plan.quality || 'auto')
+      if (
+        pointsRule.value.enabled
+        && targetPoints > Number(usage.value?.points_balance || 0)
+      ) {
+        reply = `积分不足，需要 ${targetPoints} 积分，未提交生成。`
+        notifyError(new Error(reply))
+      } else {
+        const confirmMessage = pointsRule.value.enabled
+          ? `生成单图 ${count} 张，预计 ${targetPoints} 积分？`
+          : `生成单图 ${count} 张？`
+        if (!await confirmAction(confirmMessage, '确认生成')) {
+          reply = '已取消生成。'
+        } else {
+          generatedStandaloneJob = await createImageJob({
+            prompt: plan.prompt,
+            negative_prompt: plan.negative_prompt,
+            model: form.model || '',
+            size: plan.size || '1:1',
+            quality: plan.quality || 'auto',
+            output_format: plan.output_format || 'png',
+            count,
+            references: plan.image_key
+              ? references.value.filter((item) => item.id === plan.image_key).map((item) => item.id)
+              : references.value.map((item) => item.id),
+          }, crypto.randomUUID())
+          standaloneJobs.value = {
+            ...standaloneJobs.value,
+            [generatedStandaloneJob.id]: generatedStandaloneJob,
+          }
+          monitorStandaloneJob(generatedStandaloneJob.id)
+          usage.value = await getImageUsage()
+          reply = suggestion.reply || '已提交单图生成。'
+        }
+      }
+    }
+    for (const trace of (suggestion.trace || []).filter((item) => item.name !== 'submit_result')) {
+      assistantChatMessages.value.push({
+        role: 'tool',
+        content: '',
+        toolName: trace.name,
+        toolStatus: trace.status,
+        toolDetail: trace.detail,
+        toolCallId: trace.id,
+        ...(trace.duration_ms !== undefined ? { durationMs: trace.duration_ms } : {}),
+      })
+    }
+    assistantChatMessages.value.push({
+      role: 'assistant',
+      content: reply,
+      ...(suggestion.duration_ms !== undefined ? { durationMs: suggestion.duration_ms } : {}),
+      ...(suggestion.usage ? { usage: suggestion.usage } : {}),
+      ...(generatedProject && generatedSlotKey
+        ? { projectId: generatedProject.id, slotKey: generatedSlotKey }
+        : {}),
+      ...(generatedStandaloneJob
+        ? { standaloneJobId: generatedStandaloneJob.id }
+        : {}),
+    })
+    if (generatedProject && generatedSlotKey) {
+      const generatedSlot = generatedProject.slots.find((slot) => slot.slot_key === generatedSlotKey)
+      if (generatedSlot) monitorChatSlotGeneration(generatedProject, generatedSlot)
+    }
+    if (activeProjectId.value) {
+      try {
+        activeProject.value = await saveEcommerceProjectConversation(
+          activeProjectId.value,
+          assistantChatMessages.value,
+        )
+        clearAccountChatDraft()
+      } catch (error) {
+        console.warn('保存套图对话失败', error)
+      }
+    }
+    if (generatedProject || generatedStandaloneJob) {
+      notifySuccess(agentResults.length ? '生成结果已更新' : '已提交生成')
+    }
+    else if (suggestion.generation_attempted) notifyWarning(reply)
+    else if (!targetSlotKey && !suggestion.standalone) notifySuccess('套图方案已更新')
+  } catch (error) {
+    if (error instanceof Error && error.message === '已停止生成') return
+    assistantChatMessages.value.push({ role: 'assistant', content: '调整失败，请重试。' })
+    notifyError(error)
+  } finally {
+    if (assistantAbortController === abortController) {
+      assistantAbortController = null
+      assistantTaskId = ''
+      assistantStopRequested = false
+      assistantBusy.value = ''
+      assistantProgress.value = ''
+      assistantStreamText.value = ''
+      assistantToolEvents.value = []
+      assistantLiveResults.value = []
+    }
+  }
+}
+
+function stopAssistantChat() {
+  if (assistantBusy.value !== 'chat' || assistantStopRequested) return
+  assistantStopRequested = true
+  const taskId = assistantTaskId
+  assistantAbortController?.abort()
+  if (taskId) {
+    void cancelEcommerceAssistTask(taskId).catch((error) => {
+      console.warn('停止套图对话任务失败', error)
+    })
+  }
+}
+
+function onAssistantChatKeydown(event: KeyboardEvent) {
+  if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return
+  event.preventDefault()
+  void sendAssistantChat()
+}
+
+function chatUsageText(item: EcomChatMessage) {
+  const parts: string[] = []
+  if (item.durationMs) parts.push(`${(item.durationMs / 1000).toFixed(1)}s`)
+  const tokens = Number(item.usage?.total_tokens || 0)
+  if (tokens > 0) parts.push(`${tokens.toLocaleString()} tokens`)
+  const cost = Number(item.usage?.cost_usd || item.usage?.cost || 0)
+  if (cost > 0) parts.push(`$${cost.toFixed(4)}`)
+  return parts.join(' · ')
+}
+
+function normalizeChatMessages(value: unknown): EcomChatMessage[] {
+  if (!Array.isArray(value)) return []
+  return value
+    .filter((item) => item && typeof item === 'object')
+    .map((item) => {
+      const row = item as Record<string, unknown>
+      const role = ['assistant', 'user', 'tool', 'system'].includes(String(row.role))
+        ? row.role as EcomChatMessage['role']
+        : null
+      const content = typeof row.content === 'string' ? row.content.trim() : ''
+      const toolName = typeof row.toolName === 'string' ? row.toolName.trim() : ''
+      const toolDetail = typeof row.toolDetail === 'string' ? row.toolDetail.trim() : ''
+      const durationMs = Number(row.durationMs)
+      const rawUsage = row.usage && typeof row.usage === 'object'
+        ? row.usage as Record<string, unknown>
+        : null
+      if (!role) return null
+      if (['user', 'assistant'].includes(role) && !content) return null
+      if (['tool', 'system'].includes(role) && !content && !toolName && !toolDetail) return null
+      const message: EcomChatMessage = { role, content }
+      if (toolName) message.toolName = toolName
+      if (row.toolStatus === 'running' || row.toolStatus === 'done' || row.toolStatus === 'error') {
+        message.toolStatus = row.toolStatus
+      }
+      if (toolDetail) message.toolDetail = toolDetail
+      if (typeof row.toolCallId === 'string' && row.toolCallId) message.toolCallId = row.toolCallId
+      if (Number.isFinite(durationMs) && durationMs > 0) message.durationMs = durationMs
+      if (rawUsage) {
+        const usage: NonNullable<EcomChatMessage['usage']> = {}
+        for (const key of ['prompt_tokens', 'completion_tokens', 'total_tokens'] as const) {
+          const value = Number(rawUsage[key])
+          if (Number.isFinite(value) && value > 0) usage[key] = value
+        }
+        for (const key of ['cost', 'cost_usd'] as const) {
+          const value = Number(rawUsage[key])
+          if (Number.isFinite(value) && value > 0) usage[key] = value
+        }
+        if (Object.keys(usage).length) message.usage = usage
+      }
+      if (typeof row.projectId === 'string' && row.projectId) message.projectId = row.projectId
+      if (typeof row.slotKey === 'string' && row.slotKey) message.slotKey = row.slotKey
+      if (typeof row.reviewKey === 'string' && row.reviewKey) message.reviewKey = row.reviewKey
+      if (typeof row.standaloneJobId === 'string' && row.standaloneJobId) message.standaloneJobId = row.standaloneJobId
+      return message
+    })
+    .filter((item): item is EcomChatMessage => Boolean(item))
+    .slice(-CHAT_HISTORY_STORAGE_LIMIT)
+}
+
+function readChatDraft() {
+  try {
+    return normalizeChatMessages(JSON.parse(window.localStorage.getItem(CHAT_DRAFT_STORAGE_KEY) || '[]'))
+  } catch {
+    return []
+  }
+}
+
+function saveChatDraft(messages: EcomChatMessage[]) {
+  try {
+    if (messages.length) {
+      window.localStorage.setItem(CHAT_DRAFT_STORAGE_KEY, JSON.stringify(messages.slice(-CHAT_HISTORY_STORAGE_LIMIT)))
+    } else {
+      window.localStorage.removeItem(CHAT_DRAFT_STORAGE_KEY)
+    }
+  } catch {
+    // 本地存储不可用时仍保留当前页面会话
+  }
+}
+
+async function loadAccountChatDraft() {
+  try {
+    const draft = await getEcommerceChatDraft()
+    const messages = normalizeChatMessages(draft.messages)
+    if (!activeProjectId.value && messages.length) {
+      assistantChatMessages.value = messages
+      saveChatDraft(messages)
+      resumeStandaloneJobMessages(messages)
+    } else if (!activeProjectId.value) {
+      assistantChatMessages.value = []
+      saveChatDraft([])
+    }
+  } catch (error) {
+    console.warn('读取账号级套图对话草稿失败', error)
+  }
+}
+
+function scheduleAccountChatDraftSave(messages: EcomChatMessage[]) {
+  if (activeProjectId.value) return
+  if (chatDraftSaveTimer) window.clearTimeout(chatDraftSaveTimer)
+  chatDraftSaveTimer = window.setTimeout(() => {
+    void saveEcommerceChatDraft(messages).catch((error) => {
+      console.warn('保存账号级套图对话草稿失败', error)
+    })
+  }, 500)
+}
+
+function clearAccountChatDraft() {
+  if (chatDraftSaveTimer) {
+    window.clearTimeout(chatDraftSaveTimer)
+    chatDraftSaveTimer = undefined
+  }
+  void saveEcommerceChatDraft([]).catch((error) => {
+    console.warn('清空账号级套图对话草稿失败', error)
+  })
 }
 
 function projectText(value: unknown) {
@@ -1056,6 +1602,309 @@ function projectListText(value: unknown) {
   if (Array.isArray(value)) return value.map((item) => String(item || '').trim()).filter(Boolean).join('\n')
   if (typeof value === 'string') return value
   return ''
+}
+
+function renderChatMarkdown(value: string) {
+  const escaped = String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+  const inline = (line: string) => line
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+  const lines = escaped.split('\n')
+  const html: string[] = []
+  let codeLines: string[] = []
+  let inCode = false
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]
+    if (line.trim().startsWith('```')) {
+      if (inCode) {
+        html.push(`<pre class="ecom-md-code"><code>${codeLines.join('\n')}</code></pre>`)
+        codeLines = []
+        inCode = false
+      } else {
+        inCode = true
+      }
+      continue
+    }
+    if (inCode) {
+      codeLines.push(line)
+      continue
+    }
+    if (
+      line.includes('|')
+      && index + 1 < lines.length
+      && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(lines[index + 1])
+    ) {
+      const cells = (row: string) => row.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((cell) => cell.trim())
+      const headers = cells(line)
+      const rows: string[][] = []
+      index += 2
+      while (index < lines.length && lines[index].includes('|') && lines[index].trim()) {
+        rows.push(cells(lines[index]))
+        index += 1
+      }
+      index -= 1
+      html.push(
+        `<div class="ecom-md-table"><table><thead><tr>${headers.map((cell) => `<th>${inline(cell)}</th>`).join('')}</tr></thead>`
+        + `<tbody>${rows.map((row) => `<tr>${row.map((cell) => `<td>${inline(cell)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`,
+      )
+      continue
+    }
+    const heading = line.match(/^#{1,4}\s+(.+)$/)
+    if (heading) {
+      html.push(`<div class="ecom-md-heading">${inline(heading[1])}</div>`)
+      continue
+    }
+    const item = line.match(/^\s*[-*]\s+(.+)$/)
+    if (item) {
+      html.push(`<div class="ecom-md-item"><span>•</span><span>${inline(item[1])}</span></div>`)
+      continue
+    }
+    const numbered = line.match(/^\s*(\d+)\.\s+(.+)$/)
+    if (numbered) {
+      html.push(`<div class="ecom-md-item"><span>${numbered[1]}.</span><span>${inline(numbered[2])}</span></div>`)
+      continue
+    }
+    const quote = line.match(/^&gt;\s?(.*)$/)
+    if (quote) {
+      html.push(`<div class="ecom-md-quote">${inline(quote[1])}</div>`)
+      continue
+    }
+    html.push(line ? `<div>${inline(line)}</div>` : '<div class="ecom-md-gap"></div>')
+  }
+  if (inCode && codeLines.length) {
+    html.push(`<pre class="ecom-md-code"><code>${codeLines.join('\n')}</code></pre>`)
+  }
+  return html.join('')
+}
+
+function chatMessageSlot(item: EcomChatMessage) {
+  if (!item.projectId || !item.slotKey || activeProject.value?.id !== item.projectId) return null
+  return activeProject.value.slots.find((slot) => slot.slot_key === item.slotKey) || null
+}
+
+function chatMessageStandaloneJob(item: EcomChatMessage) {
+  return item.standaloneJobId ? standaloneJobs.value[item.standaloneJobId] || null : null
+}
+
+function chatMessageAssets(item: EcomChatMessage) {
+  const standalone = chatMessageStandaloneJob(item)
+  if (standalone) return standalone.assets.slice(0, 4)
+  const slot = chatMessageSlot(item)
+  if (!slot) return []
+  const selected = slot.assets.find((asset) => asset.id === slot.selected_asset_id)
+  return selected ? [selected] : slot.assets.slice(0, 4)
+}
+
+function chatMessageStatus(item: EcomChatMessage) {
+  const standalone = chatMessageStandaloneJob(item)
+  if (standalone) return STATUS_LABELS[standalone.status] || standalone.status
+  const slot = chatMessageSlot(item)
+  if (!slot) return '生成中'
+  return STATUS_LABELS[slot.status] || slot.status
+}
+
+function chatResultContext() {
+  const message = [...assistantChatMessages.value]
+    .reverse()
+    .find((item) => Boolean(chatMessageSlot(item) || chatMessageStandaloneJob(item)))
+  const standalone = message ? chatMessageStandaloneJob(message) : null
+  if (message && standalone) {
+    return {
+      slot_key: '',
+      title: '独立单图',
+      status: standalone.status,
+      asset_ids: standalone.assets.slice(0, 2).map((asset) => asset.id),
+      quality: null,
+    }
+  }
+  const slot = message ? chatMessageSlot(message) : null
+  if (!message || !slot) return null
+  return {
+    slot_key: slot.slot_key,
+    title: slot.title,
+    status: slot.status,
+    asset_ids: slot.assets.slice(0, 2).map((asset) => asset.id),
+    quality: slot.quality
+      ? {
+          status: slot.quality.status,
+          score: slot.quality.score,
+          summary: slot.quality.summary,
+          issues: slot.quality.issues.slice(0, 8).map((issue) => ({
+            code: issue.code,
+            severity: issue.severity,
+            message: issue.message,
+          })),
+        }
+      : null,
+  }
+}
+
+function chatGenerationReviewText(slot: EcomProjectSlot) {
+  const quality = slot.quality
+  if (!quality || quality.status === 'checking') return ''
+  const issues = quality.issues
+    .filter((issue) => issue.message)
+    .slice(0, 3)
+  if (quality.status === 'passed' && !issues.length) {
+    return `自动检查通过：${quality.summary || '未发现明显问题。'}`
+  }
+  const summary = quality.summary || (quality.status === 'failed' ? '结果未通过检查。' : '发现需要优化的地方。')
+  const details = issues.length ? `主要问题：${issues.map((issue) => issue.message).join('；')}。` : ''
+  return `自动检查：${summary}${details} 可以说“按建议重做”。`
+}
+
+function appendChatGenerationReviews(project: EcomProject | null) {
+  if (!project) return
+  const generatedSlotKeys = new Set(
+    assistantChatMessages.value
+      .filter((item) => item.projectId === project.id && item.slotKey)
+      .map((item) => item.slotKey)
+      .filter((key): key is string => Boolean(key)),
+  )
+  let changed = false
+  for (const slot of project.slots) {
+    if (!slot.job_id || !generatedSlotKeys.has(slot.slot_key)) continue
+    if (slot.status !== 'succeeded' || !slot.quality || slot.quality.status === 'checking') continue
+    const reviewKey = `${project.id}:${slot.slot_key}:${slot.job_id}`
+    if (assistantChatMessages.value.some((item) => item.reviewKey === reviewKey)) continue
+    const content = chatGenerationReviewText(slot)
+    if (!content) continue
+    assistantChatMessages.value.push({ role: 'assistant', content, reviewKey })
+    changed = true
+  }
+  if (changed && activeProjectId.value === project.id) {
+    void saveEcommerceProjectConversation(project.id, assistantChatMessages.value)
+      .then((saved) => {
+        if (activeProjectId.value === saved.id) activeProject.value = saved
+      })
+      .catch((error) => console.warn('保存自动检查结果失败', error))
+  }
+}
+
+function openChatMessageSlot(item: EcomChatMessage) {
+  const slot = chatMessageSlot(item)
+  if (!slot) return
+  openSlotDetail(slot)
+}
+
+function openChatMessage(item: EcomChatMessage) {
+  const standalone = chatMessageStandaloneJob(item)
+  if (standalone) {
+    const asset = standalone.assets[0]
+    if (asset) window.open(asset.url, '_blank', 'noopener')
+    return
+  }
+  openChatMessageSlot(item)
+}
+
+function updateProjectFromStream(project: EcomProject) {
+  const index = projects.value.findIndex((item) => item.id === project.id)
+  if (index >= 0) projects.value[index] = project
+  if (activeProjectId.value === project.id) activeProject.value = project
+}
+
+async function refreshStreamingProject(projectId: string) {
+  try {
+    const project = await getEcommerceProject(projectId)
+    updateProjectFromStream(project)
+  } catch (error) {
+    console.warn('刷新对话生成结果失败', error)
+  }
+}
+
+function monitorChatSlotGeneration(project: EcomProject, slot: EcomProjectSlot) {
+  if (!slot.id || !slot.job_id) return
+  const key = `${project.id}:${slot.id}`
+  if (chatSlotMonitors.has(key)) return
+  chatSlotMonitors.add(key)
+  void (async () => {
+    try {
+      await streamEcommerceSlotGeneration(project.id, slot.id, (event, payload) => {
+        if (event === 'file_output' || event === 'tool_result' || event === 'done') {
+          void refreshStreamingProject(project.id)
+        }
+        if (event === 'tool_call' && payload.name === 'replan_slot') {
+          console.info('对话槽位已进入自动重规划', payload.iteration)
+        }
+      })
+      await refreshStreamingProject(project.id)
+    } catch (error) {
+      console.warn('对话槽位实时连接中断，继续使用轮询同步', error)
+    } finally {
+      chatSlotMonitors.delete(key)
+    }
+  })()
+}
+
+function resumeChatSlotMonitors(project: EcomProject | null) {
+  if (!project) return
+  for (const slot of project.slots) {
+    if (!slot.render_spec?.chat_agent_auto || !slot.job_id) continue
+    if (slot.render_spec.chat_agent_auto_error) continue
+    const active = ['queued', 'running'].includes(slot.status)
+      || slot.quality?.status === 'checking'
+      || (
+        slot.quality
+        && slot.quality.status !== 'passed'
+        && Number(slot.render_spec.chat_agent_iterations || 0)
+          < Number(slot.render_spec.chat_agent_max_iterations || 3)
+      )
+    if (active) monitorChatSlotGeneration(project, slot)
+  }
+}
+
+function monitorStandaloneJob(jobId: string) {
+  if (standaloneJobMonitors.has(jobId)) return
+  standaloneJobMonitors.add(jobId)
+  void (async () => {
+    try {
+      await streamImageJob(jobId, (event, payload) => {
+        if (event === 'file_output' && payload.assets?.length) {
+          const current = standaloneJobs.value[jobId]
+          if (current) {
+            standaloneJobs.value = {
+              ...standaloneJobs.value,
+              [jobId]: {
+                ...current,
+                status: payload.status || current.status,
+                assets: payload.assets,
+              },
+            }
+          }
+        }
+      })
+    } catch (error) {
+      console.warn('单图实时连接中断，读取最终结果', error)
+    } finally {
+      try {
+        const job = await getImageJob(jobId)
+        standaloneJobs.value = { ...standaloneJobs.value, [jobId]: job }
+      } catch (error) {
+        console.warn('读取单图结果失败', error)
+      }
+      standaloneJobMonitors.delete(jobId)
+    }
+  })()
+}
+
+function resumeStandaloneJobMessages(messages: EcomChatMessage[]) {
+  const jobIds = [...new Set(messages.map((item) => item.standaloneJobId || '').filter(Boolean))]
+  for (const jobId of jobIds) {
+    if (!standaloneJobs.value[jobId]) {
+      void getImageJob(jobId)
+        .then((job) => {
+          standaloneJobs.value = { ...standaloneJobs.value, [jobId]: job }
+          if (['queued', 'running'].includes(job.status)) monitorStandaloneJob(jobId)
+        })
+        .catch((error) => console.warn('恢复单图结果失败', error))
+    }
+  }
 }
 
 function projectInlineList(value: unknown) {
@@ -1125,6 +1974,11 @@ function applyProductArchive(archiveId: string) {
   form.cta = projectText(product.cta)
   form.price = projectText(product.price)
   form.usageStepsText = projectText(product.usage_steps)
+  form.targetAudience = projectText(product.target_audience)
+  form.usageScenario = projectText(product.usage_scenario)
+  form.brandRestrictions = projectText(product.brand_restrictions)
+  form.beforeState = projectText(product.before_state)
+  form.afterState = projectText(product.after_state)
   references.value = archive.references.map(referenceFromId)
   referenceViews.value = []
   referenceStates.value = []
@@ -1261,6 +2115,11 @@ async function reuseProjectConfiguration() {
     form.cta = projectText(product.cta)
     form.price = projectText(product.price)
     form.usageStepsText = projectText(product.usage_steps)
+    form.targetAudience = projectText(product.target_audience)
+    form.usageScenario = projectText(product.usage_scenario)
+    form.brandRestrictions = projectText(product.brand_restrictions)
+    form.beforeState = projectText(product.before_state)
+    form.afterState = projectText(product.after_state)
     form.visualDirection = projectText(style.visual_direction) || DEFAULT_STYLE.visual_direction
     form.paletteText = projectInlineList(style.palette)
     form.colorTemperature = projectText(style.color_temperature) || DEFAULT_STYLE.color_temperature
@@ -1377,10 +2236,17 @@ async function selectProject(id: string) {
   activeProjectId.value = id
   if (!id) {
     activeProject.value = null
+    assistantChatMessages.value = readChatDraft()
     return
   }
+  saveChatDraft([])
+  clearAccountChatDraft()
   try {
-    activeProject.value = await getEcommerceProject(id)
+    const project = await getEcommerceProject(id)
+    activeProject.value = project
+    resumeChatSlotMonitors(project)
+    assistantChatMessages.value = normalizeChatMessages(project.params?.chat_history)
+    resumeStandaloneJobMessages(assistantChatMessages.value)
   } catch (error) {
     notifyError(error)
   }
@@ -1392,6 +2258,7 @@ async function refreshActiveProject() {
   try {
     const next = await getEcommerceProject(activeProjectId.value)
     activeProject.value = next
+    resumeChatSlotMonitors(next)
     const index = projects.value.findIndex((item) => item.id === next.id)
     if (index >= 0) projects.value[index] = next
     if (previousStatus !== next.status && ['completed', 'partial', 'failed', 'cancelled'].includes(next.status)) {
@@ -1421,9 +2288,17 @@ async function confirmSubmitProject() {
       const planned = await runAssistant('plan')
       if (!planned) return
     }
-    const project = await createEcommerceProject(projectPayload(), crypto.randomUUID())
+    const project = await createEcommerceProject(
+      {
+        ...projectPayload(),
+        chat_history: assistantChatMessages.value,
+      },
+      crypto.randomUUID(),
+    )
     activeProjectId.value = project.id
     activeProject.value = project
+    saveChatDraft([])
+    clearAccountChatDraft()
     projects.value = [project, ...projects.value.filter((item) => item.id !== project.id)]
     usage.value = await getImageUsage()
     const mode = project.workflow?.mode || 'batch'
@@ -1632,6 +2507,81 @@ async function exportProject(onlySelected: boolean) {
   }
 }
 
+async function exportPromptPackage() {
+  const project = activeProject.value
+  if (!project?.slots?.length) {
+    notifyError(new Error('当前项目还没有可导出的 Prompt'))
+    return
+  }
+  try {
+    const slots = [...project.slots].sort((left, right) => left.order_index - right.order_index)
+    const manifestSlots = []
+    const files: Array<{ name: string; blob: Blob }> = []
+    for (const slot of slots) {
+      const order = String(slot.order_index + 1).padStart(2, '0')
+      const safeName = (slot.title || slot.slot_key || 'image')
+        .replace(/[\\/:*?"<>|]+/g, '-')
+        .trim() || slot.slot_key
+      const fileName = `prompts/${order}-${safeName}.md`
+      manifestSlots.push({
+        slot_key: slot.slot_key,
+        title: slot.title,
+        section: slot.section,
+        template_id: slot.template_id,
+        template_name: slot.template_name,
+        variant: slot.variant,
+        size: slot.size,
+        purpose: slot.purpose,
+        visual_plan: slot.visual_plan,
+        structure_spec: slot.structure_spec,
+        final_prompt: slot.compiled_prompt || '',
+        negative_prompt: slot.negative_prompt || '',
+        file: fileName,
+      })
+      const markdown = [
+        `# ${order} ${slot.title || slot.slot_key}`,
+        '',
+        `- 模板：${slot.template_name || slot.template_id || ''}`,
+        `- 变体：${slot.variant || '默认'}`,
+        `- 尺寸：${slot.size || ''}`,
+        '',
+        '## Final Prompt',
+        '',
+        slot.compiled_prompt || '',
+        '',
+        '## Negative Prompt',
+        '',
+        slot.negative_prompt || '',
+        '',
+      ].join('\n')
+      files.push({
+        name: fileName,
+        blob: new Blob([markdown], { type: 'text/markdown;charset=utf-8' }),
+      })
+    }
+    files.push({
+      name: 'manifest.json',
+      blob: new Blob([JSON.stringify({
+        format: 'temu-box/ecommerce-prompt-pack/v1',
+        exported_at: new Date().toISOString(),
+        project_id: project.id,
+        title: project.title,
+        platform: project.platform,
+        category: project.category,
+        product: project.product,
+        style_lock: project.style_lock,
+        slots: manifestSlots,
+      }, null, 2)], { type: 'application/json;charset=utf-8' }),
+    })
+    const archive = await createImageGalleryZip(files)
+    const safeTitle = (project.title || '电商套图').replace(/[\\/:*?"<>|]+/g, '-').trim() || '电商套图'
+    downloadBlob(archive, `${safeTitle}-prompt-pack.zip`)
+    notifySuccess('已导出 Prompt 包')
+  } catch (error) {
+    notifyError(error)
+  }
+}
+
 watch(() => form.model, () => {
   const max = maxCandidateCount.value
   slots.value = slots.value.map((item) => ({ ...item, candidate_count: Math.min(max, Math.max(1, Number(item.candidate_count || 1))) }))
@@ -1647,6 +2597,25 @@ watch(() => form.platform, () => {
   }))
 })
 
+watch(assistantChatMessages, (messages) => {
+  if (workspaceMode.value !== 'chat') return
+  if (!activeProjectId.value) {
+    saveChatDraft(messages)
+    scheduleAccountChatDraftSave(messages)
+  }
+}, { deep: true })
+
+watch([assistantChatMessages, assistantStreamText], async () => {
+  await nextTick()
+  if (agentMessagesEl.value) {
+    agentMessagesEl.value.scrollTop = agentMessagesEl.value.scrollHeight
+  }
+}, { deep: true })
+
+watch(activeProject, (project) => {
+  appendChatGenerationReviews(project)
+})
+
 onMounted(async () => {
   await loadData()
   pollTimer = window.setInterval(() => {
@@ -1656,22 +2625,153 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   if (pollTimer) window.clearInterval(pollTimer)
+  if (chatDraftSaveTimer) window.clearTimeout(chatDraftSaveTimer)
 })
 </script>
 
 <template>
   <div v-loading="loading" class="ecom-studio-page">
-    <div class="image-mode-bar">
-      <div class="image-mode-tabs">
-        <button type="button" @click="router.push('/image')">自由创作</button>
-        <button type="button" class="active">电商套图</button>
-      </div>
-    </div>
+    <ImageWorkbenchModes active="ecommerce" />
+    <input ref="referenceInput" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden @change="onReferenceFiles(($event.target as HTMLInputElement).files)" />
 
     <div v-if="!configured" class="image-studio-notice"><el-icon><Picture /></el-icon><span>管理员尚未配置生图源，配置后即可生成电商套图。</span></div>
     <div v-else-if="!usable" class="image-studio-notice is-warning"><el-icon><Picture /></el-icon><span>{{ availability?.reason || '当前生图渠道暂不可用。' }}</span></div>
 
-    <div class="ecom-studio-workspace">
+    <section v-if="workspaceMode === 'chat'" class="ecom-agent-page">
+      <div class="ecom-agent-toolbar">
+        <el-select
+          v-model="activeProjectId"
+          clearable
+          :disabled="Boolean(assistantBusy)"
+          placeholder="历史项目"
+          @change="selectProject"
+        >
+          <el-option v-for="project in projects" :key="project.id" :label="project.title" :value="project.id" />
+        </el-select>
+      </div>
+      <div ref="agentMessagesEl" class="ecom-chat-messages is-page">
+        <template
+          v-for="(item, index) in assistantChatMessages"
+          :key="index"
+        >
+          <div
+            v-if="item.role === 'tool'"
+            class="ecom-chat-tool"
+            :class="{ 'is-error': item.toolStatus === 'error' }"
+          >
+            <div>
+              <span class="ecom-chat-tool-dot" />
+              <strong>{{ item.toolName }}</strong>
+              <small v-if="item.durationMs" class="ecom-chat-tool-time">{{ (item.durationMs / 1000).toFixed(1) }}s</small>
+            </div>
+            <p v-if="item.toolDetail">{{ item.toolDetail }}</p>
+          </div>
+          <div v-else-if="item.role === 'system'" class="ecom-chat-system">{{ item.content }}</div>
+          <div v-else class="ecom-chat-message" :class="`is-${item.role}`">
+            <div v-if="item.role === 'assistant'" class="ecom-chat-markdown" v-html="renderChatMarkdown(item.content)" />
+            <span v-else>{{ item.content }}</span>
+            <div v-if="item.role === 'assistant' && chatUsageText(item)" class="ecom-chat-usage">{{ chatUsageText(item) }}</div>
+            <div v-if="item.slotKey || item.standaloneJobId" class="ecom-chat-result" @click="openChatMessage(item)">
+              <img
+                v-for="asset in chatMessageAssets(item)"
+                :key="asset.id"
+                :src="asset.thumbnail_url || asset.url"
+                alt=""
+              >
+              <small>{{ chatMessageStatus(item) }}</small>
+            </div>
+          </div>
+        </template>
+        <div
+          v-if="assistantBusy === 'chat' && assistantToolEvents.length"
+          class="ecom-agent-live-tools"
+        >
+          <div
+            v-for="(event, index) in assistantToolEvents"
+            :key="`${event.stage}-${index}`"
+            class="ecom-chat-tool"
+          >
+            <div>
+              <span class="ecom-chat-tool-dot" />
+              <strong>{{ event.tool || event.stage }}</strong>
+            </div>
+            <p>{{ event.label }}</p>
+          </div>
+        </div>
+        <div
+          v-if="assistantBusy === 'chat' && assistantStreamText"
+          class="ecom-chat-message is-assistant is-streaming"
+        ><div class="ecom-chat-markdown" v-html="renderChatMarkdown(assistantStreamText)" /></div>
+        <div v-if="assistantBusy === 'chat' && assistantLiveResults.length" class="ecom-agent-live-results">
+          <div
+            v-for="(result, index) in assistantLiveResults"
+            :key="`${result.job_id}-${index}`"
+            class="ecom-chat-message is-assistant"
+          >
+            <div class="ecom-chat-result">
+              <img
+                v-for="asset in result.assets"
+                :key="asset.id"
+                :src="asset.thumbnail_url || asset.url"
+                alt=""
+              >
+              <small>{{ STATUS_LABELS[result.status] || result.status }}</small>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="ecom-chat-composer is-page">
+        <div v-if="assistantBusy === 'chat' && assistantProgress && !assistantStreamText" class="ecom-chat-progress">
+          {{ assistantProgress }}
+        </div>
+        <div v-if="references.length" class="ecom-agent-refs is-composer">
+          <div v-for="reference in references" :key="reference.id">
+            <img :src="reference.url" alt="" />
+            <button type="button" aria-label="移除参考图" @click="removeReference(reference.id)"><el-icon><Close /></el-icon></button>
+          </div>
+        </div>
+        <div class="ecom-composer-row">
+          <el-button
+            circle
+            :icon="UploadFilled"
+            :disabled="referenceUploading || references.length >= Number(policy.reference_max_count || 8)"
+            title="上传参考图"
+            aria-label="上传参考图"
+            @click="referenceInput?.click()"
+          />
+          <el-button
+            circle
+            :icon="Collection"
+            title="素材库"
+            aria-label="素材库"
+            @click="openMaterialLibrary"
+          />
+          <el-input
+            v-model="assistantChatInput"
+            type="textarea"
+            :rows="2"
+            maxlength="2000"
+            :disabled="!assistantConfigured || Boolean(assistantBusy)"
+            resize="none"
+            placeholder="描述要生成或修改的内容"
+            @keydown="onAssistantChatKeydown"
+          />
+          <el-button
+            v-if="assistantBusy === 'chat'"
+            type="danger"
+            @click="stopAssistantChat"
+          >停止</el-button>
+          <el-button
+            v-else
+            type="primary"
+            :disabled="!assistantConfigured || !assistantChatInput.trim() || Boolean(assistantBusy)"
+            @click="sendAssistantChat"
+          >发送</el-button>
+        </div>
+      </div>
+    </section>
+
+    <div v-show="workspaceMode === 'form'" class="ecom-studio-workspace">
       <aside ref="creatorPanel" class="ecom-creator">
         <section class="ecom-form-section">
           <div class="ecom-section-heading-row">
@@ -1683,7 +2783,7 @@ onBeforeUnmount(() => {
                 :disabled="!assistantConfigured || !references.length || Boolean(assistantBusy)"
                 :title="references.length ? '识别已上传的商品图并填入资料' : '请先上传商品参考图'"
                 @click="runAssistant('analyze')"
-              >{{ assistantBusy === 'analyze' ? '识别中…' : 'AI商品识别' }}</el-button>
+              >{{ assistantBusy === 'analyze' ? (assistantProgress || '识别中…') : 'AI商品识别' }}</el-button>
               <el-button
                 size="small"
                 type="primary"
@@ -1692,7 +2792,7 @@ onBeforeUnmount(() => {
                 :disabled="!assistantConfigured || !form.productName.trim() || Boolean(assistantBusy)"
                 title="按当前商品资料推荐套图方案与统一风格"
                 @click="runAssistant('plan')"
-              >{{ assistantBusy === 'plan' ? '策划中…' : 'AI套图策划' }}</el-button>
+              >{{ assistantBusy === 'plan' ? (assistantProgress || '策划中…') : 'AI套图策划' }}</el-button>
             </div>
           </div>
           <div class="ecom-library-bar">
@@ -1718,7 +2818,6 @@ onBeforeUnmount(() => {
             <button v-if="references.length < Number(policy.reference_max_count || 8)" type="button" class="ecom-reference-add" @click="openMaterialLibrary">
               <el-icon><Collection /></el-icon><span>素材库</span>
             </button>
-            <input ref="referenceInput" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden @change="onReferenceFiles(($event.target as HTMLInputElement).files)" />
           </div>
           <div class="ecom-field-grid">
             <label>商品名称<el-input v-model="form.productName" maxlength="160" placeholder="例如：黑色婴儿推车" /></label>
@@ -1917,6 +3016,7 @@ onBeforeUnmount(() => {
               <el-button v-if="activeIsAdaptive ? workflowCanCancel : (!['completed', 'cancelled'].includes(activeProject.status) && ['active', 'paused', 'failed'].includes(activeProject.batch_status || ''))" size="small" type="danger" plain @click="controlProject('cancel')">取消{{ activeIsAdaptive ? '' : '剩余' }}</el-button>
               <el-button size="small" :icon="CopyDocument" :loading="reusingProject" @click="reuseProjectConfiguration">复制项目配置</el-button>
               <el-button size="small" :icon="Download" :disabled="!activeProject.slot_completed" @click="exportProject(true)">下载整套</el-button>
+              <el-button size="small" :icon="Download" @click="exportPromptPackage">导出 Prompt 包</el-button>
               <el-button size="small" type="danger" text :icon="Delete" @click="removeProject">删除项目</el-button>
             </div>
           </div>
@@ -2062,6 +3162,11 @@ onBeforeUnmount(() => {
         <label v-if="missingInfoKeys.has('dimensions')">尺寸规格<el-input v-model="form.dimensions" maxlength="500" placeholder="例如：高 110cm，宽 58cm" /></label>
         <label v-if="missingInfoKeys.has('selling_points')">核心卖点<el-input v-model="form.sellingPointsText" type="textarea" :rows="3" placeholder="每行一条" /></label>
         <label v-if="missingInfoKeys.has('usage_steps')">使用步骤<el-input v-model="form.usageStepsText" type="textarea" :rows="3" placeholder="每行一步" /></label>
+        <label v-if="missingInfoKeys.has('target_audience')">目标受众<el-input v-model="form.targetAudience" maxlength="500" /></label>
+        <label v-if="missingInfoKeys.has('usage_scenario')">使用场景<el-input v-model="form.usageScenario" type="textarea" :rows="2" maxlength="1000" /></label>
+        <label v-if="missingInfoKeys.has('brand_restrictions')">品牌限制<el-input v-model="form.brandRestrictions" type="textarea" :rows="2" maxlength="1000" /></label>
+        <label v-if="missingInfoKeys.has('before_state')">使用前状态<el-input v-model="form.beforeState" maxlength="300" /></label>
+        <label v-if="missingInfoKeys.has('after_state')">使用后状态<el-input v-model="form.afterState" maxlength="300" /></label>
       </div>
       <template #footer>
         <el-button type="primary" @click="missingInfoDialogVisible = false">完成</el-button>
@@ -2278,6 +3383,7 @@ onBeforeUnmount(() => {
           <label>品类方向<el-input v-model="visualPlanForm.category_direction" maxlength="180" /></label>
         </div>
         <label class="ecom-textarea-field">AI 创意提示词<el-input v-model="visualPlanForm.creative_prompt" type="textarea" :rows="6" maxlength="1800" /></label>
+        <label class="ecom-textarea-field">最终 Prompt<el-input v-model="visualPlanForm.final_prompt" type="textarea" :rows="8" maxlength="4800" /></label>
         <section v-if="visualPlanHasStructure" class="ecom-structure-editor">
           <strong>动态结构</strong>
           <div class="ecom-field-grid">
@@ -2383,14 +3489,25 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .ecom-studio-page { height: 100%; min-height: 0; display: flex; flex-direction: column; gap: 10px; }
-.image-mode-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 7px 10px; background: #fff; border: 1px solid var(--border); border-radius: 9px; color: var(--text-muted); font-size: 12px; }
-.image-mode-tabs { display: inline-flex; gap: 4px; padding: 3px; background: var(--surface-subtle); border-radius: 8px; }
-.image-mode-tabs button { padding: 5px 12px; color: var(--text-muted); background: transparent; border: 0; border-radius: 6px; cursor: pointer; font: inherit; }
-.image-mode-tabs button.active { color: var(--primary); background: #fff; box-shadow: 0 1px 3px rgba(16,24,40,.12); font-weight: 600; }
-.image-studio-notice { display: flex; align-items: center; gap: 8px; padding: 10px 14px; color: #8a4b00; background: #fff8eb; border: 1px solid #f5c77e; border-radius: 8px; font-size: 12px; }
+.image-mode-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 7px 10px; background: var(--tb-color-surface, #fff); border: 1px solid var(--tb-color-border, #e4e7ec); border-radius: var(--tb-radius-lg, 12px); box-shadow: var(--tb-shadow-xs, 0 1px 2px rgba(16, 24, 40, .05)); color: var(--tb-color-text-muted, #667085); font-size: 12px; }
+.image-mode-tabs { display: inline-flex; gap: 4px; padding: 3px; background: var(--tb-color-surface-subtle, #f8fafc); border: 1px solid var(--tb-color-border-subtle, #edf0f4); border-radius: var(--tb-radius-sm, 8px); }
+.image-mode-tabs button { min-height: 28px; padding: 4px 12px; color: var(--tb-color-text-muted, #667085); background: transparent; border: 0; border-radius: 6px; cursor: pointer; font: inherit; font-weight: 500; transition: color var(--tb-motion-fast, 120ms) ease, background-color var(--tb-motion-fast, 120ms) ease, box-shadow var(--tb-motion-fast, 120ms) ease; }
+.image-mode-tabs button:hover { color: var(--tb-color-text-strong, #101828); background: rgba(255, 255, 255, .7); }
+.image-mode-tabs button:focus-visible { outline: 2px solid rgba(37, 99, 235, .32); outline-offset: 1px; }
+.image-mode-tabs button.active { color: var(--tb-color-primary, #2563eb); background: #fff; box-shadow: var(--tb-shadow-xs, 0 1px 2px rgba(16, 24, 40, .05)); font-weight: 600; }
+.image-studio-notice { display: flex; align-items: center; gap: 8px; padding: 10px 14px; color: #8a4b00; background: var(--tb-color-warning-soft, #fbf1e6); border: 1px solid rgba(217, 119, 6, .24); border-radius: var(--tb-radius-md, 10px); font-size: 12px; }
 .image-studio-notice.is-warning { color: #92400e; background: #fff4e5; }
+.ecom-agent-page { width: 100%; max-width: 1040px; min-height: 0; flex: 1; align-self: center; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; gap: 12px; margin: 0 auto; padding: 16px; background: var(--tb-color-surface, #fff); border: 1px solid var(--tb-color-border, #e4e7ec); border-radius: var(--tb-radius-lg, 12px); box-shadow: var(--tb-shadow-sm, 0 1px 3px rgba(16, 24, 40, .06)); }
+.ecom-agent-toolbar { display: flex; align-items: center; gap: 10px; }
+.ecom-agent-toolbar > .el-select { width: min(280px, 42vw); }
+.ecom-agent-refs { min-width: 0; flex: 1; display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; }
+.ecom-agent-refs::-webkit-scrollbar { display: none; }
+.ecom-agent-refs.is-composer { width: 100%; flex: none; padding: 6px; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 10px; }
+.ecom-agent-refs > div { position: relative; width: 42px; height: 42px; flex: 0 0 auto; overflow: hidden; border: 1px solid var(--border); border-radius: 8px; }
+.ecom-agent-refs img { width: 100%; height: 100%; object-fit: cover; }
+.ecom-agent-refs button { position: absolute; top: 2px; right: 2px; display: grid; width: 17px; height: 17px; padding: 0; color: #fff; background: rgba(16, 24, 40, .72); border: 0; border-radius: 50%; place-items: center; cursor: pointer; }
 .ecom-studio-workspace { min-height: 0; flex: 1; display: grid; grid-template-columns: minmax(430px, 42%) minmax(0, 58%); gap: 12px; }
-.ecom-creator, .ecom-results { min-height: 0; overflow: hidden; background: #fff; border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 1px 3px rgba(16,24,40,.04); }
+.ecom-creator, .ecom-results { min-height: 0; overflow: hidden; background: var(--tb-color-surface, #fff); border: 1px solid var(--tb-color-border, #e4e7ec); border-radius: var(--tb-radius-lg, 12px); box-shadow: var(--tb-shadow-sm, 0 1px 3px rgba(16, 24, 40, .06)); }
 .ecom-creator { overflow-y: auto; padding: 14px; }
 .ecom-results-toolbar, .ecom-project-bar, .ecom-result-section-head, .ecom-section-heading-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .ecom-results-toolbar strong { color: var(--text-strong); font-size: 14px; }
@@ -2420,7 +3537,8 @@ onBeforeUnmount(() => {
 .ecom-reference-add .el-icon { color: var(--primary); font-size: 18px; }
 .ecom-package-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .ecom-package-grid button { display: grid; gap: 3px; padding: 9px; color: var(--text-regular); text-align: left; background: #fff; border: 1px solid var(--border); border-radius: 8px; cursor: pointer; }
-.ecom-package-grid button.active { color: var(--primary); background: #f2f7ff; border-color: #b9d1fb; box-shadow: 0 0 0 1px #b9d1fb inset; }
+.ecom-package-grid button.active { color: var(--tb-color-primary, #2563eb); background: var(--tb-color-primary-soft, #eef4ff); border-color: rgba(37, 99, 235, .28); box-shadow: 0 0 0 1px rgba(37, 99, 235, .08) inset; }
+.ecom-package-grid button:focus-visible { outline: 2px solid rgba(37, 99, 235, .3); outline-offset: 1px; }
 .ecom-package-grid strong { font-size: 12px; }
 .ecom-package-grid span, .ecom-package-grid small { color: var(--text-muted); font-size: 10px; }
 .ecom-slot-list { max-height: 230px; display: grid; gap: 5px; overflow-y: auto; }
@@ -2461,7 +3579,8 @@ onBeforeUnmount(() => {
 .ecom-result-section-head strong { color: var(--text-strong); font-size: 13px; }
 .ecom-result-section-head span { color: var(--text-muted); font-size: 11px; }
 .ecom-slot-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 230px), 1fr)); gap: 10px; }
-.ecom-result-card { min-width: 0; overflow: hidden; background: #fff; border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 1px 2px rgba(16,24,40,.04); }
+.ecom-result-card { min-width: 0; overflow: hidden; background: var(--tb-color-surface, #fff); border: 1px solid var(--tb-color-border, #e4e7ec); border-radius: var(--tb-radius-md, 10px); box-shadow: var(--tb-shadow-xs, 0 1px 2px rgba(16, 24, 40, .05)); transition: border-color var(--tb-motion-fast, 120ms) ease, box-shadow var(--tb-motion-base, 180ms) ease; }
+.ecom-result-card:hover { border-color: rgba(37, 99, 235, .26); box-shadow: var(--tb-shadow-sm, 0 1px 3px rgba(16, 24, 40, .06)); }
 .ecom-result-card header, .ecom-result-card footer { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 8px 9px; }
 .ecom-result-card header > div { min-width: 0; display: flex; align-items: center; gap: 6px; }
 .ecom-result-card header > .ecom-card-tags { flex: 0 0 auto; justify-content: flex-end; }
@@ -2579,6 +3698,48 @@ onBeforeUnmount(() => {
 .brand-asset-preview img { width: 100%; height: 100%; object-fit: contain; }
 .brand-asset-preview span { color: var(--text-strong); font-size: 24px; font-weight: 700; }
 .brand-asset-empty { padding: 16px; color: var(--text-muted); background: var(--surface-subtle); border-radius: 8px; font-size: 12px; text-align: center; }
+.ecom-chat-messages { min-height: 240px; max-height: min(52vh, 420px); display: grid; align-content: start; gap: 9px; overflow-y: auto; padding: 2px 2px 8px; scrollbar-width: none; }
+.ecom-chat-messages::-webkit-scrollbar { display: none; }
+.ecom-chat-messages.is-page { min-height: 0; max-height: none; height: 100%; gap: 12px; padding: 6px 4px 12px; }
+.ecom-agent-live-tools { justify-self: start; display: grid; gap: 6px; }
+.ecom-chat-tool { justify-self: start; max-width: 92%; padding: 8px 10px; color: var(--text-regular); background: #fff8e8; border: 1px solid #f0d6a8; border-radius: 10px; font-size: 11px; }
+.ecom-chat-tool > div { display: flex; align-items: center; gap: 7px; }
+.ecom-chat-tool-dot { width: 7px; height: 7px; flex: 0 0 auto; background: #16a34a; border-radius: 50%; }
+.ecom-chat-tool.is-error .ecom-chat-tool-dot { background: #dc2626; }
+.ecom-chat-tool-time { margin-left: auto; color: #9a6a1d; font-size: 10px; font-weight: 500; }
+.ecom-chat-tool p { margin: 5px 0 0 14px; color: #8a5a12; line-height: 1.55; }
+.ecom-chat-system { justify-self: start; max-width: 92%; padding: 8px 10px; color: #b42318; background: #fff3f2; border: 1px solid #f5c2bd; border-radius: 10px; font-size: 11px; }
+.ecom-chat-message { max-width: 86%; padding: 9px 11px; border-radius: 10px; font-size: 12px; line-height: 1.6; white-space: pre-wrap; }
+.ecom-chat-message.is-streaming { min-width: 48px; }
+.ecom-chat-markdown { white-space: normal; }
+.ecom-chat-markdown code { padding: 1px 4px; background: var(--surface-subtle); border-radius: 4px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.ecom-chat-markdown .ecom-md-heading { margin: 4px 0 2px; color: var(--text-strong); font-weight: 650; }
+.ecom-chat-markdown .ecom-md-item { display: flex; gap: 6px; }
+.ecom-chat-markdown .ecom-md-gap { height: 6px; }
+.ecom-chat-markdown .ecom-md-quote { margin: 4px 0; padding: 4px 8px; color: var(--text-muted); border-left: 3px solid var(--border); }
+.ecom-chat-markdown .ecom-md-code { margin: 6px 0; padding: 8px 10px; overflow-x: auto; background: var(--surface-subtle); border-radius: 7px; }
+.ecom-chat-markdown .ecom-md-code code { padding: 0; background: transparent; white-space: pre; }
+.ecom-chat-markdown a { color: var(--primary); text-decoration: underline; }
+.ecom-chat-markdown .ecom-md-table { max-width: 100%; margin: 6px 0; overflow-x: auto; scrollbar-width: none; }
+.ecom-chat-markdown .ecom-md-table::-webkit-scrollbar { display: none; }
+.ecom-chat-markdown table { width: 100%; border-collapse: collapse; font-size: 11px; }
+.ecom-chat-markdown th, .ecom-chat-markdown td { padding: 5px 8px; text-align: left; border: 1px solid var(--border); }
+.ecom-chat-markdown th { color: var(--text-strong); background: var(--surface-subtle); }
+.ecom-chat-usage { margin-top: 5px; color: var(--text-muted); font-size: 10px; }
+.ecom-chat-message.is-user { justify-self: end; color: #fff; background: var(--primary); border-bottom-right-radius: 3px; }
+.ecom-chat-message.is-assistant { justify-self: start; color: var(--text-regular); background: var(--surface); border: 1px solid var(--border); border-bottom-left-radius: 3px; }
+.ecom-chat-result { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; cursor: pointer; }
+.ecom-chat-result img { width: 72px; height: 72px; object-fit: cover; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); }
+.ecom-chat-result small { color: var(--text-secondary); font-size: 11px; }
+.ecom-agent-live-results { display: grid; gap: 10px; justify-items: start; }
+.ecom-agent-live-results .ecom-chat-result { cursor: default; }
+.ecom-chat-composer { display: grid; gap: 8px; padding-top: 10px; border-top: 1px solid var(--border); }
+.ecom-chat-composer.is-page { grid-template-columns: minmax(0, 1fr); }
+.ecom-composer-row { display: flex; align-items: flex-end; gap: 8px; }
+.ecom-composer-row .el-textarea { min-width: 0; flex: 1; }
+.ecom-composer-row > .el-button:last-child { min-width: 84px; }
+.ecom-chat-progress { color: var(--text-secondary); font-size: 12px; }
+.ecom-composer-row > .el-button:last-child { justify-self: auto; min-width: 84px; }
 @media (max-width: 980px) {
   .ecom-studio-workspace { grid-template-columns: 1fr; }
   .ecom-creator { max-height: none; }

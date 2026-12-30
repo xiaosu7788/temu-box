@@ -6,6 +6,7 @@ import { notifyError, notifySuccess, notifyWarning } from '../feedback'
 import type { StoreGoodsFilters, StoreGoodsItem, StoreGoodsPage, StoreSite } from '../types'
 import CopyableText from './CopyableText.vue'
 import GoodsDetailDrawer from './GoodsDetailDrawer.vue'
+import TablePaginationBar from './ui/TablePaginationBar.vue'
 
 const sites = ref<StoreSite[]>([])
 const sitesLoading = ref(false)
@@ -282,7 +283,7 @@ onMounted(async () => {
       :title="`待办 ${stats.todo_total} 项 · 快捷筛选：${stats.filters.filter((item) => item.count > 0).map((item) => `${item.name} ${item.count}`).join(' / ') || '暂无数据'}`"
     />
 
-    <div class="goods-bulk">
+    <div class="goods-bulk" :class="{ 'is-empty': !selectedRows.length }">
       <span class="goods-bulk__count">已选 {{ selectedRows.length }} 条</span>
       <el-dropdown trigger="click" :disabled="!selectedRows.length" @command="copySelected">
         <el-button size="small" type="primary">
@@ -316,6 +317,7 @@ onMounted(async () => {
       :data="items"
       row-key="product_skc_id"
       class="goods-table"
+      scrollbar-always-on
       @row-dblclick="openDetail"
       @selection-change="(rows: StoreGoodsItem[]) => (selectedRows = rows)"
     >
@@ -421,25 +423,20 @@ onMounted(async () => {
           <el-button link type="primary" size="small" @click="openDetail(scope.row)">详情</el-button>
         </template>
       </el-table-column>
+      <template #empty>
+        <el-empty :image-size="68" :description="appliedKeyword ? '没有匹配的商品' : '该站点下暂无商品'" />
+      </template>
     </el-table>
 
-    <el-empty
-      v-if="!loading && !items.length"
-      :description="appliedKeyword ? '没有匹配的商品' : '该站点下暂无商品'"
+    <TablePaginationBar
+      v-if="total"
+      v-model:page="page"
+      v-model:page-size="pageSize"
+      :total="total"
+      :page-sizes="[20, 50, 100]"
+      @current-change="() => load()"
+      @size-change="changePageSize"
     />
-
-    <div v-if="total" class="goods-pager">
-      <el-pagination
-        v-model:current-page="page"
-        v-model:page-size="pageSize"
-        :total="total"
-        :page-sizes="[20, 50, 100]"
-        layout="total, sizes, prev, pager, next"
-        background
-        @current-change="() => load()"
-        @size-change="changePageSize"
-      />
-    </div>
 
 
     <GoodsDetailDrawer v-model="drawerVisible" :product-id="activeProductId" />
@@ -455,7 +452,7 @@ onMounted(async () => {
   flex-direction: column;
   gap: 8px;
   padding: 8px 0;
-  background: var(--bg-body, #f5f7fa);
+  background: var(--tb-color-page, #f5f7fa);
 }
 
 .g-info {
@@ -467,9 +464,9 @@ onMounted(async () => {
 .g-thumb {
   width: 84px;
   height: 84px;
-  border-radius: 6px;
+  border-radius: 10px;
   flex: none;
-  border: 1px solid var(--el-border-color-lighter, #ebeef5);
+  border: 1px solid var(--tb-color-border, #e4e7ec);
 }
 
 .g-body {
@@ -499,7 +496,8 @@ onMounted(async () => {
 .g-price {
   font-size: 13px;
   font-weight: 600;
-  color: #e6a23c;
+  color: var(--tb-color-warning, #d97706);
+  font-variant-numeric: tabular-nums;
 }
 
 .g-name {
@@ -570,16 +568,27 @@ onMounted(async () => {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  padding: 8px 12px;
-  border-radius: 8px;
-  background: var(--el-color-primary-light-9, #ecf5ff);
-  border: 1px solid var(--el-color-primary-light-7, #a0cfff);
+  padding: 9px 12px;
+  border-radius: var(--tb-radius-md, 10px);
+  background: var(--tb-color-primary-softer, #f5f8ff);
+  border: 1px solid rgba(37, 99, 235, .18);
+  transition: background-color var(--tb-motion-fast, 120ms) ease, border-color var(--tb-motion-fast, 120ms) ease;
+}
+
+.goods-bulk.is-empty {
+  background: var(--tb-color-surface-subtle, #f8fafc);
+  border-color: var(--tb-color-border, #e4e7ec);
 }
 
 .goods-bulk__count {
   font-size: 13px;
   font-weight: 600;
-  color: var(--el-color-primary, #409eff);
+  color: var(--tb-color-primary, #2563eb);
+}
+
+.goods-bulk.is-empty .goods-bulk__count {
+  color: var(--tb-color-text-muted, #667085);
+  font-weight: 500;
 }
 
 .goods-panel {
@@ -591,8 +600,13 @@ onMounted(async () => {
 .goods-toolbar {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 9px;
   align-items: center;
+  padding: 10px 12px;
+  background: var(--tb-color-surface, #fff);
+  border: 1px solid var(--tb-color-border, #e4e7ec);
+  border-radius: var(--tb-radius-lg, 12px);
+  box-shadow: var(--tb-shadow-sm, 0 1px 3px rgba(16, 24, 40, .06));
 }
 
 .goods-site {
@@ -643,20 +657,14 @@ onMounted(async () => {
 
 .goods-ext {
   display: block;
-  color: var(--text-muted, #9ca3af);
+  color: var(--tb-color-text-muted, #667085);
   font-size: 11px;
-  font-family: Consolas, Menlo, monospace;
+  font-family: var(--tb-font-mono, Consolas, monospace);
 }
 
 .goods-num {
   font-variant-numeric: tabular-nums;
 }
-
-.goods-pager {
-  display: flex;
-  justify-content: flex-end;
-}
-
 
 @media (max-width: 760px) {
   .goods-site,

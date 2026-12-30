@@ -1,48 +1,37 @@
 {
   "id": "hero-image",
-  "name": "白底主图（纯白 #FFFFFF）",
-  "keywords": ["白底图", "主图", "hero image", "白背景", "纯白背景", "packshot", "产品主图", "电商主图"],
-  "trigger_phrases": ["产品主图", "白底图", "白背景产品", "hero image", "电商主图", "纯白背景"],
+  "name": "白底/纯色底产品主图",
+  "keywords": ["白底图", "主图", "hero image", "白背景", "product shot", "packshot", "产品照", "商品主图"],
+  "trigger_phrases": ["产品主图", "白底图", "白背景产品", "hero image", "电商主图", "纯色背景"],
   "prompt_template": {
-    "type": "premium e-commerce hero packshot",
+    "type": "product photography",
     "subject": "{product_description}",
-    "background": "seamless pure white #FFFFFF studio sweep, not gray, not beige, no gradient, no scenery",
-    "lighting": "soft diffused daylight from the upper left, subtle natural contact shadow",
-    "composition": "eye-level slight 3/4 front view showing the full product, centered, product occupies 38% of the frame, at least 45% clean whitespace",
-    "quality": "photorealistic high-end product photography, crisp edges, accurate product geometry"
+    "background": "clean white background",
+    "lighting": "soft diffused studio lighting, even illumination",
+    "composition": "centered, front view",
+    "quality": "8K, commercial e-commerce photography"
   },
   "defaults": {
-    "background": "seamless pure white #FFFFFF studio sweep",
-    "lighting": "soft diffused daylight from the upper left, subtle natural contact shadow",
-    "composition": "eye-level slight 3/4 front view, product occupies 38% of the frame"
+    "background": "clean white background",
+    "lighting": "soft diffused studio lighting",
+    "composition": "centered, front view"
   },
   "variants": {
+    "luxury": {
+      "description": "高端奢侈品风格",
+      "overrides": { "lighting": "Rembrandt lighting, subtle rim light", "background": "gradient from dark to light, premium feel" }
+    },
     "fresh": {
-      "description": "清新浅色背景",
-      "overrides": {
-        "background": "clean light pastel studio background, subtle tonal gradient",
-        "lighting": "bright diffused natural studio light"
-      }
+      "description": "清新自然风格",
+      "overrides": { "lighting": "bright natural light", "background": "light pastel tones" }
     },
     "tech": {
-      "description": "深色科技背景",
-      "overrides": {
-        "background": "dark minimalist studio background",
-        "lighting": "controlled dramatic side lighting with subtle rim light"
-      }
-    },
-    "luxury": {
-      "description": "高端奢华风格",
-      "overrides": {
-        "background": "restrained dark-to-light premium studio gradient",
-        "lighting": "soft Rembrandt lighting with subtle rim light"
-      }
+      "description": "科技感风格",
+      "overrides": { "lighting": "dramatic side lighting", "background": "dark minimalist" }
     },
     "color": {
-      "description": "品牌彩色背景",
-      "overrides": {
-        "background": "{color} clean studio background with a subtle tonal gradient"
-      }
+      "description": "彩色背景风格",
+      "overrides": { "background": "{color} gradient background" }
     }
   },
   "category_tips": {
@@ -54,8 +43,9 @@
     "jewelry": "macro detail, sparkle and cut quality, luxurious lighting"
   },
   "examples": [
-    "{product}, professional product photography on seamless pure white #FFFFFF background, soft diffused studio lighting, centered, 3/4 angle, 38% product scale, 45% whitespace",
-    "{product} on pure white #FFFFFF seamless background, bright commercial studio lighting, centered slightly 3/4 view, exact reference geometry, marketplace ready"
+    "{product}, professional product photography on clean white background, soft diffused studio lighting, centered, 8K, commercial e-commerce photography, no shadows, no props",
+    "{product} on pure white seamless background, bright commercial studio lighting, centered, 3/4 profile, high resolution, marketplace ready, {material_description}",
+    "{product} floating slightly above white surface, softbox overhead, sharp rim light on edges, professional packshot, 8K, ultra-detailed textures"
   ],
   "anti_ai_tips": "",
   "supports_image_reference": true

@@ -71,6 +71,40 @@ def test_feishu_load_catalog_reads_database_without_requesting_feishu(monkeypatc
         delete_feishu_inventory_snapshot(company_id)
 
 
+def test_feishu_catalog_cache_reuses_snapshot_and_reloads_after_save(monkeypatch):
+    company_id = 987657
+    feishu_inventory.invalidate_cache(company_id)
+    calls = []
+    original = feishu_inventory.load_feishu_inventory
+
+    def counting_load(cid):
+        calls.append(cid)
+        return original(cid)
+
+    monkeypatch.setattr(feishu_inventory, "load_feishu_inventory", counting_load)
+    try:
+        save_feishu_inventory_snapshot(
+            company_id,
+            {"SKU-1": {"sku": "SKU-1", "fields": {"子SKU编码": "SKU-1"}}},
+            ["子SKU编码"],
+        )
+        first = feishu_inventory.load_catalog(company_id)
+        second = feishu_inventory.load_catalog(company_id)
+        assert first == second
+        assert len(calls) == 1
+
+        save_feishu_inventory_snapshot(
+            company_id,
+            {"SKU-2": {"sku": "SKU-2", "fields": {"子SKU编码": "SKU-2"}}},
+            ["子SKU编码"],
+        )
+        refreshed = feishu_inventory.load_catalog(company_id)
+        assert "SKU-2" in refreshed
+        assert len(calls) == 2
+    finally:
+        feishu_inventory.invalidate_cache(company_id)
+
+
 def test_feishu_daily_sync_interval_is_due_after_interval(monkeypatch):
     scheduler = feishu_sync.FeishuSyncScheduler()
     now = datetime.now(timezone.utc)

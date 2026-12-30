@@ -1,72 +1,48 @@
 {
   "id": "before-after",
-  "name": "普通方案/本产品对比图",
-  "keywords": ["对比", "before after", "前后", "效果对比", "竞品对比", "普通方案", "transformation", "对比图"],
-  "trigger_phrases": ["对比图", "前后对比", "普通方案对比", "竞品对比", "before after", "使用效果"],
+  "name": "使用前后对比图",
+  "keywords": ["对比", "before after", "前后", "效果对比", "transformation", "变化图"],
+  "trigger_phrases": ["对比图", "前后对比", "before after", "效果展示", "使用效果", "transformation"],
   "prompt_template": {
-    "type": "e-commerce comparison infographic",
+    "type": "before/after comparison visualization",
     "subject": "{product_description}",
-    "background": "clean light neutral #F7F4EF studio sweep",
-    "layout": "strict vertical split-screen comparison at identical camera scale; both sides must show the same product type and intended function while looking visibly different in construction",
-    "left_side": "one ordinary competing model in the same product category and intended use as {product}, with a simpler conventional construction, a clearly different silhouette or component layout and muted neutral gray tones; never an unrelated object and never a recolored copy of the reference product",
-    "right_side": "the exact product from the reference image, sharply focused and more refined",
-    "left_label": "{before_description}",
-    "right_label": "{after_description}",
-    "before_state": "ordinary option in muted neutral tones with simpler conventional construction",
-    "after_state": "the exact product from the reference image, sharper, cleaner and more refined",
-    "divider": "thin clean vertical divider centered between the two equal comparison panels",
-    "metrics": "only confirmed product specifications or selling points; never invent numbers",
-    "composition": "both same-type products aligned side-by-side and occupying about 40% of the total frame, generous clean whitespace",
-    "quality": "professional commercial product photography"
+    "before_state": "{before_description}",
+    "after_state": "{after_description}",
+    "metrics": "{data_points}",
+    "divider": "elegant center divider",
+    "quality": "professional campaign photography"
   },
   "defaults": {
-    "background": "clean light neutral #F7F4EF studio sweep"
+    "before_state": "dull, dry, uneven appearance",
+    "after_state": "radiant, smooth, healthy appearance",
+    "metrics": "improvement percentage",
+    "divider": "elegant gold line with arrow"
   },
   "variants": {
-    "simple": {
-      "description": "简洁对比",
-      "overrides": {}
-    },
-    "transformation": {
-      "description": "使用前后效果",
-      "overrides": {
-        "type": "before/after usage transformation visualization",
-        "layout": "strict vertical split-screen with identical camera scale, framing and lighting direction; both panels must show the exact same product identity, package and subject; left is the before-use state, right is the after-use state with a clear, believable visible change",
-        "left_side": "the exact same product or subject in its before-use state, subdued and visibly less effective, without substituting a different product",
-        "right_side": "the exact same product or subject in its after-use state, visibly improved, clean and natural, using only confirmed benefits and no invented metrics",
-        "left_label": "",
-        "right_label": "",
-        "before_state": "the same product or subject in its before-use state, subdued and visibly less effective",
-        "after_state": "the same product or subject in its after-use state, visibly improved, clean and natural without invented results",
-        "divider": "thin clean vertical divider with a small direction arrow pointing from before to after",
-        "composition": "both panels aligned side-by-side with matched subject scale, identical camera position and coherent lighting; the product remains clearly recognizable, with generous clean whitespace",
-        "background": "clean light neutral #F7F4EF studio sweep in both panels with matched exposure"
-      }
-    },
     "clinical": {
-      "description": "规格对照风格",
-      "overrides": {
-        "composition": "both products aligned side-by-side with clean alignment guides, generous whitespace and restrained spec badges"
-      }
+      "description": "临床数据风格",
+      "overrides": { "metrics": "detailed data grid with 4+ metrics and percentage arrows" }
     },
     "cinematic": {
-      "description": "高端广告对比",
-      "overrides": {
-        "background": "restrained warm studio gradient",
-        "composition": "both products aligned side-by-side with refined rim lighting, generous whitespace and strong visual contrast"
-      }
+      "description": "电影感蜕变",
+      "overrides": { "before_state": "moody dramatic, cool tone", "after_state": "bright warm golden hour, warm tone", "divider": "decorative vintage frame with product" }
+    },
+    "simple": {
+      "description": "简洁信息图",
+      "overrides": { "metrics": "simple progress bar with key metric" }
     }
   },
   "category_tips": {
-    "beauty": "show visible formula and finish difference without inventing unsupported claims",
-    "fitness": "keep pose and camera scale consistent",
-    "home": "show ordinary setup versus product-enabled setup",
-    "automotive": "show ordinary care versus product-enabled cleanliness"
+    "beauty": "show skin texture change, include moisture/radiance percentage data",
+    "fitness": "body transformation, consistent pose and lighting",
+    "home": "room before/after renovation or cleaning",
+    "automotive": "vehicle before/after detailing"
   },
   "examples": [
-    "Comparison layout on #F7F4EF. Left: an ordinary competing model of the same product type in muted gray tones. Right: the exact product from the reference image, slightly larger and more refined. Thin vertical divider, aligned camera scale, products occupy 40% total",
-    "Side-by-side same-category product comparison. Left ordinary option of the same product type with simpler different construction, right exact reference product. Clear visual difference beyond color, clean studio background, generous whitespace"
+    "Cinematic before/after {category} transformation. Left: moody lighting showing {before}, cool tone. Right: bright golden hour showing {after}, warm tone. Center: decorative frame with product. Bottom: comparison data grid. Premium campaign layout, 8K, 1080x1620px",
+    "Premium before/after comparison. Left: {before_state}, caption 'Before'. Right: {after_state}, caption 'After'. Gold divider with arrow. Bottom: progress metrics {data}. Product thumbnail. Clean clinical aesthetic, 1080x1080px",
+    "{category} comparison visualization. Split: {before_state} left, {after_state} right. Key metrics below. White background, professional style, 1080x1080px"
   ],
-  "anti_ai_tips": "The left and right products must be the same product type with visibly different construction or component layout. Never show an unrelated object or two copies of the same product.",
+  "anti_ai_tips": "",
   "supports_image_reference": true
 }

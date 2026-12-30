@@ -222,7 +222,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="app-shell admin-shell" :class="{ 'is-sidebar-collapsed': sidebarCollapsed }">
-    <aside class="sidebar" :class="{ open: mobileMenu, 'is-collapsed': sidebarCollapsed }">
+    <aside id="app-sidebar" class="sidebar" :class="{ open: mobileMenu, 'is-collapsed': sidebarCollapsed }">
       <div class="brand">
         <div class="brand-mark"><el-icon><Setting /></el-icon></div>
         <div class="brand-copy">
@@ -265,6 +265,7 @@ onBeforeUnmount(() => {
               :class="{ active: currentLeaf?.path === leaf.path }"
               :title="leaf.label"
               type="button"
+              :aria-current="currentLeaf?.path === leaf.path ? 'page' : undefined"
               @click="navigate(leaf.path)"
             >
               <el-icon><component :is="leaf.icon" /></el-icon>
@@ -287,7 +288,7 @@ onBeforeUnmount(() => {
 
     <div class="workspace">
       <header class="topbar admin-topbar">
-        <el-button class="menu-button" :icon="MenuIcon" circle @click="mobileMenu = !mobileMenu" />
+        <el-button class="menu-button" :icon="MenuIcon" circle aria-label="打开后台导航" aria-controls="app-sidebar" :aria-expanded="mobileMenu" @click="mobileMenu = !mobileMenu" />
 
         <nav class="admin-breadcrumb" aria-label="当前位置">
             <span class="breadcrumb-root">后台管理</span>
@@ -330,6 +331,7 @@ onBeforeUnmount(() => {
       </header>
 
       <main
+        id="main-content"
         class="page-content admin-page-content"
         :class="{ 'page-content--fixed': inventoryPage, 'page-content--admin-inventory': inventoryPage }"
       >

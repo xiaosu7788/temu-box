@@ -5,6 +5,7 @@
 backend/.venv
 frontend/node_modules
 frontend/dist
+pi-agent/node_modules
 data
 __pycache__
 *.py[cod]

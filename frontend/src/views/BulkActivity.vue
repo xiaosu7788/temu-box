@@ -1091,7 +1091,7 @@ onBeforeUnmount(stopPolling)
           </div>
         </div>
         <div class="activity-preview-table-wrap">
-          <el-table :data="previewItems" height="100%" stripe>
+          <el-table :data="previewItems" height="100%" stripe scrollbar-always-on>
             <el-table-column prop="row" label="行号" width="72" />
             <el-table-column :label="isInventoryCostMode ? 'SKU货号' : 'SKC货号'" min-width="220">
               <template #default="scope">

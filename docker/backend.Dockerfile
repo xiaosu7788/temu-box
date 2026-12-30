@@ -16,6 +16,7 @@ RUN apt-get update \
     && pip install -r /app/backend/requirements.txt
 
 COPY backend /app/backend
+COPY shared /app/shared
 COPY VERSION /app/VERSION
 COPY CHANGELOG.md /app/CHANGELOG.md
 RUN mkdir -p /app/data/inventories /app/data/tasks /app/data/activities /app/data/logs /app/data/pdf_jobs /app/data/images/results /app/data/images/uploads

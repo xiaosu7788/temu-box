@@ -132,14 +132,16 @@ function triggerReselect(event: Event) {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 8px;
+  gap: 10px;
+  margin-bottom: 9px;
 }
 
 .upload-title {
   display: flex;
   align-items: center;
   gap: 8px;
-  color: var(--text-regular, #344054);
+  min-width: 0;
+  color: var(--tb-color-text, var(--text-regular, #344054));
   font-size: 13px;
 }
 
@@ -151,9 +153,10 @@ function triggerReselect(event: Event) {
   height: 20px;
   font-size: 11px;
   font-weight: 700;
-  color: #2563eb;
-  background: #eff6ff;
-  border-radius: 4px;
+  color: var(--tb-color-primary, #2563eb);
+  background: var(--tb-color-primary-soft, #eef4ff);
+  border: 1px solid rgba(37, 99, 235, .12);
+  border-radius: 6px;
 }
 
 .upload-title strong {
@@ -161,9 +164,12 @@ function triggerReselect(event: Event) {
 }
 
 .upload-title small {
-  color: var(--text-muted, #667085);
+  overflow: hidden;
+  color: var(--tb-color-text-muted, #667085);
   font-weight: 400;
   font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .status-tag {
@@ -174,31 +180,37 @@ function triggerReselect(event: Event) {
 
 /* 就绪卡片态 */
 .ready-file-card {
+  animation: upload-ready-in 200ms var(--tb-ease-out, ease) both;
   width: 100%;
   height: 142px;
   padding: 16px 20px;
-  background: #ffffff;
-  border: 1.5px solid #16855b;
-  border-radius: 8px;
-  box-shadow: 0 4px 12px rgba(22, 133, 91, 0.08);
+  background: linear-gradient(180deg, #fbfefd 0%, #ffffff 72%);
+  border: 1px solid rgba(22, 133, 91, .36);
+  border-radius: var(--tb-radius-lg, 12px);
+  box-shadow: 0 4px 14px rgba(22, 133, 91, .08), var(--tb-shadow-xs, 0 1px 2px rgba(16, 24, 40, .05));
   display: flex;
   align-items: center;
   gap: 16px;
-  transition: all 0.2s ease;
+  transition: border-color var(--tb-motion-base, 180ms) ease, box-shadow var(--tb-motion-base, 180ms) ease;
+}
+
+.ready-file-card:hover {
+  border-color: rgba(22, 133, 91, .55);
+  box-shadow: 0 6px 18px rgba(22, 133, 91, .11), var(--tb-shadow-xs, 0 1px 2px rgba(16, 24, 40, .05));
 }
 
 .excel-icon-box {
   width: 52px;
   height: 58px;
-  background: #f0fdf4;
-  border: 1px solid #bbf7d0;
-  border-radius: 6px;
+  background: var(--tb-color-success-soft, #e8f3ef);
+  border: 1px solid rgba(22, 133, 91, .2);
+  border-radius: 9px;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  color: #16855b;
+  color: var(--tb-color-success, #16855b);
   position: relative;
 }
 
@@ -225,7 +237,7 @@ function triggerReselect(event: Event) {
 .file-name {
   font-size: 14px;
   font-weight: 600;
-  color: var(--text-strong, #18212f);
+  color: var(--tb-color-text-strong, #101828);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -239,14 +251,17 @@ function triggerReselect(event: Event) {
 }
 
 .meta-size {
-  color: var(--text-muted, #667085);
-  background: #f4f6f8;
-  padding: 1px 6px;
-  border-radius: 4px;
+  padding: 2px 7px;
+  color: var(--tb-color-text-muted, #667085);
+  background: var(--tb-color-surface-subtle, #f8fafc);
+  border: 1px solid var(--tb-color-border, #e4e7ec);
+  border-radius: var(--tb-radius-xs, 6px);
+  font-variant-numeric: tabular-nums;
 }
 
 .meta-ready {
-  color: #16855b;
+  color: var(--tb-color-success, #16855b);
+  font-weight: 500;
 }
 
 .file-actions-col {
@@ -265,18 +280,24 @@ function triggerReselect(event: Event) {
   width: 100%;
   height: 142px;
   padding: 18px 12px;
-  border-radius: 8px;
-  border: 1.5px dashed var(--border, #dfe3e8);
-  background: #ffffff;
+  border-radius: var(--tb-radius-lg, 12px);
+  border: 1.5px dashed var(--tb-color-border-strong, #d0d5dd);
+  background: var(--tb-color-surface, #fff);
   display: flex;
   align-items: center;
   justify-content: center;
-  transition: border-color 0.2s ease, background-color 0.2s ease;
+  transition: border-color var(--tb-motion-fast, 120ms) ease, background-color var(--tb-motion-fast, 120ms) ease, box-shadow var(--tb-motion-base, 180ms) ease;
 }
 
 .upload-dragger-wrap :deep(.el-upload-dragger:hover) {
-  border-color: var(--primary, #2563eb);
-  background: #fafcff;
+  border-color: var(--tb-color-primary, #2563eb);
+  background: var(--tb-color-primary-softer, #f5f8ff);
+}
+
+.upload-dragger-wrap :deep(.el-upload-dragger.is-dragover) {
+  border-color: var(--tb-color-primary, #2563eb);
+  background: var(--tb-color-primary-soft, #eef4ff);
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, .1);
 }
 
 .dragger-content {
@@ -289,36 +310,77 @@ function triggerReselect(event: Event) {
 .upload-icon-circle {
   width: 44px;
   height: 44px;
-  border-radius: 50%;
-  background: #eff6ff;
+  border-radius: 12px;
+  background: var(--tb-color-primary-soft, #eef4ff);
   display: flex;
   align-items: center;
   justify-content: center;
-  color: #2563eb;
+  color: var(--tb-color-primary, #2563eb);
+  transition: transform var(--tb-motion-base, 180ms) var(--tb-ease-out, ease), background-color var(--tb-motion-fast, 120ms) ease;
+}
+
+.upload-dragger-wrap :deep(.el-upload-dragger:hover) .upload-icon-circle {
+  background: #e1ecff;
+  transform: translateY(-1px);
 }
 
 .upload-icon-circle .el-icon--upload {
   font-size: 24px !important;
   margin-bottom: 0 !important;
-  color: #2563eb !important;
+  color: var(--tb-color-primary, #2563eb) !important;
 }
 
 .el-upload__text {
   font-size: 13px;
-  color: var(--text-regular, #344054);
+  color: var(--tb-color-text, #344054);
 }
 
 .primary-text {
-  color: #2563eb;
+  color: var(--tb-color-primary, #2563eb);
   font-weight: 600;
 }
 
 .dragger-hint {
   font-size: 11px;
-  color: var(--text-placeholder, #98a2b3);
+  color: var(--tb-color-text-placeholder, #98a2b3);
 }
 
 .visually-hidden {
   display: none !important;
+}
+
+@keyframes upload-ready-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (max-width: 640px) {
+  .ready-file-card {
+    height: auto;
+    min-height: 142px;
+    align-items: flex-start;
+    flex-wrap: wrap;
+    padding: 14px;
+  }
+
+  .file-actions-col {
+    width: 100%;
+    flex-direction: row;
+    justify-content: flex-end;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ready-file-card,
+  .upload-icon-circle {
+    animation: none !important;
+    transition: none !important;
+  }
 }
 </style>

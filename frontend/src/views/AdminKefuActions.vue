@@ -161,12 +161,6 @@ onMounted(load)
 <template>
   <section class="section-band admin-subpage">
     <div class="section-heading">
-      <div class="subpage-title">
-        <div>
-          <h2>客服操作审计</h2>
-          <p>所有用户的店铺客服写操作（下架 / 发布 / 价格刷新 / 异常查询），含报文与机器人回执</p>
-        </div>
-      </div>
       <div class="toolbar-row">
         <el-input v-model="keyword" class="kw-filter" placeholder="账号 / 工具 / 商品ID" clearable @keyup.enter="search" @clear="search" />
         <el-date-picker
@@ -202,6 +196,7 @@ onMounted(load)
       :data="items"
       row-key="id"
       stripe
+      scrollbar-always-on
       @selection-change="(v: AdminKefuAction[]) => (picked = v)"
     >
       <el-table-column type="selection" width="44" />

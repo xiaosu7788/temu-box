@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /** 建品记录：操作记录页的「商品创建」标签。按成功/失败分类，失败带原因。 */
-import { computed, onMounted, reactive, ref } from 'vue'
+import { onMounted, reactive, ref } from 'vue'
 import { getProductLogs } from '../api'
 import { notifyError } from '../feedback'
 
@@ -19,8 +19,6 @@ const loading = ref(false)
 const stats = reactive({ total: 0, ok: 0, failed: 0 })
 
 const query = reactive({ status: '', keyword: '', page: 1, size: 20 })
-
-const tone = computed(() => (stats.failed ? 'warning' : 'success'))
 
 function fmtTime(v: string) {
   if (!v) return ''
@@ -60,6 +58,12 @@ function setStatus(s: string) {
   search()
 }
 
+function clearFilters() {
+  query.status = ''
+  query.keyword = ''
+  search()
+}
+
 function onPage(p: number) {
   query.page = p
   void load()
@@ -76,6 +80,7 @@ onMounted(load)
           type="button"
           class="plogs__chip"
           :class="{ 'plogs__chip--on': !query.status }"
+          :aria-pressed="!query.status"
           @click="setStatus('')"
         >
           全部 <b>{{ stats.total }}</b>
@@ -84,6 +89,7 @@ onMounted(load)
           type="button"
           class="plogs__chip plogs__chip--ok"
           :class="{ 'plogs__chip--on': query.status === 'ok' }"
+          :aria-pressed="query.status === 'ok'"
           @click="setStatus('ok')"
         >
           成功 <b>{{ stats.ok }}</b>
@@ -92,6 +98,7 @@ onMounted(load)
           type="button"
           class="plogs__chip plogs__chip--fail"
           :class="{ 'plogs__chip--on': query.status === 'failed' }"
+          :aria-pressed="query.status === 'failed'"
           @click="setStatus('failed')"
         >
           失败 <b>{{ stats.failed }}</b>
@@ -110,7 +117,7 @@ onMounted(load)
       </div>
     </div>
 
-    <el-table v-loading="loading" :data="items" row-key="id" size="small" empty-text="还没有建品记录">
+    <el-table v-loading="loading" :data="items" row-key="id" size="small" scrollbar-always-on>
       <el-table-column label="时间" width="112">
         <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
       </el-table-column>
@@ -139,6 +146,11 @@ onMounted(load)
           <span v-else class="plogs__muted">—</span>
         </template>
       </el-table-column>
+      <template #empty>
+        <el-empty :image-size="60" :description="query.status || query.keyword ? '没有匹配的建品记录' : '还没有建品记录'">
+          <el-button v-if="query.status || query.keyword" size="small" @click="clearFilters">清除筛选</el-button>
+        </el-empty>
+      </template>
     </el-table>
 
     <div v-if="stats.total > query.size" class="plogs__pager">
@@ -152,7 +164,6 @@ onMounted(load)
       />
     </div>
 
-    <el-progress v-if="false" :percentage="0" :status="tone" />
   </div>
 </template>
 
@@ -180,21 +191,29 @@ onMounted(load)
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 12px;
-  border: 1px solid var(--border, #dcdfe6);
-  border-radius: 14px;
-  background: transparent;
+  padding: 5px 12px;
+  border: 1px solid var(--tb-color-border, #e4e7ec);
+  border-radius: var(--tb-radius-pill, 999px);
+  background: var(--tb-color-surface, #fff);
   font-size: 12px;
-  color: #606266;
+  font-weight: 500;
+  color: var(--tb-color-text, #344054);
   cursor: pointer;
   transition:
-    border-color 0.18s ease,
-    background 0.18s ease,
-    color 0.18s ease;
+    border-color var(--tb-motion-fast, 120ms) ease,
+    background-color var(--tb-motion-fast, 120ms) ease,
+    color var(--tb-motion-fast, 120ms) ease,
+    box-shadow var(--tb-motion-fast, 120ms) ease;
 }
 
 .plogs__chip:hover {
-  border-color: #c0c4cc;
+  border-color: var(--tb-color-border-strong, #d0d5dd);
+  background: var(--tb-color-surface-subtle, #f8fafc);
+}
+
+.plogs__chip:focus-visible {
+  outline: 2px solid rgba(37, 99, 235, .3);
+  outline-offset: 1px;
 }
 
 .plogs__chip b {
@@ -202,21 +221,21 @@ onMounted(load)
 }
 
 .plogs__chip--on {
-  border-color: #409eff;
-  background: rgba(64, 158, 255, 0.1);
-  color: #409eff;
+  border-color: rgba(37, 99, 235, .32);
+  background: var(--tb-color-primary-soft, #eef4ff);
+  color: var(--tb-color-primary, #2563eb);
 }
 
 .plogs__chip--ok.plogs__chip--on {
-  border-color: #67c23a;
-  background: rgba(103, 194, 58, 0.1);
-  color: #67c23a;
+  border-color: rgba(22, 133, 91, .3);
+  background: var(--tb-color-success-soft, #e8f3ef);
+  color: var(--tb-color-success, #16855b);
 }
 
 .plogs__chip--fail.plogs__chip--on {
-  border-color: #f56c6c;
-  background: rgba(245, 108, 108, 0.1);
-  color: #f56c6c;
+  border-color: rgba(217, 45, 32, .28);
+  background: var(--tb-color-danger-soft, #fbeae9);
+  color: var(--tb-color-danger, #d92d20);
 }
 
 .plogs__search {
@@ -230,14 +249,14 @@ onMounted(load)
 }
 
 .plogs__error {
-  color: #f56c6c;
+  color: var(--tb-color-danger, #d92d20);
   font-size: 12px;
   line-height: 1.5;
   word-break: break-all;
 }
 
 .plogs__muted {
-  color: #c0c4cc;
+  color: var(--tb-color-text-placeholder, #98a2b3);
 }
 
 .plogs__pager {

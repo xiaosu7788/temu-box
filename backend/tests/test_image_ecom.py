@@ -1,6 +1,7 @@
 import io
 import json
 import socket
+import threading
 import time
 import uuid
 from datetime import timedelta
@@ -9,7 +10,7 @@ import pytest
 from PIL import Image, ImageDraw
 
 from app.database import AppSetting, ImageAsset, ImageEcomAssistTask, ImageEcomProject, ImageEcomSlot, ImageJob, ImageJobBatch, SessionLocal, SYSTEM_COMPANY_ID, create_user
-from app.services import image_ecom, image_ecom_overlay, image_ecom_quality, image_studio
+from app.services import ecom_skill, image_ecom, image_ecom_overlay, image_ecom_quality, image_studio, pi_agent
 from app.services.auth import hash_password
 
 
@@ -128,6 +129,15 @@ def test_complete_campaign_style_lock_and_template_metadata_compile_into_prompt(
     assert "触发短语：社交媒体图、小红书图" in directory
     assert "类目方向：show product in use on skin" in directory
     assert "参考示例摘要：" in directory
+    compact_directory = image_ecom._assistant_template_directory(
+        set(image_ecom._templates()),
+        "美妆",
+        compact=True,
+    )
+    assert "social-media | 社交媒体素材" in compact_directory
+    assert "参考示例摘要" not in compact_directory
+    assert "触发短语" not in compact_directory
+    assert len(compact_directory) < len(directory)
 
 
 def test_ai_planned_prompt_enforces_template_structure_and_numeric_composition():
@@ -210,25 +220,25 @@ def test_reference_template_structures_and_transformation_variant_compile():
     assert {"display", "surface", "decorative"} <= set(
         templates["packaging"]["prompt_template"]
     )
-    assert {"layout", "before_state", "after_state", "divider", "metrics"} <= set(
+    assert {"before_state", "after_state", "divider", "metrics"} <= set(
         templates["before-after"]["prompt_template"]
     )
-    assert "transformation" in templates["before-after"]["variants"]
+    assert "transformation" not in templates["before-after"]["variants"]
 
     payload = _payload("custom")
     payload["slots"] = [{
-        "slot_key": "before-after-transformation",
+        "slot_key": "before-after-reference",
         "section": "detail",
         "title": "使用前后对比",
         "template_id": "before-after",
-        "variant": "transformation",
+        "variant": "simple",
         "size": "3:4",
         "candidate_count": 1,
     }]
     slot = image_ecom.preview_project(payload)["slots"][0]
-    assert "before/after usage transformation visualization" in slot["compiled_prompt"]
-    assert "exact same product identity" in slot["compiled_prompt"]
-    assert "same product or subject in its before-use state" in slot["compiled_prompt"]
+    assert "before/after comparison visualization" in slot["compiled_prompt"]
+    assert "before state:" in slot["compiled_prompt"]
+    assert "after state:" in slot["compiled_prompt"]
     assert "Shop Now" not in slot["compiled_prompt"]
 
     ai_payload = json.loads(json.dumps(payload))
@@ -243,8 +253,8 @@ def test_reference_template_structures_and_transformation_variant_compile():
         "focus": "before and after usage",
     }
     ai_slot = image_ecom.preview_project(ai_payload)["slots"][0]
-    assert "Template structure guardrails" in ai_slot["compiled_prompt"]
-    assert "both panels aligned side-by-side" in ai_slot["compiled_prompt"]
+    assert "Required template structure:" in ai_slot["compiled_prompt"]
+    assert "before/after comparison visualization" in ai_slot["compiled_prompt"]
 
 
 def test_creative_prompt_sanitizer_removes_cta_and_unverified_claims():
@@ -611,6 +621,215 @@ def test_ecom_full_prompt_is_compact_and_inlines_required_exclusions():
     assert all("redesigned" in slot["negative_prompt"] for slot in plan["slots"])
 
 
+def test_prompt_starts_with_shared_style_lock_and_keeps_template_fidelity_cues():
+    plan = image_ecom.preview_project(_minimal_full_payload())
+    first_lines = [slot["compiled_prompt"].splitlines()[0] for slot in plan["slots"]]
+    assert all(line.startswith("Campaign Style Lock:") for line in first_lines)
+    assert len(set(first_lines)) == 1
+    assert max(len(slot["compiled_prompt"]) for slot in plan["slots"]) <= image_ecom.ECOM_PROMPT_TARGET_MAX
+
+    fields = {
+        "type": "E-commerce infographic",
+        "background": "clean studio",
+        "lighting": "soft light",
+        "layout": "two-column information hierarchy",
+        "left_side": "product on the left",
+        "right_side": "three benefit rows on the right",
+        "headline": "Ignored copy placeholder",
+    }
+    rule = image_ecom._template_fidelity_rule(
+        fields,
+        {"headline": "实际标题"},
+        coverage_text="three benefit rows on the right",
+    )
+    assert "E-commerce infographic" in rule
+    assert "layout: two-column information hierarchy" in rule
+    assert "left side: product on the left" in rule
+    assert "background:" not in rule
+    assert "lighting:" not in rule
+    assert "right side:" not in rule
+    assert "Ignored copy placeholder" not in rule
+
+
+def test_final_prompt_sanitizer_removes_style_duplication_and_forbidden_content():
+    cleaned = image_ecom._sanitize_final_prompt(
+        "Campaign Style Lock: fixed white studio system. "
+        "Extreme macro of the folding hinge on a clean light background. "
+        "Add a Shop Now button. Keep the seam sharp and evenly lit."
+    )
+    assert "Campaign Style Lock" not in cleaned
+    assert "Shop Now" not in cleaned
+    assert "folding hinge" in cleaned
+    assert "seam sharp" in cleaned
+
+
+def test_ai_final_prompt_compiles_compactly_with_all_mandatory_rules():
+    payload = _payload("custom")
+    payload["slots"] = [{
+        "slot_key": "detail-07",
+        "section": "detail",
+        "title": "工艺与信任",
+        "template_id": "detail-macro",
+        "variant": "craftsmanship",
+        "size": "3:4",
+        "candidate_count": 1,
+    }]
+    visual_plan = {
+        "origin": "ai",
+        "camera_angle": "macro",
+        "framing": "macro",
+        "subject_ratio_pct": 42,
+        "whitespace_pct": 44,
+        "scene": "clean light studio",
+        "composition": "tight macro on the folding joint",
+        "lighting": "soft raking light from the upper left",
+        "creative_prompt": (
+            "A long exploratory paragraph about studio styling, props, shadows and atmosphere "
+            "that should not be repeated when a final execution prompt is available."
+        ),
+        "final_prompt": (
+            "Extreme close-up of the stroller folding hinge and adjacent fabric seam. "
+            "Show crisp anodized hinge edges, subtle brushed-metal grain and tight woven cloth, "
+            "centered diagonally with shallow depth of field. Soft raking light from the upper left "
+            "reveals construction quality without glare. Keep the background calm and lightly neutral."
+        ),
+    }
+    payload["slots"][0]["visual_plan"] = visual_plan
+    compact = image_ecom.preview_project(payload)["slots"][0]
+
+    legacy_payload = json.loads(json.dumps(payload))
+    legacy_payload["slots"][0]["visual_plan"].pop("final_prompt")
+    legacy = image_ecom.preview_project(legacy_payload)["slots"][0]
+
+    prompt = compact["compiled_prompt"]
+    assert prompt.startswith("Campaign Style Lock:")
+    assert prompt.splitlines()[1].startswith("E-commerce infographic detail-page structure:")
+    assert "Final execution prompt authored for this slot" in prompt
+    assert "crisp anodized hinge edges" in prompt
+    assert "Product Identity Lock" in prompt
+    assert "Platform framing:" in prompt
+    assert "Required exclusions inside the image:" in prompt
+    assert "AI-authored creative prompt for this slot" not in prompt
+    assert "Shop Now" not in prompt
+    assert len(prompt) < len(legacy["compiled_prompt"])
+    assert len(prompt) <= image_ecom.ECOM_FINAL_PROMPT_TARGET_MAX
+    assert compact["visual_plan"]["final_prompt"].startswith("Extreme close-up")
+    assert compact["visual_plan"]["origin"] == "ai"
+
+
+def test_visual_plan_direction_invalidates_stale_final_prompt():
+    original = {
+        "origin": "ai",
+        "scene": "white studio",
+        "lighting": "soft daylight",
+        "final_prompt": "Old final execution prompt.",
+    }
+    updated = image_ecom._apply_visual_plan_direction(
+        original,
+        "make the lighting warmer",
+        {"lighting": "warm sunset key light"},
+    )
+    assert updated["lighting"] == "warm sunset key light"
+    assert updated["director_note"] == "make the lighting warmer"
+    assert "final_prompt" not in updated
+
+    replaced = image_ecom._apply_visual_plan_direction(
+        original,
+        "rewrite the frame",
+        {
+            "lighting": "warm sunset key light",
+            "final_prompt": "New final execution prompt with warm sunset key light.",
+        },
+    )
+    assert replaced["final_prompt"].startswith("New final execution prompt")
+
+
+def test_default_hero_package_satisfies_top_and_low_angle_constraints():
+    plan = image_ecom.preview_project(_payload("hero"))
+    sequence = plan["shot_sequence"]
+    assert "top" in sequence["categories"]
+    assert "low" in sequence["categories"]
+    assert sequence["full_ratio"] <= 0.4
+    assert not any("没有可用的俯视视角" in item for item in sequence["warnings"])
+    assert not any("没有可用的低角度视角" in item for item in sequence["warnings"])
+
+
+def test_custom_package_auto_adds_dynamic_angle_slots_to_meet_shot_constraints():
+    payload = _payload("custom")
+    payload["slots"] = [
+        {
+            "slot_key": f"social-{index}",
+            "section": "marketing",
+            "title": f"社媒图 {index}",
+            "template_id": "social-media",
+            "variant": "",
+            "size": "1:1",
+            "candidate_count": 1,
+        }
+        for index in range(1, 6)
+    ]
+    plan = image_ecom.preview_project(payload)
+    dynamic_slots = [slot for slot in plan["slots"] if slot["template_id"] == "ai-dynamic"]
+    categories = plan["shot_sequence"]["categories"]
+    assert len(plan["slots"]) == 8
+    assert len(dynamic_slots) == 3
+    assert {"top", "low", "macro"}.issubset(set(categories))
+    assert plan["shot_sequence"]["full_ratio"] <= 0.4
+    assert not plan["shot_sequence"]["warnings"]
+    assert {slot["structure_spec"]["allowed_camera_angles"][0] for slot in dynamic_slots} == {
+        "top",
+        "low",
+        "macro",
+    }
+    assert all("Shop Now" not in slot["compiled_prompt"] for slot in dynamic_slots)
+
+
+def test_shot_constraints_reject_generation_when_slot_limit_prevents_coverage():
+    payload = _payload("custom")
+    payload["slots"] = [
+        {
+            "slot_key": f"social-{index}",
+            "section": "marketing",
+            "title": f"社媒图 {index}",
+            "template_id": "social-media",
+            "variant": "",
+            "size": "1:1",
+            "candidate_count": 1,
+        }
+        for index in range(1, image_studio.IMAGE_ECOM_SLOT_MAX + 1)
+    ]
+    with pytest.raises(image_studio.ImageStudioError) as raised:
+        image_ecom.preview_project(payload)
+    assert raised.value.code == "IMAGE_ECOM_SHOT_CONSTRAINT_UNMET"
+
+
+def test_detail_prompts_force_ecommerce_infographic_structure():
+    plan = image_ecom.preview_project(_payload("full"))
+    detail_slots = [slot for slot in plan["slots"] if slot["section"] == "detail"]
+    assert detail_slots
+    for slot in detail_slots:
+        lines = slot["compiled_prompt"].splitlines()
+        assert lines[0].startswith("Campaign Style Lock:")
+        assert lines[1].startswith("E-commerce infographic detail-page structure:")
+        assert "never reduce this screen to a plain product photo" in lines[1]
+    hero_slot = next(slot for slot in plan["slots"] if slot["section"] == "hero")
+    assert "E-commerce infographic detail-page structure" not in hero_slot["compiled_prompt"]
+
+
+def test_detail_overlay_prompts_keep_infographic_zones_text_free():
+    payload = _payload("detail")
+    payload["text_render_mode"] = "overlay"
+    plan = image_ecom.preview_project(payload)
+    for slot in plan["slots"]:
+        prompt = slot["compiled_prompt"]
+        assert "E-commerce infographic detail-page structure" in prompt
+        if slot["render_spec"]:
+            assert "keep the base image completely free of text" in prompt
+        else:
+            assert "do not add unsupplied text" in prompt
+        assert "Strictly no visible text" in prompt
+
+
 def test_ecom_assistant_plan_keeps_visual_plan_and_reference_states():
     payload = _payload("hero")
     payload["references"] = ["ref-product-one", "ref-product-two"]
@@ -845,6 +1064,7 @@ def test_ecom_two_stage_plan_loads_selected_template_before_writing_prompt(monke
                         "creative_direction": "editorial travel story with a calm crescent light pattern",
                         "category_direction": "show folded stroller footprint beside the open frame",
                         "creative_prompt": "A calm editorial overhead travel still life with a compact stroller arranged on warm stone and soft directional daylight.",
+                        "final_prompt": "Overhead editorial flat lay of the exact stroller open on warm stone, diagonal placement, soft daylight and calm negative space.",
                         "reference_indexes": [],
                     },
                 },
@@ -916,11 +1136,1342 @@ def test_ecom_two_stage_plan_loads_selected_template_before_writing_prompt(monke
         assert suggestion["slots"][0]["visual_plan"]["creative_direction"].startswith("editorial travel story")
         assert suggestion["slots"][0]["visual_plan"]["category_direction"].startswith("show folded stroller footprint")
         assert suggestion["slots"][0]["visual_plan"]["creative_prompt"].startswith("A calm editorial")
+        assert suggestion["slots"][0]["visual_plan"]["final_prompt"].startswith("Overhead editorial flat lay")
         assert suggestion["slots"][1]["copy"]["headline"] == "折叠后更省空间"
         assert suggestion["slots"][0]["purpose"] == "俯拍展示整套出行装备"
     finally:
         _clear_ecom_settings()
         image_studio.delete_channel(channel["id"])
+
+
+def test_ecom_project_conversation_persists_with_project(monkeypatch):
+    _clear_ecom_settings()
+    user = create_user("ecom_chat_history_owner", hash_password("{{SECRET_6p3k9v7m}}"), status="approved")
+    other = create_user("ecom_chat_history_other", hash_password("{{SECRET_2f8q5w1n}}"), status="approved")
+    channel = image_studio.save_channel({
+        "name": "电商对话持久化测试",
+        "provider": "fake",
+        "model": "ecom-model",
+        "priority": 1,
+    })
+    monkeypatch.setattr(image_studio, "_spawn", lambda _job_id: None)
+    project_id = ""
+    try:
+        payload = {
+            **_payload("hero"),
+            "chat_history": [
+                {"role": "user", "content": "先生成第二张"},
+                {
+                    "role": "assistant",
+                    "content": "自动检查通过。",
+                    "reviewKey": "project:hero-02:job-one",
+                },
+            ],
+        }
+        project = image_ecom.create_project(user["id"], payload, "ecom-chat-history")
+        project_id = project["id"]
+        history = project["params"]["chat_history"]
+        assert history[0]["content"] == "先生成第二张"
+        assert history[1]["reviewKey"] == "project:hero-02:job-one"
+        listed = next(item for item in image_ecom.list_projects(user["id"]) if item["id"] == project_id)
+        assert "chat_history" not in listed["params"]
+
+        updated = image_ecom.save_project_conversation(
+            project_id,
+            user["id"],
+            [
+                *history,
+                {"role": "user", "content": "把第二张改成暖色"},
+                {"role": "assistant", "content": "已更新第二张。"},
+            ],
+        )
+        assert len(updated["params"]["chat_history"]) == 4
+        assert updated["params"]["chat_history"][-1]["content"] == "已更新第二张。"
+        with pytest.raises(image_studio.ImageStudioError):
+            image_ecom.save_project_conversation(project_id, other["id"], history)
+    finally:
+        if project_id:
+            detail = image_ecom.get_project(project_id, user["id"])
+            if detail:
+                for slot in detail["slots"]:
+                    if slot.get("job_id"):
+                        image_studio.delete_job(slot["job_id"], user["id"])
+            image_ecom.delete_project(project_id, user["id"])
+        image_studio.delete_channel(channel["id"])
+
+
+def test_ecom_assist_task_reports_progress_updates(monkeypatch):
+    user = create_user("ecom_progress_owner", hash_password("{{SECRET_4n7x2c9k}}"), status="approved")
+    task_id = uuid.uuid4().hex
+    with SessionLocal.begin() as session:
+        session.add(ImageEcomAssistTask(
+            id=task_id,
+            owner_id=user["id"],
+            action="chat",
+            status="queued",
+            payload_json="{}",
+            result_json="",
+        ))
+    observed_labels: list[str] = []
+
+    def fake_assist(_owner_id, _payload, *, progress=None, cancel_check=None):
+        assert progress is not None
+        progress("chat", "更新套图方案", {"tool": "assistant_chat", "slot_count": 2})
+        with SessionLocal() as session:
+            row = session.get(ImageEcomAssistTask, task_id)
+            stored = json.loads(row.payload_json)
+            observed_labels.append(stored["_progress"]["label"])
+            assert stored["_progress"]["detail"]["tool"] == "assistant_chat"
+            assert stored["_events"][-1]["detail"]["slot_count"] == 2
+        progress("reply", "正在回复", {"delta": "已经 "})
+        progress("reply", "正在回复", {"delta": "完成"})
+        return {"mode": "chat", "reply": "已完成", "slots": [], "product": {}, "style_lock": {}}
+
+    monkeypatch.setattr(image_ecom, "assist_project", fake_assist)
+    image_ecom._run_assist_task(task_id, user["id"], {})
+    task = image_ecom.get_assist_task(user["id"], task_id)
+    assert observed_labels == ["更新套图方案"]
+    assert task["status"] == "succeeded"
+    assert task["progress"]["stage"] == "done"
+    assert task["progress"]["label"] == "完成"
+    assert task["stream_text"] == "已经 完成"
+    assert any(
+        event["label"] == "更新套图方案"
+        and event["detail"].get("tool") == "assistant_chat"
+        for event in task["events"]
+    )
+    assert task["result"]["reply"] == "已完成"
+
+
+def test_ecom_chat_revises_current_plan_with_conversation_context(monkeypatch):
+    _clear_ecom_settings()
+    user = create_user("ecom_chat_owner", hash_password("{{SECRET_8kq2m4zn}}"), status="approved")
+    channel = image_studio.save_channel({
+        "name": "套图对话测试",
+        "provider": "openai-compatible",
+        "protocol": "openai",
+        "base_url": "https://chat.example.test/v1",
+        "auth_mode": "none",
+        "model": "chat-model",
+        "priority": 2,
+    })
+    current = image_ecom.preview_project(_payload("hero"))
+    payload = {
+        **_payload("hero"),
+        "title": current["title"],
+        "product": current["product"],
+        "style_lock": current["style_lock"],
+        "conversion_driver": current["conversion_driver"],
+        "slots": current["slots"],
+        "mode": "chat",
+        "message": "把第一张主图改成暖色日光，标题改成暖阳出发",
+        "result_context": {
+            "slot_key": current["slots"][1]["slot_key"],
+            "title": current["slots"][1]["title"],
+            "status": "succeeded",
+            "asset_ids": ["asset-result-one"],
+            "quality": {"status": "warning", "score": 78, "summary": "背景略暗", "issues": []},
+        },
+        "conversation": [
+            {"role": "user", "content": "最早上下文标记"},
+            {"role": "user", "content": "先保持主图套图"},
+            {"role": "assistant", "content": "已保留主图套图。"},
+            *[
+                {"role": "user" if index % 2 == 0 else "assistant", "content": f"历史消息 {index}"}
+                for index in range(20)
+            ],
+        ],
+    }
+    slots = json.loads(json.dumps(current["slots"], ensure_ascii=False))
+    slots[0]["title"] = "暖色白底主图"
+    slots[0]["copy"] = {"headline": "暖阳出发"}
+    slots[0]["visual_plan"] = {
+        **slots[0].get("visual_plan", {}),
+        "lighting": "warm golden window light",
+        "final_prompt": "Warm golden window light on the exact product with soft neutral shadows.",
+    }
+    pi_calls: list[dict] = []
+    vision_calls: list[list[dict]] = []
+
+    def fake_vision_chat(_channel, _settings, messages, **_kwargs):
+        vision_calls.append(messages)
+        return "参考图视觉分析：黑色推车，背景略暗。"
+
+    def fake_pi(_owner_id, pi_payload, _settings, _channel, **kwargs):
+        pi_calls.append({"payload": pi_payload, **kwargs})
+        return {
+            "reply": "已把第一张主图改成暖色日光，并更新标题。",
+            "plan": {
+                "title": "黑色婴儿推车 · 暖阳版",
+                "package_key": "hero",
+                "product": {"headline": "暖阳出发"},
+                "style_lock": {"color_temperature": "warm golden daylight"},
+                "conversion_driver": "emotion",
+                "reference_states": current.get("reference_states") or [],
+                "slots": slots,
+                "reason": "根据用户对话调整第一张主图",
+            },
+            "artifacts": [],
+            "trace": [{
+                "id": "submit-1",
+                "name": "submit_result",
+                "status": "done",
+                "detail": "套图方案已更新",
+            }],
+            "usage": {"total_tokens": 88},
+        }
+
+    monkeypatch.setattr(image_ecom, "_assistant_chat", fake_vision_chat)
+    monkeypatch.setattr(image_ecom.pi_agent, "available", lambda: True)
+    monkeypatch.setattr(image_ecom.pi_agent, "run_agent", fake_pi)
+    monkeypatch.setattr(
+        image_ecom,
+        "_vision_generated_asset_urls",
+        lambda _owner_id, asset_ids: ["data:image/jpeg;base64,AAAA"] if asset_ids == ["asset-result-one"] else [],
+    )
+    try:
+        image_ecom.save_admin_settings({
+            "default_package_key": "hero",
+            "analysis_channel_id": channel["id"],
+            "analysis_model": "chat-model",
+        })
+        result = image_ecom.assist_project(user["id"], payload)
+        assert result["mode"] == "chat"
+        assert result["title"] == "黑色婴儿推车 · 暖阳版"
+        assert result["reply"].startswith("已把第一张主图")
+        assert result["conversion_driver"] == "emotion"
+        assert result["product"]["headline"] == "暖阳出发"
+        assert result["style_lock"]["color_temperature"] == "warm golden daylight"
+        assert result["slots"][0]["title"] == "暖色白底主图"
+        assert result["slots"][0]["copy"]["headline"] == "暖阳出发"
+        assert result["slots"][0]["visual_plan"]["lighting"] == "warm golden window light"
+        assert result["slots"][0]["visual_plan"]["final_prompt"].startswith("Warm golden window light")
+        assert result["slots"][1]["slot_key"] == current["slots"][1]["slot_key"]
+        assert result["generate_slot_key"] == ""
+        assert result["product"]["cta"] == ""
+        assert "Shop Now" not in json.dumps(result["slots"], ensure_ascii=False)
+        presentation = result["presentation"]
+        assert presentation["visual_brief"]["product_name"] == current["product"]["name"]
+        assert presentation["conversion_driver"] == "emotion"
+        assert len(presentation["plan"]) == len(current["slots"])
+        assert presentation["plan"][0]["template_name"]
+        assert presentation["plan"][0]["prompt"].startswith("Warm golden window light")
+        pi_payload = pi_calls[0]["payload"]
+        assert pi_payload["message"] == "把第一张主图改成暖色日光，标题改成暖阳出发"
+        assert "先保持主图套图" in json.dumps(pi_payload["conversation"], ensure_ascii=False)
+        assert "最早上下文标记" in json.dumps(pi_payload["conversation"], ensure_ascii=False)
+        runtime_context = pi_calls[0]["runtime_context"]
+        assert "可用模板目录" in runtime_context
+        assert "最近一次生成结果" in runtime_context
+        assert "参考图视觉分析：黑色推车，背景略暗" in runtime_context
+        assert "data:image/jpeg;base64,AAAA" in json.dumps(vision_calls, ensure_ascii=False)
+    finally:
+        _clear_ecom_settings()
+        image_studio.delete_channel(channel["id"])
+
+
+def test_ecom_assist_chat_allows_greeting_without_product_or_slots(monkeypatch):
+    _clear_ecom_settings()
+    user = create_user("ecom_chat_greeting_owner", hash_password("{{SECRET_7n3p9r5w}}"), status="approved")
+    channel = image_studio.save_channel({
+        "name": "自由对话测试",
+        "provider": "openai-compatible",
+        "protocol": "openai",
+        "base_url": "https://chat.example.test/v1",
+        "auth_mode": "none",
+        "model": "chat-model",
+        "priority": 2,
+    })
+
+    monkeypatch.setattr(image_ecom.pi_agent, "available", lambda: True)
+    monkeypatch.setattr(
+        image_ecom.pi_agent,
+        "run_agent",
+        lambda *_args, **_kwargs: {
+            "reply": "你好，可以告诉我商品和想生成的画面。",
+            "plan": {},
+            "artifacts": [],
+            "trace": [],
+            "usage": {},
+        },
+    )
+    try:
+        image_ecom.save_admin_settings({
+            "default_package_key": "hero",
+            "analysis_channel_id": channel["id"],
+            "analysis_model": "chat-model",
+        })
+        result = image_ecom.assist_project(user["id"], {
+            "mode": "chat",
+            "message": "你好",
+            "slots": [],
+            "product": {},
+            "conversation": [],
+        })
+        assert result["reply"] == "你好，可以告诉我商品和想生成的画面。"
+        assert result["slots"] == []
+        assert result["trace"] == []
+    finally:
+        _clear_ecom_settings()
+        image_studio.delete_channel(channel["id"])
+
+
+def test_ecom_chat_history_keeps_tool_trace_messages():
+    history = image_ecom._normalize_chat_history([
+        {
+            "role": "tool",
+            "content": "",
+            "toolName": "generate_image",
+            "toolStatus": "done",
+            "toolDetail": "图片任务 job-1 · succeeded",
+            "toolCallId": "call-1",
+            "durationMs": 1250,
+        },
+        {"role": "system", "content": "网络暂时不可用"},
+        {"role": "assistant", "content": "已处理。"},
+    ])
+
+    assert history[0]["role"] == "tool"
+    assert history[0]["toolName"] == "generate_image"
+    assert history[0]["toolDetail"].endswith("succeeded")
+    assert history[0]["durationMs"] == 1250
+    assert history[1] == {"role": "system", "content": "网络暂时不可用"}
+    assert history[2]["content"] == "已处理。"
+
+
+def test_ecom_chat_rolls_old_messages_into_persisted_summary(monkeypatch):
+    _clear_ecom_settings()
+    user = create_user("ecom_chat_summary_owner", hash_password("{{SECRET_6v2m8q4x}}"), status="approved")
+    channel = image_studio.save_channel({
+        "name": "对话摘要测试",
+        "provider": "openai-compatible",
+        "protocol": "openai",
+        "base_url": "https://chat.example.test/v1",
+        "auth_mode": "none",
+        "model": "chat-model",
+        "priority": 2,
+    })
+    current = image_ecom.preview_project(_payload("hero"))
+    conversation = [
+        {"role": "user", "content": f"较早要求 {index}"}
+        if index % 2 == 0
+        else {"role": "assistant", "content": f"较早答复 {index}"}
+        for index in range(60)
+    ]
+    conversation[0]["content"] = "较早要求 必须保持纯白背景"
+    payload = {
+        **_payload("hero"),
+        "title": current["title"],
+        "product": current["product"],
+        "style_lock": current["style_lock"],
+        "conversion_driver": current["conversion_driver"],
+        "slots": current["slots"],
+        "mode": "chat",
+        "message": "现在继续讨论构图",
+        "conversation": conversation,
+    }
+    calls: list[list[dict]] = []
+    pi_calls: list[dict] = []
+
+    def fake_chat(_channel, _settings, messages, **_kwargs):
+        calls.append(json.loads(json.dumps(messages, ensure_ascii=False)))
+        if str(messages[0].get("content") or "").startswith("你负责压缩"):
+            return "用户要求保持纯白背景，已讨论主图构图。"
+        raise AssertionError("Pi Agent 接管后不应再调用结构化 Python 对话")
+
+    def fake_pi(_owner_id, _payload, _settings, _channel, **kwargs):
+        pi_calls.append(kwargs)
+        return {
+            "reply": "可以继续优化主体位置。",
+            "plan": {},
+            "artifacts": [],
+            "trace": [],
+            "usage": {},
+        }
+
+    monkeypatch.setattr(image_ecom, "_assistant_chat", fake_chat)
+    monkeypatch.setattr(image_ecom.pi_agent, "available", lambda: True)
+    monkeypatch.setattr(image_ecom.pi_agent, "run_agent", fake_pi)
+    try:
+        image_ecom.save_admin_settings({
+            "default_package_key": "hero",
+            "analysis_channel_id": channel["id"],
+            "analysis_model": "chat-model",
+        })
+        result = image_ecom.assist_project(user["id"], payload)
+        assert result["reply"] == "可以继续优化主体位置。"
+        summary_state = image_ecom._load_chat_summary_state(user["id"], "")
+        assert "纯白背景" in summary_state["summary"]
+        assert summary_state["count"] == 20
+        summary_call = calls[0]
+        assert "必须保持纯白背景" in json.dumps(summary_call, ensure_ascii=False)
+        runtime_context = pi_calls[0]["runtime_context"]
+        assert "较早对话摘要：用户要求保持纯白背景" in runtime_context
+        assert len(pi_calls[0]["conversation"]) == image_ecom.ECOM_CHAT_ACTIVE_WINDOW
+        assert "较早要求 必须保持纯白背景" not in json.dumps(
+            pi_calls[0]["conversation"],
+            ensure_ascii=False,
+        )
+        image_ecom.save_chat_draft(user["id"], [])
+        assert image_ecom._load_chat_summary_state(user["id"], "")["summary"] == ""
+    finally:
+        image_ecom.save_chat_draft(user["id"], [])
+        _clear_ecom_settings()
+        image_studio.delete_channel(channel["id"])
+
+
+def test_ecom_assistant_stream_parses_text_and_partial_tool_calls():
+    class FakeResponse:
+        def __iter__(self):
+            yield b'data: {"choices":[{"delta":{"content":"Hello "}}]}\n'
+            yield b'data: {"choices":[{"delta":{"content":"world"}}]}\n'
+            yield (
+                b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1",'
+                b'"type":"function","function":{"name":"get_","arguments":"{\\"template_"}}]}}]}\n'
+            )
+            yield (
+                b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,'
+                b'"function":{"name":"template","arguments":"id\\":\\"hero-image\\"}"}}]}}]}\n'
+            )
+            yield b'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15}}\n'
+            yield b"data: [DONE]\n"
+
+    deltas: list[str] = []
+    usage: dict = {}
+    message = image_ecom._read_assistant_stream(
+        FakeResponse(),
+        64 * 1024,
+        time.monotonic() + 5,
+        deltas.append,
+        None,
+        usage,
+    )
+    assert "".join(deltas) == "Hello world"
+    assert message["content"] == "Hello world"
+    assert message["tool_calls"][0]["id"] == "call_1"
+    assert message["tool_calls"][0]["function"]["name"] == "get_template"
+    assert json.loads(message["tool_calls"][0]["function"]["arguments"]) == {
+        "template_id": "hero-image",
+    }
+    assert usage["total_tokens"] == 15
+
+
+def test_ecom_chat_agent_generate_image_returns_real_job_result(monkeypatch):
+    created_payloads: list[dict] = []
+    progress_events: list[tuple[str, str, dict]] = []
+    qa_calls: list[dict] = []
+
+    def fake_create_job(_owner_id, payload, **_kwargs):
+        created_payloads.append(payload)
+        return {"id": "agent-image-job", "status": "queued", "assets": []}
+
+    monkeypatch.setattr(image_studio, "create_job", fake_create_job)
+    monkeypatch.setattr(
+        image_ecom,
+        "_wait_for_agent_image_job",
+        lambda _owner_id, job_id, **_kwargs: {
+            "id": job_id,
+            "status": "succeeded",
+            "assets": [{"id": "asset-one", "url": "/api/image/assets/asset-one/file"}],
+        },
+    )
+    monkeypatch.setattr(
+        image_ecom_quality,
+        "evaluate_standalone_job",
+        lambda job_id, **kwargs: qa_calls.append({"job_id": job_id, **kwargs}) or {
+            "status": "failed",
+            "score": 45,
+            "summary": "模板结构不符",
+            "issues": [{
+                "code": "TEMPLATE_STRUCTURE_MISMATCH",
+                "severity": "error",
+                "message": "缺少模板要求的信息结构",
+            }],
+        },
+    )
+    context = {
+        "payload": {
+            "model": "gpt-image-2",
+            "references": ["reference-one"],
+        },
+        "artifacts": [],
+    }
+    result = image_ecom._execute_ecom_agent_tool(
+        7,
+        "generate_image",
+        json.dumps({
+            "prompt": "A precise commercial product photograph on a pure white background.",
+            "size": "1:1",
+            "quality": "high",
+            "format": "webp",
+            "count": 1,
+        }),
+        context,
+        progress=lambda stage, label, detail: progress_events.append((stage, label, detail)),
+    )
+
+    assert result["ok"] is True
+    assert result["job_id"] == "agent-image-job"
+    assert result["assets"][0]["id"] == "asset-one"
+    assert created_payloads[0]["count"] == 1
+    assert created_payloads[0]["references"] == ["reference-one"]
+    assert created_payloads[0]["output_format"] == "webp"
+    assert context["artifacts"][0]["kind"] == "standalone"
+    assert context["artifacts"][0]["job_id"] == "agent-image-job"
+    compiled_prompt = context["artifacts"][0]["prompt"]
+    assert compiled_prompt.startswith("Campaign Style Lock: ")
+    assert "A precise commercial product photograph on a pure white background." in compiled_prompt
+    assert "no CTA" not in compiled_prompt.lower()
+    assert "CTA button" in (context["artifacts"][0]["negative_prompt"] or "")
+    assert result["needs_retry"] is True
+    assert result["qa"]["status"] == "failed"
+    assert qa_calls[0]["job_id"] == "agent-image-job"
+    assert context["artifacts"][0]["size"] == "1:1"
+    file_output = [item for item in progress_events if item[0] == "file_output"]
+    assert file_output
+    assert file_output[0][2]["artifact"]["job_id"] == "agent-image-job"
+
+
+def test_ecom_chat_agent_generate_image_async_submit_and_status(monkeypatch):
+    created_payloads: list[dict] = []
+    canceled_jobs: list[str] = []
+
+    def fake_create_job(_owner_id, payload, **_kwargs):
+        created_payloads.append(payload)
+        return {"id": "agent-async-job", "status": "queued", "assets": []}
+
+    monkeypatch.setattr(image_studio, "create_job", fake_create_job)
+    monkeypatch.setattr(
+        image_studio,
+        "get_job",
+        lambda _job_id, _owner_id: {
+            "id": "agent-async-job",
+            "status": "succeeded",
+            "assets": [{"id": "async-asset", "url": "/api/image/assets/async-asset/file"}],
+        },
+    )
+    monkeypatch.setattr(
+        image_ecom_quality,
+        "evaluate_standalone_job",
+        lambda _job_id, **_kwargs: {
+            "status": "passed",
+            "score": 91,
+            "summary": "通过",
+            "issues": [],
+        },
+    )
+    monkeypatch.setattr(
+        image_studio,
+        "cancel_job",
+        lambda job_id, _owner_id: canceled_jobs.append(job_id),
+    )
+    context = {
+        "payload": {
+            "model": "gpt-image-2",
+            "references": [],
+            "product_name": "黑色婴儿推车",
+            "_assist_task_id": "agent-task-async",
+        },
+        "enabled_template_ids": ["hero-image"],
+        "artifacts": [],
+    }
+    submitted = image_ecom._execute_ecom_agent_tool(
+        8,
+        "generate_image",
+        json.dumps({
+            "prompt": "Clean commercial packshot on a white studio sweep.",
+            "template_id": "hero-image",
+            "size": "1:1",
+            "format": "webp",
+            "async": True,
+        }),
+        context,
+    )
+    assert submitted["ok"] is True
+    assert submitted["pending"] is True
+    assert submitted["job_id"] == "agent-async-job"
+    assert created_payloads[0]["count"] == 1
+    image_ecom._cancel_agent_generations_for_task(8, "agent-task-async")
+    assert canceled_jobs == ["agent-async-job"]
+
+    result = image_ecom.execute_pi_tool({
+        "owner_id": 8,
+        "tool_name": "generation_status",
+        "arguments": {
+            "kind": "standalone",
+            "job_id": "agent-async-job",
+        },
+        "context": context,
+    })
+    assert result["ok"] is True
+    assert result["pending"] is False
+    assert result["artifact"]["job_id"] == "agent-async-job"
+    assert result["artifact"]["assets"][0]["id"] == "async-asset"
+    assert result["qa"]["status"] == "passed"
+
+
+def test_ecom_chat_agent_generate_slot_async_submit_and_status(monkeypatch):
+    submitted_project = {
+        "id": "project-slot-async",
+        "slots": [{
+            "slot_key": "main-01",
+            "job_id": "slot-async-job",
+            "status": "running",
+            "assets": [],
+        }],
+    }
+    completed_project = {
+        "id": "project-slot-async",
+        "slots": [{
+            "slot_key": "main-01",
+            "job_id": "slot-async-job",
+            "status": "completed",
+            "assets": [{"id": "slot-async-asset", "url": "/api/image/assets/slot-async-asset/file"}],
+            "title": "白底主图",
+            "template_id": "hero-image",
+            "template_name": "白底主图",
+            "compiled_prompt": "Clean white packshot.",
+        }],
+    }
+    monkeypatch.setattr(image_ecom, "generate_chat_slot", lambda *_args, **_kwargs: submitted_project)
+    monkeypatch.setattr(image_ecom, "get_project", lambda *_args, **_kwargs: completed_project)
+    context = {
+        "payload": {"platform": "Temu", "references": []},
+        "current_slots": [{"slot_key": "main-01", "template_id": "hero-image"}],
+        "project_id": "",
+        "message": "生成第一张",
+        "artifacts": [],
+    }
+    submitted = image_ecom._execute_ecom_agent_tool(
+        8,
+        "generate_slot",
+        json.dumps({
+            "slot_key": "main-01",
+            "async": True,
+        }),
+        context,
+    )
+    assert submitted["ok"] is True
+    assert submitted["pending"] is True
+    assert submitted["job_id"] == "slot-async-job"
+
+    result = image_ecom.execute_pi_tool({
+        "owner_id": 8,
+        "tool_name": "generation_status",
+        "arguments": {
+            "kind": "slot",
+            "project_id": "project-slot-async",
+            "slot_key": "main-01",
+            "job_id": "slot-async-job",
+        },
+        "context": context,
+    })
+    assert result["ok"] is True
+    assert result["pending"] is False
+    assert result["artifact"]["job_id"] == "slot-async-job"
+    assert result["artifact"]["assets"][0]["id"] == "slot-async-asset"
+
+
+def test_ecom_chat_vision_rejection_falls_back_to_text(monkeypatch):
+    _clear_ecom_settings()
+    user = create_user("pi_vision_fallback", hash_password("{{SECRET_2m8q4x6v}}"), status="approved")
+    channel = image_studio.save_channel({
+        "name": "Pi 视觉降级测试",
+        "provider": "openai-compatible",
+        "protocol": "openai",
+        "base_url": "https://pi-chat.example.test/v1",
+        "auth_mode": "none",
+        "model": "chat-model",
+        "priority": 2,
+    })
+    pi_calls: list[dict] = []
+    progress_events: list[tuple[str, str, dict]] = []
+
+    def fake_chat(_channel, _settings, messages, **_kwargs):
+        assert isinstance(messages[-1]["content"], list)
+        raise image_studio.ImageStudioError(
+            "vision unsupported",
+            "IMAGE_ECOM_AI_VISION_UNSUPPORTED",
+        )
+
+    def fake_pi(_owner_id, _payload, _settings, _channel, **kwargs):
+        pi_calls.append(kwargs)
+        return {
+            "reply": "按文字继续",
+            "plan": {},
+            "artifacts": [],
+            "trace": [],
+            "usage": {},
+        }
+
+    monkeypatch.setattr(image_ecom, "_assistant_chat", fake_chat)
+    monkeypatch.setattr(image_ecom, "_vision_image_urls", lambda *_args: ["data:image/png;base64,AA=="])
+    monkeypatch.setattr(image_ecom.pi_agent, "available", lambda: True)
+    monkeypatch.setattr(image_ecom.pi_agent, "run_agent", fake_pi)
+    try:
+        image_ecom.save_admin_settings({
+            "default_package_key": "hero",
+            "analysis_channel_id": channel["id"],
+            "analysis_model": "chat-model",
+        })
+        result = image_ecom.assist_project(
+            user["id"],
+            {
+                "mode": "chat",
+                "message": "分析这张商品图",
+                "references": ["ref-one"],
+                "slots": [],
+                "product": {},
+            },
+            progress=lambda stage, label, detail: progress_events.append((stage, label, detail)),
+        )
+        assert result["reply"] == "按文字继续"
+        assert result["trace"][0]["name"] == "vision_analyze"
+        assert result["trace"][0]["status"] == "error"
+        assert "参考图与生成结果视觉分析：当前没有可用的图片视觉分析" in pi_calls[0]["runtime_context"]
+    finally:
+        _clear_ecom_settings()
+        image_studio.delete_channel(channel["id"])
+
+
+def test_ecom_chat_vision_analysis_uses_vision_model_and_records_usage(monkeypatch):
+    captured: list[dict] = []
+    usage: dict = {}
+
+    def fake_chat(_channel, _settings, messages, **kwargs):
+        captured.append({"messages": messages, **kwargs})
+        return "黑色推车，哑光金属车架，白色背景，正面棚拍。"
+
+    monkeypatch.setattr(image_ecom, "_assistant_chat", fake_chat)
+    monkeypatch.setattr(
+        image_ecom,
+        "_vision_image_urls",
+        lambda _owner_id, _references: ["data:image/jpeg;base64,AAAA"],
+    )
+    analysis, trace = image_ecom._vision_analyze_chat_inputs(
+        1,
+        ["ref-one"],
+        [],
+        {"provider": "openai-compatible"},
+        {"analysis_model": "chat-model", "vision_model": "vision-model"},
+        usage_sink=usage,
+    )
+    assert "黑色推车" in analysis
+    assert trace["name"] == "vision_analyze"
+    assert trace["status"] == "done"
+    assert captured[0]["model_override"] == "vision-model"
+    assert captured[0]["messages"][-1]["content"][1]["type"] == "image_url"
+
+
+def test_ecom_chat_agent_selects_reference_image_key(monkeypatch):
+    created: list[dict] = []
+    monkeypatch.setattr(
+        image_studio,
+        "create_job",
+        lambda _owner_id, payload, **_kwargs: (
+            created.append(payload) or {"id": "job-key", "status": "queued", "assets": []}
+        ),
+    )
+    monkeypatch.setattr(
+        image_ecom,
+        "_wait_for_agent_image_job",
+        lambda _owner_id, job_id, **_kwargs: {
+            "id": job_id,
+            "status": "succeeded",
+            "assets": [{"id": "asset-key"}],
+        },
+    )
+    context = {
+        "payload": {"references": ["ref-one", "ref-two"]},
+        "artifacts": [],
+    }
+    result = image_ecom._execute_ecom_agent_tool(
+        1,
+        "generate_image",
+        json.dumps({
+            "prompt": "A precise commercial product photograph on a pure white background.",
+            "image_key": "ref-two",
+        }),
+        context,
+    )
+    assert result["ok"] is True
+    assert created[0]["references"] == ["ref-two"]
+
+
+def test_ecom_chat_wait_progress_reports_running_image_job(monkeypatch):
+    states = iter([
+        {"id": "job-wait", "status": "running", "assets": []},
+        {"id": "job-wait", "status": "succeeded", "assets": [{"id": "asset-wait"}]},
+    ])
+    monkeypatch.setattr(image_studio, "get_job", lambda *_args: next(states))
+    monkeypatch.setattr(image_ecom.time, "sleep", lambda _seconds: None)
+    events: list[tuple[str, str, dict]] = []
+    result = image_ecom._wait_for_agent_image_job(
+        1,
+        "job-wait",
+        progress=lambda stage, label, detail: events.append((stage, label, detail)),
+    )
+    assert result is not None and result["status"] == "succeeded"
+    assert any(
+        stage == "tool" and detail.get("tool") == "generate_image"
+        for stage, _label, detail in events
+    )
+
+
+def test_ecom_assistant_usage_accumulates_across_turns():
+    usage: dict = {}
+    image_ecom._merge_assistant_usage(usage, {
+        "prompt_tokens": 120,
+        "completion_tokens": 30,
+        "total_tokens": 150,
+    })
+    image_ecom._merge_assistant_usage(usage, {
+        "prompt_tokens": 80,
+        "completion_tokens": 20,
+        "total_tokens": 100,
+        "cost_usd": 0.0012,
+    })
+    assert usage == {
+        "prompt_tokens": 200,
+        "completion_tokens": 50,
+        "total_tokens": 250,
+        "cost_usd": 0.0012,
+    }
+
+
+def test_ecom_assist_task_cancel_stops_worker_and_preserves_cancelled_state(monkeypatch):
+    user = create_user(
+        "ecom_assist_cancel",
+        hash_password("{{SECRET_2k8m4x6v}}"),
+        status="approved",
+    )
+    started = threading.Event()
+
+    def fake_assist(_owner_id, _payload, *, progress=None, cancel_check=None):
+        started.set()
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if cancel_check and cancel_check():
+                raise image_studio.ImageStudioError(
+                    "已停止生成。",
+                    "IMAGE_ECOM_AI_CANCELLED",
+                )
+            time.sleep(0.01)
+        raise AssertionError("cancel event was not delivered")
+
+    monkeypatch.setattr(image_ecom, "assist_project", fake_assist)
+    task = image_ecom.create_assist_task(
+        user["id"],
+        {"mode": "chat", "message": "生成一张图"},
+    )
+    assert started.wait(2)
+    cancelled = image_ecom.cancel_assist_task(user["id"], task["id"])
+    assert cancelled is not None
+    assert cancelled["status"] == "cancelled"
+    assert cancelled["error_code"] == "IMAGE_ECOM_AI_CANCELLED"
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        with image_ecom._ASSIST_TASK_STREAM_LOCK:
+            if task["id"] not in image_ecom._ASSIST_TASK_CANCEL_EVENTS:
+                break
+        time.sleep(0.01)
+    current = image_ecom.get_assist_task(user["id"], task["id"])
+    assert current is not None
+    assert current["status"] == "cancelled"
+    assert current["error_message"] == "已停止生成。"
+
+
+def test_ecom_chat_agent_generate_slot_applies_direct_prompt(monkeypatch):
+    captured: dict = {}
+
+    def fake_generate(_owner_id, payload, slot_key, **kwargs):
+        captured.update({"payload": payload, "slot_key": slot_key, **kwargs})
+        return {"id": "project-agent", "slots": []}
+
+    monkeypatch.setattr(image_ecom, "generate_chat_slot", fake_generate)
+    monkeypatch.setattr(
+        image_ecom,
+        "_wait_for_agent_project_slot",
+        lambda _owner_id, project_id, slot_key, **_kwargs: (
+            {"id": project_id},
+            {
+                "slot_key": slot_key,
+                "job_id": "slot-job-one",
+                "status": "completed",
+                "assets": [{"id": "slot-asset"}],
+                "title": "主图",
+                "template_id": "hero-image",
+                "template_name": "白底主图",
+                "variant": "clean-studio",
+                "size": "1:1",
+                "compiled_prompt": "Compiled warm product photograph.",
+                "negative_prompt": "blurry, text",
+            },
+        ),
+    )
+    context = {
+        "payload": {"platform": "Temu", "references": []},
+        "current_slots": [{
+            "slot_key": "main-01",
+            "title": "主图",
+            "visual_plan": {"prompt_mode": "compiled"},
+        }],
+        "project_id": "",
+        "message": "把主图改成暖光后重新生成",
+        "artifacts": [],
+    }
+    result = image_ecom._execute_ecom_agent_tool(
+        9,
+        "generate_slot",
+        json.dumps({
+            "slot_key": "main-01",
+            "prompt": "Warm commercial studio photograph of the exact supplied product.",
+        }),
+        context,
+    )
+
+    assert result["ok"] is True
+    assert result["project_id"] == "project-agent"
+    assert result["assets"] == [{"id": "slot-asset"}]
+    assert captured["project_id"] == ""
+    assert captured["instruction"] == "把主图改成暖光后重新生成"
+    updated_slot = captured["payload"]["slots"][0]
+    assert updated_slot["visual_plan"]["prompt_mode"] == "direct"
+    assert updated_slot["visual_plan"]["final_prompt"].startswith("Warm commercial")
+    assert context["artifacts"][0]["kind"] == "slot"
+    assert context["artifacts"][0]["job_id"] == "slot-job-one"
+    assert context["artifacts"][0]["prompt"] == "Compiled warm product photograph."
+    assert context["artifacts"][0]["negative_prompt"] == "blurry, text"
+
+
+def test_ecom_chat_generation_creates_project_and_reuses_updated_plan(monkeypatch):
+    _clear_ecom_settings()
+    user = create_user("ecom_chat_generate_owner", hash_password("{{SECRET_9m4p7x2q}}"), status="approved")
+    channel = image_studio.save_channel({
+        "name": "套图对话生成测试",
+        "provider": "fake",
+        "model": "ecom-model",
+        "priority": 1,
+    })
+    monkeypatch.setattr(image_studio, "_spawn", lambda _job_id: None)
+    project_id = ""
+    try:
+        base_payload = _payload("hero")
+        planned = image_ecom.preview_project(base_payload)
+        target_key = planned["slots"][1]["slot_key"]
+        assert image_ecom._chat_generate_slot_key("生成第二张", planned["slots"]) == target_key
+        assert image_ecom._chat_generate_slot_key(
+            "生成下一张",
+            planned["slots"],
+            {"slots": [{"slot_key": planned["slots"][0]["slot_key"], "has_assets": True}]},
+        ) == target_key
+        project = image_ecom.generate_chat_slot(
+            user["id"],
+            base_payload,
+            target_key,
+            instruction="生成第二张",
+        )
+        project_id = project["id"]
+        assert project["batch_id"] is None
+        assert project["slot_total"] == len(planned["slots"])
+        assert project["status"] == "running"
+        generated_slots = [slot for slot in project["slots"] if slot["job_id"]]
+        assert [slot["slot_key"] for slot in generated_slots] == [target_key]
+        target = generated_slots[0]
+        assert target["status"] == "queued"
+
+        image_studio._run_job(target["job_id"])
+        detail = image_ecom.get_project(project_id, user["id"])
+        assert detail["status"] == "partial"
+        assert detail["slot_completed"] == 1
+        assert next(slot for slot in detail["slots"] if slot["slot_key"] == target_key)["assets"]
+
+        updated_plan = image_ecom.preview_project(base_payload)
+        updated_target = next(slot for slot in updated_plan["slots"] if slot["slot_key"] == target_key)
+        updated_target["title"] = "暖色日光第二张"
+        updated_target["visual_plan"] = {
+            **updated_target.get("visual_plan", {}),
+            "origin": "ai",
+            "lighting": "warm window light",
+            "final_prompt": "Warm window light on the exact stroller with a clean background.",
+        }
+        regenerated = image_ecom.generate_chat_slot(
+            user["id"],
+            {**base_payload, "slots": updated_plan["slots"]},
+            target_key,
+            project_id=project_id,
+            instruction="把第二张改成暖色日光后重新生成",
+        )
+        new_target = next(slot for slot in regenerated["slots"] if slot["slot_key"] == target_key)
+        assert new_target["title"] == "暖色日光第二张"
+        assert new_target["job_id"] != target["job_id"]
+        assert new_target["selected_asset_id"] is None
+        assert "Warm window light" in new_target["compiled_prompt"]
+        assert new_target["render_spec"]["chat_generation"]["instruction"] == "把第二张改成暖色日光后重新生成"
+    finally:
+        if project_id:
+            detail = image_ecom.get_project(project_id, user["id"])
+            if detail:
+                for slot in detail["slots"]:
+                    if slot.get("job_id"):
+                        image_studio.delete_job(slot["job_id"], user["id"])
+            image_ecom.delete_project(project_id, user["id"])
+        image_studio.delete_channel(channel["id"])
+
+
+def test_ecom_chat_agent_auto_replans_failed_slot_with_iteration_limit(monkeypatch):
+    user = create_user("ecom_chat_agent_alignment", hash_password("{{SECRET_7q4m9x2v}}"), status="approved")
+    generation, planner = _adaptive_channels(user["id"])
+    monkeypatch.setattr(image_studio, "_spawn", lambda _job_id: None)
+    monkeypatch.setattr(image_studio, "_enqueue_ecom_quality_check", lambda _job_id, _params: None)
+    monkeypatch.setattr(
+        image_ecom,
+        "_assistant_chat",
+        lambda *_args, **_kwargs: json.dumps(_dynamic_replan_response(), ensure_ascii=False),
+    )
+    project_id = ""
+    original_job_id = ""
+    replaced_job_ids: list[str] = []
+    try:
+        paid_plan = image_ecom.preview_project(_payload("hero"))
+        target_key = paid_plan["slots"][1]["slot_key"]
+        project = image_ecom.generate_chat_slot(
+            user["id"],
+            _payload("hero"),
+            target_key,
+            instruction="生成第二张",
+        )
+        project_id = project["id"]
+        original = next(slot for slot in project["slots"] if slot["slot_key"] == target_key)
+        original_job_id = original["job_id"]
+        assert original["render_spec"]["chat_agent_auto"] is True
+        image_studio._run_job(original["job_id"])
+        with SessionLocal.begin() as session:
+            slot_row = session.get(ImageEcomSlot, original["id"])
+            render_spec = json.loads(slot_row.render_json)
+            render_spec["qa"] = {
+                "status": "failed",
+                "score": 35,
+                "summary": "商品主体太小，结构表达不清。",
+                "issues": [
+                    {"code": "COMPOSITION_SUBJECT_RATIO", "severity": "error", "message": "主体占比过低"},
+                ],
+                "checked_at": image_studio.now().isoformat(),
+            }
+            slot_row.render_json = json.dumps(render_spec, ensure_ascii=False)
+
+        updated = image_ecom.auto_replan_chat_slot(
+            project_id,
+            target_key,
+            user["id"],
+            note="主体太小，结构表达不清",
+        )
+        replanned = next(slot for slot in updated["slots"] if slot["slot_key"] == target_key)
+        assert replanned["job_id"] != original["job_id"]
+        assert replanned["template_id"] == "ai-dynamic"
+        assert replanned["render_spec"]["chat_agent_iterations"] == 1
+        assert replanned["render_spec"]["chat_agent_max_iterations"] == 3
+        assert replanned["render_spec"]["chat_agent_auto"] is True
+        assert replanned["render_spec"]["chat_agent_last"]["status"] == "replanned"
+        assert "three" in replanned["compiled_prompt"].lower()
+        replaced_job_ids.append(replanned["job_id"])
+        image_studio._run_job(replanned["job_id"])
+        second = image_ecom.auto_replan_chat_slot(
+            project_id,
+            target_key,
+            user["id"],
+            note="第二次自动修正",
+        )
+        second_slot = next(slot for slot in second["slots"] if slot["slot_key"] == target_key)
+        assert second_slot["render_spec"]["chat_agent_iterations"] == 2
+        assert second_slot["render_spec"]["chat_agent_max_iterations"] == 3
+        replaced_job_ids.append(second_slot["job_id"])
+        image_studio._run_job(second_slot["job_id"])
+        third = image_ecom.auto_replan_chat_slot(
+            project_id,
+            target_key,
+            user["id"],
+            note="第三次自动修正",
+        )
+        third_slot = next(slot for slot in third["slots"] if slot["slot_key"] == target_key)
+        assert third_slot["render_spec"]["chat_agent_iterations"] == 3
+        assert third_slot["render_spec"]["chat_agent_max_iterations"] == 3
+        replaced_job_ids.append(third_slot["job_id"])
+        image_studio._run_job(third_slot["job_id"])
+        with pytest.raises(image_studio.ImageStudioError) as exhausted:
+            image_ecom.auto_replan_chat_slot(project_id, target_key, user["id"], note="再次重做")
+        assert exhausted.value.code == "IMAGE_ECOM_CHAT_AGENT_LIMIT"
+    finally:
+        if project_id:
+            detail = image_ecom.get_project(project_id, user["id"])
+            if detail:
+                for slot in detail["slots"]:
+                    if slot.get("job_id"):
+                        image_studio.delete_job(slot["job_id"], user["id"])
+            image_ecom.delete_project(project_id, user["id"])
+        if original_job_id:
+            image_studio.delete_job(original_job_id, user["id"])
+        for job_id in replaced_job_ids:
+            image_studio.delete_job(job_id, user["id"])
+        _clear_ecom_settings()
+        image_studio.delete_channel(generation["id"])
+        image_studio.delete_channel(planner["id"])
+
+
+def test_ecom_chat_agent_continues_replan_on_server_after_failed_quality(monkeypatch):
+    user = create_user("ecom_chat_server_loop", hash_password("{{SECRET_5t8w3n6q}}"), status="approved")
+    generation, planner = _adaptive_channels(user["id"])
+    monkeypatch.setattr(image_studio, "_spawn", lambda _job_id: None)
+    monkeypatch.setattr(image_studio, "_enqueue_ecom_quality_check", lambda _job_id, _params: None)
+    monkeypatch.setattr(
+        image_ecom,
+        "_assistant_chat",
+        lambda *_args, **_kwargs: json.dumps(_dynamic_replan_response(), ensure_ascii=False),
+    )
+    project_id = ""
+    original_job_id = ""
+    replanned_job_id = ""
+    try:
+        target_key = image_ecom.preview_project(_payload("hero"))["slots"][1]["slot_key"]
+        project = image_ecom.generate_chat_slot(
+            user["id"],
+            _payload("hero"),
+            target_key,
+            instruction="生成第二张",
+        )
+        project_id = project["id"]
+        slot = next(item for item in project["slots"] if item["slot_key"] == target_key)
+        original_job_id = slot["job_id"]
+        image_studio._run_job(original_job_id)
+        with SessionLocal.begin() as session:
+            row = session.get(ImageEcomSlot, slot["id"])
+            render_spec = json.loads(row.render_json)
+            render_spec["qa"] = {
+                "status": "failed",
+                "score": 32,
+                "summary": "主体过小，画面结构不清楚。",
+                "issues": [
+                    {"code": "COMPOSITION_SUBJECT_RATIO", "severity": "error", "message": "主体占比过低"},
+                ],
+                "checked_at": image_studio.now().isoformat(),
+            }
+            row.render_json = json.dumps(render_spec, ensure_ascii=False)
+
+        image_ecom.handle_adaptive_job_review(original_job_id)
+        updated = image_ecom.get_project(project_id, user["id"])
+        replanned = next(item for item in updated["slots"] if item["slot_key"] == target_key)
+        replanned_job_id = replanned["job_id"]
+        assert replanned_job_id != original_job_id
+        assert replanned["render_spec"]["chat_agent_iterations"] == 1
+        assert replanned["render_spec"]["chat_agent_history"][-1]["previous_job_id"] == original_job_id
+    finally:
+        for job_id in (original_job_id, replanned_job_id):
+            if job_id:
+                image_studio.delete_job(job_id, user["id"])
+        if project_id:
+            image_ecom.delete_project(project_id, user["id"])
+        _clear_ecom_settings()
+        image_studio.delete_channel(generation["id"])
+        image_studio.delete_channel(planner["id"])
+
+
+def test_direct_prompt_mode_replaces_ai_style_lock_with_shared_campaign_style():
+    payload = _payload("hero")
+    prompt = (
+        "Campaign Style Lock: clean #FFFFFF studio, charcoal typography and one muted sage accent. "
+        "Product Identity Lock: preserve the exact stroller silhouette, frame, wheels and fabric from the reference image. "
+        "Exact visible text: Folding Stroller. Platform framing: keep 4% safe margin and 20% clean whitespace. "
+        "Soft diffused upper-left studio light, centered three-quarter view, generous breathing room. "
+        "No CTA button, no Shop Now button and no invented claims."
+    )
+    payload["slots"] = [{
+        "slot_key": "hero-01",
+        "section": "hero",
+        "title": "白底主图",
+        "template_id": "hero-image",
+        "size": "1:1",
+        "candidate_count": 1,
+    }]
+    payload["slots"][0]["visual_plan"] = {
+        "origin": "ai",
+        "prompt_mode": "direct",
+        "final_prompt": prompt,
+    }
+    preview = image_ecom.preview_project(payload)["slots"][0]
+    assert preview["visual_plan"]["prompt_mode"] == "direct"
+    assert preview["compiled_prompt"].startswith("Campaign Style Lock: ")
+    assert "Campaign Style Lock: clean #FFFFFF studio" not in preview["compiled_prompt"]
+    assert "Product Identity Lock: preserve the exact stroller silhouette" in preview["compiled_prompt"]
+    assert "Required template structure:" not in preview["compiled_prompt"]
+    assert "Platform framing: keep at least" not in preview["compiled_prompt"]
+
+
+def test_standalone_plan_normalizes_model_tool_payload():
+    plan = image_ecom._normalize_standalone_plan({
+        "prompt": "Editorial product still life on warm stone with soft side light.",
+        "negative_prompt": "watermark, malformed product",
+        "size": "4:3",
+        "quality": "high",
+        "format": "webp",
+        "count": 12,
+    })
+    assert plan == {
+        "prompt": "Editorial product still life on warm stone with soft side light.",
+        "negative_prompt": "watermark, malformed product",
+        "size": "4:3",
+        "quality": "high",
+        "output_format": "webp",
+        "count": 4,
+    }
+    assert image_ecom._normalize_standalone_plan({"prompt": ""}) is None
+
+
+def test_agent_standalone_compiler_applies_template_identity_and_text_guards():
+    payload = _payload("hero")
+    payload["references"] = ["reference-one"]
+    plan = {
+        "prompt": (
+            "Campaign Style Lock: an unrelated dark neon system. "
+            "Balanced product hero with clean studio lighting."
+        ),
+        "negative_prompt": "watermark",
+        "size": "1:1",
+        "quality": "high",
+        "output_format": "png",
+        "count": 1,
+    }
+    compiled, metadata = image_ecom._compile_agent_standalone_generation(
+        plan,
+        {
+            "template_id": "hero-image",
+            "visible_text": ["Fold in One Step"],
+            "subject_ratio_pct": 38,
+            "whitespace_pct": 46,
+        },
+        {
+            "payload": payload,
+            "enabled_template_ids": ["hero-image"],
+        },
+    )
+    style_lock = image_ecom._normalize_style_lock(payload["style_lock"], [])
+    canonical_style = image_ecom._campaign_style_rule(
+        style_lock,
+        metadata["copy_language"],
+    )
+    assert compiled["prompt"].startswith(canonical_style)
+    assert "unrelated dark neon system" not in compiled["prompt"]
+    assert "Product Identity Lock" in compiled["prompt"]
+    assert "Template structure requirement:" in compiled["prompt"]
+    assert "Fold in One Step" in compiled["prompt"]
+    assert "CTA button" in compiled["negative_prompt"]
+    assert metadata["template_id"] == "hero-image"
+    assert metadata["template_basis"] == ["hero-image"]
+    assert metadata["visible_text_known"] is True
+    assert metadata["visual_plan"]["subject_ratio_pct"] == 38
+    assert metadata["visual_plan"]["whitespace_pct"] == 46
+
+
+def test_style_lock_feedback_updates_shared_project_style():
+    project = ImageEcomProject(
+        style_lock_json=json.dumps(_payload("hero")["style_lock"], ensure_ascii=False),
+    )
+    update = image_ecom._normalize_director_style_update({
+        "palette": ["#F5F1E8", "#2D2D2D", "#B08350"],
+        "color_temperature": "warm neutral daylight",
+        "typography": "modern geometric sans-serif",
+        "icon_system": "consistent rounded line icons",
+        "unknown": "ignored",
+    })
+    assert "unknown" not in update
+    assert image_ecom._apply_style_lock_feedback(project, update) is True
+    stored = json.loads(project.style_lock_json)
+    assert stored["palette"] == ["#F5F1E8", "#2D2D2D", "#B08350"]
+    assert stored["color_temperature"] == "warm neutral daylight"
+    assert stored["typography"] == "modern geometric sans-serif"
+    assert stored["icon_system"] == "consistent rounded line icons"
+    assert stored["lighting"] == image_ecom._normalize_style_lock(
+        _payload("hero")["style_lock"],
+        [],
+    )["lighting"]
+
+
+def test_account_chat_draft_is_persisted_per_owner():
+    first = create_user("ecom_draft_first", hash_password("{{SECRET_6m4q8v2x}}"), status="approved")
+    second = create_user("ecom_draft_second", hash_password("{{SECRET_9r3n7k5c}}"), status="approved")
+    messages = [
+        {
+            "role": "user",
+            "content": "先生成一张平铺图",
+            "attachment": {
+                "id": "upload-demo",
+                "url": "/api/image/uploads/upload-demo",
+                "filename": "reference.png",
+            },
+        },
+        {
+            "role": "assistant",
+            "content": "已准备独立单图方案",
+            "standaloneJobId": "job-demo",
+            "presentation": {
+                "visual_brief": {"product_name": "测试商品"},
+                "conversion_driver": "visual",
+                "conversion_driver_reason": "外观驱动",
+                "assumptions": ["目标平台：Temu"],
+                "plan": [],
+                "results": [],
+            },
+        },
+    ]
+    state = {
+        "plan": {
+            "title": "测试套图",
+            "package_key": "hero",
+            "product": {"name": "测试商品"},
+            "style_lock": {},
+            "conversion_driver": "visual",
+            "reference_states": [],
+            "slots": [],
+        },
+        "active_project": {"id": "project-demo", "title": "测试套图", "status": "completed", "slots": []},
+        "result_context": {"slot_key": "hero-01", "status": "completed"},
+        "active_assist_task_id": "task-demo",
+        "session_id": "session-demo-123456",
+    }
+    saved = image_ecom.save_chat_draft(first["id"], messages, state)
+    assert saved["messages"][0] == messages[0]
+    assert saved["messages"][1]["presentation"]["visual_brief"]["product_name"] == "测试商品"
+    assert saved["messages"][1]["presentation"]["conversion_driver"] == "visual"
+    restored = image_ecom.get_chat_draft(first["id"])
+    assert restored["messages"] == saved["messages"]
+    assert restored["state"] == state
+    multi = image_ecom.save_chat_draft(first["id"], [{
+        "role": "user",
+        "content": "用这两张参考图生成",
+        "attachments": [
+            {"id": "upload-one", "url": "/api/image/uploads/upload-one", "filename": "front.png"},
+            {"id": "upload-two", "url": "/api/image/uploads/upload-two", "filename": "detail.png"},
+        ],
+    }], state)
+    assert [item["id"] for item in multi["messages"][0]["attachments"]] == [
+        "upload-one",
+        "upload-two",
+    ]
+    assert image_ecom.get_chat_draft(second["id"])["messages"] == []
+    image_ecom.save_chat_draft(first["id"], [])
+
+
+def test_missing_information_covers_scenarios_brand_limits_and_before_after_states():
+    gaps = image_ecom._missing_information(
+        {"material": "织物", "selling_points": ["可折叠"]},
+        "母婴出行",
+        [
+            {"slot_key": "hero-04", "template_id": "before-after"},
+            {"slot_key": "detail-04", "template_id": "social-media"},
+            {"slot_key": "detail-07", "template_id": "poster-banner"},
+        ],
+    )
+    fields = {item["field"] for item in gaps}
+    assert {"target_audience", "usage_scenario", "brand_restrictions", "before_state", "after_state"} <= fields
 
 
 def _minimal_full_payload():
@@ -959,21 +2510,21 @@ def test_builtin_slot_profiles_keep_distinct_backgrounds_and_never_invent_copy()
     assert "#2D2D2D" in slots["hero-05"]["compiled_prompt"]
 
     hero_comparison = slots["hero-04"]
-    assert "one ordinary competing model of the exact same product type" in hero_comparison["compiled_prompt"]
-    assert "never become an unrelated object" in hero_comparison["compiled_prompt"]
-    assert "never make a recolored copy" in hero_comparison["compiled_prompt"]
-    assert "bottle" not in hero_comparison["compiled_prompt"].lower()
-    assert "screw cap" not in hero_comparison["compiled_prompt"].lower()
-    assert slots["hero-04"]["render_spec"]["labels"] == ["Ordinary Option", "Our Product"]
-    assert "duplicate product" not in slots["hero-04"]["negative_prompt"].lower()
-    assert "recolored reference product" in slots["hero-04"]["negative_prompt"]
-    assert "different product type on left" in slots["hero-04"]["negative_prompt"]
+    assert "before/after comparison visualization" in hero_comparison["compiled_prompt"]
+    assert "ordinary competing model" not in hero_comparison["compiled_prompt"]
+    assert slots["hero-04"]["render_spec"]["labels"] == [
+        "dull, dry, uneven appearance",
+        "radiant, smooth, healthy appearance",
+    ]
+    assert "different product type on left" not in slots["hero-04"]["negative_prompt"]
 
-    assert "pain-point comparison" in slots["detail-02"]["compiled_prompt"]
-    assert slots["detail-02"]["render_spec"]["labels"] == ["Pain Points", "Our Product"]
+    assert "before/after comparison visualization" in slots["detail-02"]["compiled_prompt"]
+    assert slots["detail-02"]["render_spec"]["labels"] == [
+        "dull, dry, uneven appearance",
+        "radiant, smooth, healthy appearance",
+    ]
     assert "ordinary competing model" not in slots["detail-02"]["compiled_prompt"]
-    assert "do not draw a bottom benefit strip" in slots["detail-02"]["compiled_prompt"]
-    assert "Reserve the top 16% and bottom 18%" not in slots["detail-02"]["compiled_prompt"]
+    assert "pain-point comparison" not in slots["detail-02"]["compiled_prompt"]
 
     assert "high 45-degree angle looking down" in slots["detail-03"]["compiled_prompt"]
     assert "two circular magnified detail insets" in slots["detail-03"]["compiled_prompt"]
@@ -1002,7 +2553,7 @@ def test_builtin_slot_profiles_keep_distinct_backgrounds_and_never_invent_copy()
     ):
         assert slots[slot_key]["render_spec"] == {}
     assert slots["detail-01"]["render_spec"]["headline"] == "Product Overview"
-    assert slots["detail-02"]["render_spec"]["headline"] == "Everyday Problems"
+    assert slots["detail-02"]["render_spec"]["headline"] == ""
 
     combined = " ".join(
         [slot["compiled_prompt"] for slot in plan["slots"]]
@@ -1022,21 +2573,26 @@ def test_builtin_slot_profiles_keep_distinct_backgrounds_and_never_invent_copy()
         next(line for line in slot["compiled_prompt"].splitlines() if line.startswith("Shot direction:"))
         for slot in plan["slots"]
     ]
-    assert len(set(shot_lines)) == 13
+    assert len(set(shot_lines)) >= 12
     assert len(set(slot["compiled_prompt"] for slot in plan["slots"])) == 13
-    assert {image_ecom.SLOT_PROFILES[key]["background_mode"] for key in slots} == {
+    assert {
+        image_ecom.SLOT_PROFILES[key]["background_mode"]
+        for key in slots
+        if key in image_ecom.SLOT_PROFILES
+    } == {
         "white", "light", "dark", "scene",
     }
 
     ai_payload = _minimal_full_payload()
     ai_payload["text_render_mode"] = "ai"
     ai_slots = {slot["slot_key"]: slot for slot in image_ecom.preview_project(ai_payload)["slots"]}
-    assert "do not draw a bottom benefit strip" in ai_slots["detail-02"]["compiled_prompt"]
-    assert "「Pain Points」 / 「Our Product」" in ai_slots["detail-02"]["compiled_prompt"]
+    assert "before/after comparison visualization" in ai_slots["detail-02"]["compiled_prompt"]
+    assert "before state:" in ai_slots["detail-02"]["compiled_prompt"]
+    assert "Pain Points" not in ai_slots["detail-02"]["compiled_prompt"]
     assert "E-commerce scene-coverage infographic" in ai_slots["detail-06"]["compiled_prompt"]
 
 
-def test_comparison_alternative_stays_in_the_same_product_category():
+def test_comparison_template_uses_reference_before_after_mode():
     payload = _payload("custom")
     payload["category"] = "母婴出行"
     payload["product_name"] = "Compact Folding Stroller"
@@ -1057,11 +2613,18 @@ def test_comparison_alternative_stays_in_the_same_product_category():
             if slot["slot_key"] == "hero-04"
         )
         hero_prompt = hero_slot["compiled_prompt"].lower()
-        assert "same product category and intended use" in hero_prompt
+        assert "before/after comparison visualization" in hero_prompt
         assert "compact folding stroller" in hero_prompt
-        assert "bottle" not in hero_prompt
-        assert "lid" not in hero_prompt
-        assert "different product type on left" in hero_slot["negative_prompt"].lower()
+        assert "ordinary competing model" not in hero_prompt
+        assert "different product type on left" not in hero_slot["negative_prompt"].lower()
+        if mode == "ai":
+            assert "before state:" in hero_prompt
+            assert "after state:" in hero_prompt
+        else:
+            assert hero_slot["render_spec"]["labels"] == [
+                "dull, dry, uneven appearance",
+                "radiant, smooth, healthy appearance",
+            ]
 
     payload["slots"] = [{
         "slot_key": "custom-compare",
@@ -1079,14 +2642,19 @@ def test_comparison_alternative_stays_in_the_same_product_category():
         slot = image_ecom.preview_project(payload)["slots"][0]
         prompt = slot["compiled_prompt"].lower()
         negative = slot["negative_prompt"].lower()
-        assert "same product category and intended use" in prompt
+        assert "before/after comparison visualization" in prompt
         assert "compact folding stroller" in prompt
-        assert "never become an unrelated object" in prompt
-        assert "never an unrelated object" in prompt
-        assert "bottle" not in prompt
-        assert "screw cap" not in prompt
-        assert "different product type on left" in negative
-        assert "unrelated object on left" in negative
+        assert "ordinary competing model" not in prompt
+        assert "different product type on left" not in negative
+        assert "unrelated object on left" not in negative
+        if mode == "ai":
+            assert "before state:" in prompt
+            assert "after state:" in prompt
+        else:
+            assert slot["render_spec"]["labels"] == [
+                "dull, dry, uneven appearance",
+                "radiant, smooth, healthy appearance",
+            ]
 
 
 def test_builtin_slot_profiles_drive_overlay_layouts_with_real_copy():
@@ -1132,10 +2700,13 @@ def test_builtin_slot_profiles_drive_overlay_layouts_with_real_copy():
     assert slots["hero-04"]["render_spec"]["layout"] == "comparison"
     assert slots["hero-04"]["render_spec"]["features"] == []
     assert slots["hero-04"]["render_spec"]["cta"] == ""
-    assert slots["detail-02"]["render_spec"]["layout"] == "pain-points"
-    assert slots["detail-02"]["render_spec"]["labels"] == ["Pain Points", "Our Product"]
-    assert slots["detail-02"]["render_spec"]["headline"] == "Three Everyday Hassles"
-    assert slots["detail-02"]["render_spec"]["features"] == ["Heavy Bottles", "Leaky Lids", "Warm Drinks"]
+    assert slots["detail-02"]["render_spec"]["layout"] == "comparison"
+    assert slots["detail-02"]["render_spec"]["labels"] == [
+        "dull, dry, uneven appearance",
+        "radiant, smooth, healthy appearance",
+    ]
+    assert slots["detail-02"]["render_spec"]["headline"] == ""
+    assert slots["detail-02"]["render_spec"]["features"] == []
     assert slots["detail-02"]["render_spec"]["cta"] == ""
 
     assert slots["detail-04"]["render_spec"]["layout"] == "benefits"
@@ -1184,7 +2755,8 @@ def test_builtin_slot_profiles_drive_overlay_layouts_with_real_copy():
                 pixel = image.convert("RGB").getpixel((256, int(640 * 0.85)))
                 assert sum(pixel) < 360
         outputs.append(rendered)
-    assert len(set(outputs)) == len(outputs)
+    # hero-04 和 detail-02 使用参考项目同一个 before/after 模板，默认标签相同时允许画面一致。
+    assert len(set(outputs)) >= len(outputs) - 1
 
 
 def test_default_slot_copy_keeps_sections_distinct_and_ai_directives_integrated():
@@ -1219,7 +2791,7 @@ def test_default_slot_copy_keeps_sections_distinct_and_ai_directives_integrated(
     headlines = [slots[key]["render_spec"].get("headline") for key in detail_keys]
     assert headlines == [
         "Product Overview",
-        "Everyday Problems",
+        "",
         "How It Works",
         "Key Benefits",
         "How to Use",
@@ -1241,8 +2813,8 @@ def test_default_slot_copy_keeps_sections_distinct_and_ai_directives_integrated(
     ai_plan = image_ecom.preview_project(payload)
     ai_slots = {slot["slot_key"]: slot for slot in ai_plan["slots"]}
     assert "Arrange four thin-line feature icons" in ai_slots["detail-01"]["compiled_prompt"]
-    assert "Everyday Problems" in ai_slots["detail-02"]["compiled_prompt"]
-    assert "「Pain Points」 / 「Our Product」" in ai_slots["detail-02"]["compiled_prompt"]
+    assert "before/after comparison visualization" in ai_slots["detail-02"]["compiled_prompt"]
+    assert "Pain Points" not in ai_slots["detail-02"]["compiled_prompt"]
     assert "two circular magnified detail insets" in ai_slots["detail-03"]["compiled_prompt"]
     assert "stacked rounded white benefit cards" in ai_slots["detail-04"]["compiled_prompt"]
     assert "horizontal timeline of numbered accent circles" in ai_slots["detail-05"]["compiled_prompt"]
@@ -1265,13 +2837,13 @@ def test_custom_template_background_is_not_overridden_by_style_lock():
         "candidate_count": 1,
     }]
     prompt = image_ecom.preview_project(payload)["slots"][0]["compiled_prompt"]
-    assert "background: seamless pure white #FFFFFF studio sweep" in prompt
+    assert "background: clean white background" in prompt
     assert "red kitchen scene" not in prompt
 
     payload["slots"][0]["variant"] = "tech"
     prompt = image_ecom.preview_project(payload)["slots"][0]["compiled_prompt"]
-    assert "background: dark minimalist studio background" in prompt
-    assert "seamless pure white #FFFFFF studio sweep" not in prompt
+    assert "background: dark minimalist" in prompt
+    assert "background: clean white background" not in prompt
     assert "red kitchen scene" not in prompt
 
 
@@ -1325,27 +2897,28 @@ def test_comparison_macro_packaging_and_size_templates_match_reference_intent():
     slots = {slot["slot_key"]: slot for slot in plan["slots"]}
 
     comparison = slots["custom-compare"]
-    assert "same product category and intended use" in comparison["compiled_prompt"]
-    assert "clearly different silhouette or component layout" in comparison["compiled_prompt"]
-    assert "never a recolored copy" in comparison["compiled_prompt"]
-    assert "dull, dry" not in comparison["compiled_prompt"]
-    assert comparison["render_spec"]["labels"] == ["普通方案", "本产品"]
+    assert "before/after comparison visualization" in comparison["compiled_prompt"]
+    assert "ordinary competing model" not in comparison["compiled_prompt"]
+    assert comparison["render_spec"]["labels"] == [
+        "暗沉、干燥、不均匀的外观",
+        "明亮、光滑、健康的外观",
+    ]
     assert comparison["render_spec"]["features"] == []
     assert comparison["render_spec"]["cta"] == ""
 
     macro = slots["custom-macro"]
-    assert "55-65% of the frame" in macro["compiled_prompt"]
-    assert "never a full-product view" in macro["compiled_prompt"]
-    assert "dedicated macro lens" in macro["compiled_prompt"]
+    assert "macro product photography" in macro["compiled_prompt"]
+    assert "extreme close-up on" in macro["compiled_prompt"]
+    assert "55-65% of the frame" not in macro["compiled_prompt"]
+    assert "never a full-product view" not in macro["compiled_prompt"]
     assert macro["render_spec"] == {}
 
     packaging = slots["custom-packaging"]
-    assert "custom-fit packaging box" in packaging["compiled_prompt"]
-    assert "product occupies 40%" in packaging["compiled_prompt"]
-    assert "premium marble" not in packaging["compiled_prompt"].lower()
-    assert "pearls" not in packaging["compiled_prompt"].lower()
-    assert "packaging design showcase photography" in packaging["compiled_prompt"].lower()
-    assert "extreme macro" not in packaging["compiled_prompt"].lower()
+    assert "packaging design visualization" in packaging["compiled_prompt"]
+    assert "premium marble surface" in packaging["compiled_prompt"].lower()
+    assert "scattered luxury elements" in packaging["compiled_prompt"].lower()
+    assert "display: 完整陈列：商品、外盒、包装纸、丝带和品牌卡" in packaging["compiled_prompt"]
+    assert "custom-fit packaging box" not in packaging["compiled_prompt"]
     assert packaging["render_spec"] == {}
 
     size_spec = slots["custom-size"]
@@ -1588,9 +3161,8 @@ def test_ecom_project_runs_through_existing_worker_and_selects_slot_asset(monkey
             slot for slot in retried_comparison["slots"]
             if slot["id"] == comparison_slot["id"]
         )
-        assert "same product category and intended use" in retried_comparison_slot["compiled_prompt"]
-        assert "bottle" not in retried_comparison_slot["compiled_prompt"].lower()
-        assert "different product type on left" in retried_comparison_slot["negative_prompt"]
+        assert "before/after comparison visualization" in retried_comparison_slot["compiled_prompt"]
+        assert "different product type on left" not in retried_comparison_slot["negative_prompt"]
         image_studio._run_job(retried_comparison_slot["job_id"])
 
         assert image_ecom.get_project(project_id, other["id"]) is None
@@ -2043,7 +3615,15 @@ def test_ecom_assistant_fake_analyzes_image_and_recommends_plan():
         assert planned["product"]["selling_points"] == ["细密滤孔", "分享壶刻度清晰"]
         assert planned["product"]["headline"] == ""
         assert planned["style_lock"]["camera"]
-        assert {item["field"] for item in planned["missing_info"]} == {"category", "material"}
+        planned_missing = {item["field"] for item in planned["missing_info"]}
+        assert {"category", "material"} <= planned_missing
+        assert {
+            "target_audience",
+            "usage_scenario",
+            "brand_restrictions",
+            "before_state",
+            "after_state",
+        } <= planned_missing
     finally:
         if upload:
             image_studio.delete_upload(upload["id"], user["id"])
@@ -2434,15 +4014,23 @@ def test_reference_angle_warning_only_checks_required_special_views():
     payload = _payload("custom")
     payload["slots"] = [
         {
-            "slot_key": f"flat-{index}",
-            "section": "detail",
-            "title": f"平铺 {index}",
+            "slot_key": "flat-1",
+            "section": "hero",
+            "title": "平铺 1",
             "template_id": "flat-lay",
             "variant": "",
-            "size": "3:4",
+            "size": "1:1",
             "candidate_count": 1,
-        }
-        for index in range(1, 4)
+        },
+        {
+            "slot_key": "hero-2",
+            "section": "hero",
+            "title": "白底主图",
+            "template_id": "hero-image",
+            "variant": "",
+            "size": "1:1",
+            "candidate_count": 1,
+        },
     ]
     payload["reference_views"] = ["front", "side"]
     missing = image_ecom.preview_project(payload)
@@ -2813,6 +4401,346 @@ def test_ecom_step_workflow_confirms_retries_and_applies_next_direction(monkeypa
         assert [job["status"] for job in batch["jobs"]].count("queued") == 1
     finally:
         _cleanup_adaptive_project(project, user["id"], [generation["id"], planner["id"]])
+
+
+def test_pi_tool_bridge_only_allows_registered_tools(monkeypatch):
+    monkeypatch.setattr(
+        image_ecom,
+        "_execute_ecom_agent_tool",
+        lambda owner_id, name, raw, context: {
+            "ok": True,
+            "owner_id": owner_id,
+            "name": name,
+        },
+    )
+    result = image_ecom.execute_pi_tool({
+        "owner_id": 9,
+        "tool_name": "get_template",
+        "arguments": {"template_id": "hero-image"},
+        "context": {"enabled_template_ids": ["hero-image"]},
+    })
+    assert result == {"ok": True, "owner_id": 9, "name": "get_template"}
+    rejected = image_ecom.execute_pi_tool({
+        "owner_id": 9,
+        "tool_name": "run_shell",
+        "arguments": {"command": "whoami"},
+    })
+    assert rejected["ok"] is False
+    assert "不允许调用工具" in rejected["error"]
+
+
+def test_pi_agent_streams_text_tools_and_usage(monkeypatch):
+    monkeypatch.setattr(pi_agent.config, "PI_AGENT_URL", "http://pi-agent.test:8090")
+    monkeypatch.setattr(pi_agent.config, "PI_AGENT_TOKEN", "pi-test-token")
+    captured: list[dict] = []
+    closed = {"value": False}
+    events = [
+        {"event": "text_delta", "data": {"delta": "已生成"}},
+        {"event": "tool_start", "data": {"id": "tool-1", "name": "generate_image"}},
+        {"event": "tool_end", "data": {"id": "tool-1", "name": "generate_image"}},
+        {
+            "event": "done",
+            "data": {
+                "reply": "已生成图片。",
+                "trace": [{
+                    "id": "tool-1",
+                    "name": "generate_image",
+                    "status": "done",
+                    "detail": "图片任务 job-1 · succeeded",
+                }],
+                "artifacts": [{
+                    "kind": "standalone",
+                    "job_id": "job-1",
+                    "status": "succeeded",
+                    "assets": [{"id": "asset-1"}],
+                }],
+                "usage": {
+                    "prompt_tokens": 12,
+                    "completion_tokens": 5,
+                    "total_tokens": 17,
+                    "cost_usd": 0.0012,
+                },
+                "duration_ms": 321,
+                "result": {
+                    "title": "更新后的方案",
+                    "slots": [],
+                },
+            },
+        },
+    ]
+    lines = []
+    for item in events:
+        lines.append(f"event: {item['event']}".encode())
+        lines.append(f"data: {json.dumps(item['data'], ensure_ascii=False)}".encode())
+        lines.append(b"\n")
+
+    class FakeResponse:
+        status = 200
+
+        def readline(self):
+            return lines.pop(0) if lines else b""
+
+        def close(self):
+            closed["value"] = True
+
+    class FakeOpener:
+        def open(self, request, timeout=0):
+            captured.append({
+                "url": request.full_url,
+                "headers": dict(request.header_items()),
+                "timeout": timeout,
+                "body": json.loads(request.data.decode("utf-8")),
+            })
+            return FakeResponse()
+
+    monkeypatch.setattr(pi_agent.urllib.request, "build_opener", lambda _handler: FakeOpener())
+    progress: list[tuple[str, str, dict]] = []
+    result = pi_agent.run_agent(
+        7,
+        {"session_id": "browser-session", "references": []},
+        {"analysis_model": "planner-model"},
+        {
+            "provider": "openai-compatible",
+            "base_url": "https://planner.example.test/v1",
+            "api_key": "planner-key",
+            "auth_mode": "none",
+        },
+        current_slots=[],
+        enabled_template_ids={"hero-image"},
+        project_id="project-1",
+        message="生成图片",
+        runtime_context="本轮运行上下文：\n当前方案：{\"slots\":[]}\n用户目标：保持商品身份",
+        conversation=[{"role": "user", "content": "保留最近对话"}],
+        progress=lambda stage, label, detail: progress.append((stage, label, detail)),
+    )
+
+    assert result["reply"] == "已生成图片。"
+    assert result["trace"][0]["name"] == "generate_image"
+    assert result["artifacts"][0]["job_id"] == "job-1"
+    assert result["usage"] == {
+        "prompt_tokens": 12,
+        "completion_tokens": 5,
+        "total_tokens": 17,
+        "cost_usd": 0.0012,
+    }
+    assert result["duration_ms"] == 321
+    assert result["plan"]["title"] == "更新后的方案"
+    assert closed["value"] is True
+    assert any(stage == "reply" and detail.get("delta") == "已生成" for stage, _label, detail in progress)
+    request = captured[0]
+    assert request["url"] == "http://pi-agent.test:8090/run"
+    assert request["body"]["session_id"] == "user:7:browser-session"
+    assert request["body"]["history"] == [{"role": "user", "content": "保留最近对话"}]
+    assert request["body"]["skill_sha256"] == ecom_skill.load_ecom_skill()["sha256"]
+    assert "当前方案" in request["body"]["runtime_context"]
+    assert request["body"]["model"]["api_key"] == "pi-local-auth"
+    assert request["body"]["model"]["headers"]["Authorization"] is None
+
+
+def test_shared_ecom_skill_is_loaded_for_backend_and_agent_metadata():
+    loaded = ecom_skill.load_ecom_skill()
+    assert loaded["version"] == "2"
+    assert len(loaded["sha256"]) == 64
+    assert "## Campaign Style Lock" in loaded["body"]
+    assert "## 可用工具" in loaded["body"]
+    assert "generate_image" in loaded["body"]
+
+
+def test_pi_agent_is_the_only_agent_runtime(monkeypatch):
+    _clear_ecom_settings()
+    user = create_user("pi_agent_owner", hash_password("{{SECRET_p7k3m9qv}}"), status="approved")
+    channel = image_studio.save_channel({
+        "name": "Pi Agent 测试",
+        "provider": "openai-compatible",
+        "protocol": "openai",
+        "base_url": "https://pi-chat.example.test/v1",
+        "auth_mode": "none",
+        "model": "planner-model",
+        "priority": 2,
+    })
+    current = image_ecom.preview_project(_payload("hero"))
+    payload = {
+        **_payload("hero"),
+        "title": current["title"],
+        "product": current["product"],
+        "style_lock": current["style_lock"],
+        "conversion_driver": current["conversion_driver"],
+        "slots": current["slots"],
+        "mode": "chat",
+        "message": "生成一张海报",
+        "session_id": "browser-session",
+    }
+    pi_calls: list[dict] = []
+    query_pi = image_ecom.pi_agent
+    monkeypatch.setattr(query_pi, "available", lambda: True)
+
+    def fake_pi(_owner_id, _payload, _settings, _channel, **kwargs):
+        pi_calls.append(kwargs)
+        kwargs["progress"]("tool", "调用 generate_image", {"tool": "generate_image"})
+        return {
+            "reply": "Pi 已生成海报。",
+            "plan": {},
+            "trace": [{
+                "id": "pi-tool-1",
+                "name": "generate_image",
+                "status": "done",
+                "detail": "图片任务 job-pi-1 · succeeded",
+            }],
+            "artifacts": [{
+                "kind": "standalone",
+                "project_id": "",
+                "slot_key": "",
+                "job_id": "job-pi-1",
+                "status": "succeeded",
+                "assets": [{"id": "asset-pi-1"}],
+                "error": "",
+            }],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 8, "total_tokens": 28},
+            "duration_ms": 456,
+        }
+
+    monkeypatch.setattr(query_pi, "run_agent", fake_pi)
+    try:
+        saved = image_ecom.save_admin_settings({
+            "default_package_key": "hero",
+            "analysis_channel_id": channel["id"],
+            "analysis_model": "planner-model",
+        })
+        assert saved["assistant"]["runtime"] == "pi"
+        assert saved["assistant"]["pi_available"] is True
+        assert saved["assistant"]["skill"]["available"] is True
+        assert saved["assistant"]["skill"]["version"] == "2"
+        progress: list[tuple[str, str, dict]] = []
+        result = image_ecom.assist_project(
+            user["id"],
+            payload,
+            progress=lambda stage, label, detail: progress.append((stage, label, detail)),
+        )
+        assert result["reply"] == "Pi 已生成海报。"
+        assert result["generated_results"][0]["job_id"] == "job-pi-1"
+        assert result["trace"][0]["name"] == "generate_image"
+        assert result["usage"]["total_tokens"] == 28
+        assert len(result["slots"]) == len(current["slots"])
+        assert pi_calls
+        assert "本轮运行上下文" in pi_calls[0]["runtime_context"]
+        assert "可用模板目录" in pi_calls[0]["runtime_context"]
+        assert "当前方案" in pi_calls[0]["runtime_context"]
+        assert "平台配置" in pi_calls[0]["runtime_context"]
+        assert any(detail.get("tool") == "generate_image" for _stage, _label, detail in progress)
+
+        monkeypatch.setattr(query_pi, "available", lambda: False)
+        with pytest.raises(image_studio.ImageStudioError) as unavailable:
+            image_ecom.assist_project(user["id"], payload)
+        assert unavailable.value.code == "IMAGE_ECOM_PI_UNAVAILABLE"
+    finally:
+        _clear_ecom_settings()
+        image_studio.delete_channel(channel["id"])
+
+
+def test_pi_standalone_image_accepts_reference_style_pixel_size():
+    plan = image_ecom._normalize_standalone_plan({
+        "prompt": "Commercial product photograph on a pure white background with crisp contact shadow.",
+        "size": "1024x768",
+    })
+    assert plan is not None
+    assert plan["size"] == "1024x768"
+
+
+def test_ecom_classifies_models_inside_one_mixed_channel():
+    _clear_ecom_settings()
+    channel = image_studio.save_channel({
+        "name": "分类测试混合渠道",
+        "provider": "openai-compatible",
+        "protocol": "openai",
+        "base_url": "https://mixed.example.test/v1",
+        "auth_mode": "none",
+        "model": "text-planner-model",
+        "models": [
+            "text-planner-model",
+            "gpt-image-2.6",
+            "vision-analyzer-model",
+        ],
+    })
+    try:
+        saved = image_ecom.save_admin_settings({
+            "default_package_key": "hero",
+            "analysis_channel_id": channel["id"],
+            "analysis_model": "text-planner-model",
+            "vision_channel_id": channel["id"],
+            "vision_model": "vision-analyzer-model",
+        })
+        assert saved["vision_channel_id"] == channel["id"]
+        saved_channel = next(item for item in saved["channels"] if item["id"] == channel["id"])
+        categories = saved_channel["model_categories"]
+        assert categories["text-planner-model"]["category"] == "text"
+        assert categories["gpt-image-2.6"]["category"] == "image"
+        assert categories["vision-analyzer-model"]["category"] == "vision"
+
+        with SessionLocal() as session:
+            settings = image_ecom._read_ecom_settings(session)
+            assistant, text_row = image_ecom._assistant_state(session, settings)
+            vision_row = image_ecom._vision_channel(session, settings, text_row)
+            assert assistant["configured"] is True
+            assert text_row.id == channel["id"]
+            assert vision_row.id == channel["id"]
+            assert image_ecom._assistant_channel_payload(text_row)["base_url"] == (
+                "https://mixed.example.test/v1"
+            )
+            assert image_ecom._assistant_channel_payload(vision_row)["base_url"] == (
+                "https://mixed.example.test/v1"
+            )
+    finally:
+        _clear_ecom_settings()
+        image_studio.delete_channel(channel["id"])
+
+
+def test_ecom_vision_route_falls_back_and_rejects_image_channel():
+    _clear_ecom_settings()
+    analysis_channel = image_studio.save_channel({
+        "name": "视觉路由文字渠道",
+        "provider": "openai-compatible",
+        "protocol": "openai",
+        "base_url": "https://text-route.example.test/v1",
+        "auth_mode": "none",
+        "model": "gpt-6.2-sol",
+        "models": ["gpt-6.1-sol", "gpt-6.2-sol"],
+    })
+    image_channel = image_studio.save_channel({
+        "name": "视觉路由图片渠道",
+        "provider": "openai-compatible",
+        "protocol": "openai",
+        "base_url": "https://image-route.example.test/v1",
+        "auth_mode": "none",
+        "model": "gpt-image-2.6",
+        "models": ["gpt-image-2.6"],
+    })
+    try:
+        with pytest.raises(image_studio.ImageStudioError) as invalid:
+            image_ecom.save_admin_settings({
+                "analysis_channel_id": analysis_channel["id"],
+                "analysis_model": "gpt-6.2-sol",
+                "vision_channel_id": image_channel["id"],
+                "vision_model": "",
+            })
+        assert invalid.value.code == "IMAGE_ECOM_VISION_MODEL_INVALID"
+
+        with SessionLocal.begin() as session:
+            image_ecom._write_ecom_settings(session, {
+                "analysis_channel_id": analysis_channel["id"],
+                "analysis_model": "gpt-6.2-sol",
+                "vision_channel_id": image_channel["id"],
+                "vision_model": "",
+            })
+        with SessionLocal() as session:
+            settings = image_ecom._read_ecom_settings(session)
+            analysis = session.get(image_studio.ImageChannel, analysis_channel["id"])
+            route_channel, route_model = image_ecom._vision_route(session, settings, analysis)
+            assert route_channel.id == analysis_channel["id"]
+            assert route_model == "gpt-6.2-sol"
+    finally:
+        _clear_ecom_settings()
+        image_studio.delete_channel(analysis_channel["id"])
+        image_studio.delete_channel(image_channel["id"])
 
 
 def test_auto_workflow_propagates_suite_feedback_baseline_to_later_slots(monkeypatch):
@@ -3605,6 +5533,11 @@ def _dynamic_replan_response() -> dict:
                     "half folded, and fully folded in three separated sections. Keep every stage "
                     "large enough to read and preserve the exact frame, fabric, and wheel structure."
                 ),
+                "final_prompt": (
+                    "A precise three-panel studio sequence of the exact black stroller, fully open, "
+                    "half folded and fully folded from left to right. Soft even light reveals the "
+                    "folding mechanism while every stage stays large, separated and faithful to the product."
+                ),
             },
         },
         "reason": "原平铺主图无法清楚表达折叠机构，改为三阶段结构说明。",
@@ -3662,10 +5595,31 @@ def test_step_workflow_can_replan_current_slot_with_dynamic_structure(monkeypatc
         assert slot["candidate_count"] == awaiting["slots"][0]["candidate_count"]
         assert slot["render_spec"]["replan"]["revision"] == 1
         assert slot["render_spec"]["replan_history"][-1]["previous_template_id"] == "flat-lay"
+        assert slot["render_spec"]["replan"]["previous_quality_score"] == 94
         assert "fully open stroller" in slot["compiled_prompt"]
         assert "all three stages remain visible" in slot["compiled_prompt"]
+        assert "Final execution prompt authored for this slot" in slot["compiled_prompt"]
+        assert "three-panel studio sequence" in slot["compiled_prompt"]
+        assert "AI-authored creative prompt for this slot" not in slot["compiled_prompt"]
+        assert slot["visual_plan"]["final_prompt"].startswith("A precise three-panel")
         assert "Shop Now" not in slot["compiled_prompt"]
         assert len(chat_calls) == 2
+        assert "final_prompt" in json.dumps(chat_calls[1]["messages"], ensure_ascii=False)
+
+        replanned_job_id = slot["job_id"]
+        image_studio._run_job(replanned_job_id)
+        lower_report = _passed_quality_report()
+        lower_report["score"] = 88
+        image_ecom_quality.store_report(replanned_job_id, lower_report)
+        reviewed = image_ecom.get_project(project["id"], user["id"])
+        replan_state = reviewed["slots"][0]["render_spec"]["replan"]
+        assert replan_state["outcome_score"] == 88
+        assert replan_state["outcomes"][-1]["score"] == 88
+        stats = image_ecom.statistics()
+        structure_key = image_ecom._dynamic_structure_key(slot["structure_spec"])
+        entry = next(item for item in stats["templates"] if item["template_id"] == structure_key)
+        assert entry["replan_attempts"] >= 1
+        assert entry["replan_worsened"] >= 1
     finally:
         _cleanup_adaptive_project(project, user["id"], [generation["id"], planner["id"]])
 

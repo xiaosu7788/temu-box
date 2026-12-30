@@ -968,7 +968,7 @@ watch(
       若上传失败或中断，可清空记录后重试；已存在的素材会直接复用，不重复占空间。
     </div>
 
-    <el-table :data="queue" size="small" max-height="400" empty-text="还没有上传记录" class="queue-table">
+    <el-table :data="queue" size="small" max-height="400" empty-text="还没有上传记录" class="queue-table" scrollbar-always-on>
       <el-table-column prop="name" label="素材名称" min-width="240" show-overflow-tooltip />
       <el-table-column label="类型" width="70">
         <template #default>图片</template>
@@ -1097,6 +1097,7 @@ watch(
       :data="displayList"
       size="small"
       max-height="52vh"
+      scrollbar-always-on
       @selection-change="() => {}"
     >
       <el-table-column width="46">
@@ -1285,17 +1286,18 @@ watch(
 /* ---------- 上传列表 ---------- */
 .queue-tip {
   margin-bottom: 10px;
-  padding: 7px 10px;
+  padding: 8px 11px;
   color: #92400e;
-  background: #fffbeb;
-  border-radius: 4px;
+  background: var(--tb-color-warning-soft, #fbf1e6);
+  border: 1px solid rgba(217, 119, 6, .18);
+  border-radius: var(--tb-radius-sm, 8px);
   font-size: 12px;
   line-height: 1.45;
 }
 
 .queue-table {
-  --el-table-border-color: #f0f1f3;
-  --el-table-header-bg-color: #fafbfc;
+  --el-table-border-color: var(--tb-color-border-subtle, #edf0f4);
+  --el-table-header-bg-color: var(--tb-color-surface-subtle, #f8fafc);
   font-size: 12px;
 }
 
@@ -1304,7 +1306,7 @@ watch(
 }
 
 .queue-table :deep(.el-table__header .el-table__cell) {
-  color: #6b7280;
+  color: var(--tb-color-text-secondary, #475467);
   font-weight: 500;
 }
 
@@ -1313,7 +1315,7 @@ watch(
   align-items: center;
   gap: 5px;
   font-size: 12px;
-  color: #9ca3af;
+  color: var(--tb-color-text-placeholder, #98a2b3);
 }
 
 .queue-status__dot {
@@ -1326,16 +1328,16 @@ watch(
 }
 
 .queue-status--ok { color: #15803d; }
-.queue-status--ok .queue-status__dot { background: #16a34a; }
+.queue-status--ok .queue-status__dot { background: var(--tb-color-success, #16855b); }
 .queue-status--exist { color: #b45309; }
-.queue-status--exist .queue-status__dot { background: #d97706; }
+.queue-status--exist .queue-status__dot { background: var(--tb-color-warning, #d97706); }
 .queue-status--fail { color: #b91c1c; }
-.queue-status--fail .queue-status__dot { background: #dc2626; }
-.queue-status--running { color: #1d4ed8; }
-.queue-status--running .queue-status__dot { background: #2563eb; }
+.queue-status--fail .queue-status__dot { background: var(--tb-color-danger, #d92d20); }
+.queue-status--running { color: var(--tb-color-primary-hover, #1d4ed8); }
+.queue-status--running .queue-status__dot { background: var(--tb-color-primary, #2563eb); }
 
 .queue-reason {
-  color: #9ca3af;
+  color: var(--tb-color-text-muted, #667085);
   font-size: 12px;
 }
 
@@ -1346,7 +1348,7 @@ watch(
 }
 
 .queue-actions__stat {
-  color: #6b7280;
+  color: var(--tb-color-text-muted, #667085);
   font-size: 12px;
 }
 
@@ -1361,8 +1363,9 @@ watch(
   flex: 0 0 150px;
   padding: 6px;
   overflow: auto;
-  background: var(--surface-subtle, #f8fafc);
-  border-radius: 6px;
+  background: var(--tb-color-surface-subtle, #f8fafc);
+  border: 1px solid var(--tb-color-border-subtle, #edf0f4);
+  border-radius: var(--tb-radius-md, 10px);
   max-height: 62vh;
 }
 
@@ -1376,8 +1379,8 @@ watch(
 
 .picker-side__all--active,
 .picker-side__all:hover {
-  color: var(--primary, #2563eb);
-  background: #eff6ff;
+  color: var(--tb-color-primary, #2563eb);
+  background: var(--tb-color-primary-soft, #eef4ff);
 }
 
 .picker-side :deep(.el-tree) {
@@ -1514,7 +1517,7 @@ watch(
 }
 
 .picker-card__op:hover:not(:disabled) {
-  background: #eff6ff;
+  background: var(--tb-color-primary-soft, #eef4ff);
 }
 
 .picker-card__op:disabled {
@@ -1523,11 +1526,11 @@ watch(
 }
 
 .picker-card__op--danger {
-  color: var(--el-color-danger, #f56c6c);
+  color: var(--tb-color-danger, #d92d20);
 }
 
 .picker-card__op--danger:hover:not(:disabled) {
-  background: #fef2f2;
+  background: var(--tb-color-danger-soft, #fbeae9);
 }
 
 .picker-card {
@@ -1535,9 +1538,9 @@ watch(
   flex-direction: column;
   padding: 0;
   overflow: hidden;
-  background: #fff;
-  border: 2px solid var(--border, #e5e7eb);
-  border-radius: 8px;
+  background: var(--tb-color-surface, #fff);
+  border: 2px solid var(--tb-color-border, #e4e7ec);
+  border-radius: var(--tb-radius-md, 10px);
   cursor: pointer;
   /* 固定高度：图片 1:1 + 两行文字 + 操作条，避免名称换行把卡片撑成长条 */
   height: 100%;
@@ -1549,7 +1552,7 @@ watch(
 }
 
 .picker-card--active {
-  border-color: var(--primary, #2563eb);
+  border-color: var(--tb-color-primary, #2563eb);
 }
 
 /* 卡片整体浮起，和官网素材中心的观感靠近 */

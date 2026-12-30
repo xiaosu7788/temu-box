@@ -1843,3 +1843,91 @@ def test_channel_capability_matrix_includes_stream_and_model_constraints():
             logical = session.get(ImageLogicalModel, model)
             if logical:
                 session.delete(logical)
+
+
+def test_channel_model_categories_classify_each_model_and_filter_image_routing():
+    models = [
+        "gpt-image-2.6",
+        "gpt-6.1",
+        "vision-analyzer",
+        "custom-media",
+    ]
+    channel = None
+    with SessionLocal() as session:
+        original_overrides = image_studio._model_category_overrides(session)
+    try:
+        channel = image_studio.save_channel({
+            "name": "混合模型渠道",
+            "provider": "openai-compatible",
+            "protocol": "openai",
+            "base_url": "https://mixed.example.test/v1",
+            "model": models[0],
+            "models": models[:3],
+        })
+        categories = channel["model_categories"]
+        assert categories["gpt-image-2.6"] == {"category": "image", "source": "auto"}
+        assert categories["gpt-6.1"] == {"category": "text", "source": "auto"}
+        assert categories["vision-analyzer"] == {"category": "vision", "source": "auto"}
+
+        available = image_studio.availability()
+        assert "gpt-image-2.6" in available["models"]
+        assert "gpt-6.1" not in available["models"]
+        assert "vision-analyzer" not in available["models"]
+        logical_ids = {item["id"] for item in image_studio.sync_logical_models()}
+        assert "gpt-image-2.6" in logical_ids
+        assert "gpt-6.1" not in logical_ids
+        assert "vision-analyzer" not in logical_ids
+
+        updated = image_studio.save_channel({
+            "name": "混合模型渠道",
+            "provider": "openai-compatible",
+            "protocol": "openai",
+            "base_url": "https://mixed.example.test/v1",
+            "model": "gpt-image-2.6",
+            "models": models,
+            "model_categories": {
+                "custom-media": "image",
+                "gpt-6.1": "vision",
+            },
+        }, channel["id"])
+        assert updated["model_categories"]["custom-media"] == {
+            "category": "image",
+            "source": "manual",
+        }
+        assert updated["model_categories"]["gpt-6.1"] == {
+            "category": "vision",
+            "source": "manual",
+        }
+        image_models = image_studio.availability()["models"]
+        assert "gpt-image-2.6" in image_models
+        assert "custom-media" in image_models
+        assert "gpt-6.1" not in image_models
+
+        image_studio.save_channel({
+            "name": "混合模型渠道",
+            "provider": "openai-compatible",
+            "protocol": "openai",
+            "base_url": "https://mixed.example.test/v1",
+            "model": "gpt-image-2.6",
+            "models": models,
+            "model_categories": {
+                "custom-media": "image",
+                "gpt-6.1": "vision",
+                "gpt-image-2.6": "text",
+            },
+        }, channel["id"])
+        available = image_studio.availability()
+        assert available["models"] == ["custom-media"]
+        assert available["model"] == "custom-media"
+        logical_ids = {item["id"] for item in image_studio.sync_logical_models()}
+        assert "custom-media" in logical_ids
+        assert "gpt-image-2.6" not in logical_ids
+    finally:
+        if channel is not None:
+            image_studio.delete_channel(channel["id"])
+        with SessionLocal.begin() as session:
+            image_studio._save_model_category_overrides(session, original_overrides)
+            for model in models:
+                logical = session.get(ImageLogicalModel, model)
+                if logical:
+                    session.delete(logical)

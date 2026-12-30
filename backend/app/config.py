@@ -92,6 +92,9 @@ UPDATER_ACTION_TIMEOUT = max(3, int(os.environ.get("UPDATER_ACTION_TIMEOUT", "20
 STORE_BRIDGE_URL = os.environ.get("STORE_BRIDGE_URL", "").rstrip("/")
 STORE_BRIDGE_TOKEN = os.environ.get("STORE_BRIDGE_TOKEN", "").strip()
 STORE_BRIDGE_TIMEOUT = max(5, int(os.environ.get("STORE_BRIDGE_TIMEOUT", "30")))
+PI_AGENT_URL = os.environ.get("PI_AGENT_URL", "").strip().rstrip("/")
+PI_AGENT_TOKEN = os.environ.get("PI_AGENT_TOKEN", "").strip()
+PI_AGENT_TIMEOUT = max(30, int(os.environ.get("PI_AGENT_TIMEOUT", "600")))
 # 登录链路要跑 anti-content + 换码，实测 0.2~3.4s，偶发慢，给足超时
 STORE_LOGIN_TIMEOUT = max(10, int(os.environ.get("STORE_LOGIN_TIMEOUT", "120")))
 # 「记住密码」的 AES-GCM 密钥（base64 32 字节）；留空则该功能关闭

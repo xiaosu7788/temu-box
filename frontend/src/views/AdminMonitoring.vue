@@ -1,14 +1,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { QuestionFilled, Refresh } from '@element-plus/icons-vue'
-import { useRouter } from 'vue-router'
 import { getAdminMonitoring } from '../api'
 import { notifyError } from '../feedback'
 import AnimatedNumber from '../components/AnimatedNumber.vue'
 import AdminPageHeader from '../components/AdminPageHeader.vue'
 import type { MonitoringSnapshot, TaskPoolStats } from '../types'
 
-const router = useRouter()
 const loading = ref(false)
 const data = ref<MonitoringSnapshot | null>(null)
 const autoRefresh = ref(true)
@@ -125,7 +123,7 @@ onBeforeUnmount(() => {
 <template>
   <div class="admin-page admin-monitoring-page">
     <section class="section-band">
-      <AdminPageHeader title="系统监控" description="磁盘、内存与后台任务队列运行状态">
+      <AdminPageHeader>
         <template #actions>
           <el-checkbox v-model="autoRefresh" label="30秒自动刷新" />
           <span v-if="autoRefresh" class="countdown-hint">{{ countdown }}s 后刷新</span>
@@ -216,7 +214,7 @@ onBeforeUnmount(() => {
             <li>执行中：<AnimatedNumber :value="data.task_pools.orders.active" /> / 并发 {{ data.task_pools.orders.workers }}</li>
             <li>队列上限：{{ data.task_pools.orders.queue_limit }}</li>
           </ul>
-          <div class="card-link" @click="router.push('/admin/tasks')">查看任务记录 →</div>
+          <router-link to="/admin/tasks" class="card-link">查看任务记录 →</router-link>
         </el-card>
 
         <el-card shadow="never" class="monitor-card clickable" :class="{ pulse: pulsing }">
@@ -239,7 +237,7 @@ onBeforeUnmount(() => {
             <li>执行中：<AnimatedNumber :value="data.task_pools.activities.active" /> / 并发 {{ data.task_pools.activities.workers }}</li>
             <li>队列上限：{{ data.task_pools.activities.queue_limit }}</li>
           </ul>
-          <div class="card-link" @click="router.push('/admin/tasks')">查看任务记录 →</div>
+          <router-link to="/admin/tasks" class="card-link">查看任务记录 →</router-link>
         </el-card>
       </div>
 
@@ -275,11 +273,11 @@ onBeforeUnmount(() => {
 }
 .monitor-card {
   text-align: center;
-  transition: transform .25s ease, box-shadow .25s ease;
+  transition: transform var(--tb-motion-base, 180ms) var(--tb-ease-out, ease), box-shadow var(--tb-motion-base, 180ms) ease;
 }
 .monitor-card:hover {
-  transform: translateY(-3px);
-  box-shadow: 0 8px 24px rgba(16, 24, 40, .1);
+  transform: translateY(-2px);
+  box-shadow: var(--tb-shadow-md, 0 8px 24px rgba(16, 24, 40, .08));
 }
 .monitor-card.clickable:hover {
   cursor: pointer;
@@ -302,7 +300,7 @@ onBeforeUnmount(() => {
   font-weight: 600;
 }
 .card-hint {
-  color: #98a2b3;
+  color: var(--tb-color-text-placeholder, #98a2b3);
   cursor: help;
   margin-left: auto;
 }
@@ -313,12 +311,12 @@ onBeforeUnmount(() => {
 }
 .gauge-unit {
   font-size: 12px;
-  color: #98a2b3;
+  color: var(--tb-color-text-placeholder, #98a2b3);
   margin-left: 2px;
 }
 .gauge-label {
   font-size: 12px;
-  color: #98a2b3;
+  color: var(--tb-color-text-placeholder, #98a2b3);
 }
 .metric-list {
   list-style: none;
@@ -326,32 +324,43 @@ onBeforeUnmount(() => {
   padding: 0;
   text-align: left;
   font-size: 13px;
-  color: #475467;
+  color: var(--tb-color-text-secondary, #475467);
   display: grid;
   gap: 4px;
 }
 .metric-path {
   word-break: break-all;
-  color: #98a2b3;
+  color: var(--tb-color-text-placeholder, #98a2b3);
   font-size: 12px;
 }
 .card-link {
+  display: inline-flex;
+  align-items: center;
   margin-top: 12px;
+  padding: 4px 10px;
   font-size: 13px;
-  color: var(--el-color-primary);
-  cursor: pointer;
+  font-weight: 500;
+  color: var(--tb-color-primary, #2563eb);
+  text-decoration: none;
+  border-radius: var(--tb-radius-sm, 8px);
   text-align: center;
+  transition: color var(--tb-motion-fast, 120ms) ease, background-color var(--tb-motion-fast, 120ms) ease;
 }
 .card-link:hover {
-  text-decoration: underline;
+  color: var(--tb-color-primary-hover, #1d4ed8);
+  background: var(--tb-color-primary-soft, #eef4ff);
+}
+.card-link:focus-visible {
+  outline: 2px solid rgba(37, 99, 235, .32);
+  outline-offset: 2px;
 }
 /* 刷新成功的短暂脉冲 */
 .monitor-card.pulse {
   animation: card-pulse .9s ease;
 }
 @keyframes card-pulse {
-  0% { box-shadow: 0 0 0 0 rgba(64, 158, 255, .35); }
-  100% { box-shadow: 0 0 0 10px rgba(64, 158, 255, 0); }
+  0% { box-shadow: 0 0 0 0 rgba(37, 99, 235, .32); }
+  100% { box-shadow: 0 0 0 10px rgba(37, 99, 235, 0); }
 }
 /* 达到告警阈值时的呼吸高亮 */
 .monitor-card.alert {
@@ -361,17 +370,17 @@ onBeforeUnmount(() => {
   animation: none;
 }
 @keyframes alert-breathe {
-  0%, 100% { box-shadow: 0 0 0 1px rgba(245, 108, 108, .45); }
-  50% { box-shadow: 0 0 0 5px rgba(245, 108, 108, .12); }
+  0%, 100% { box-shadow: 0 0 0 1px rgba(217, 45, 32, .42); }
+  50% { box-shadow: 0 0 0 5px rgba(217, 45, 32, .1); }
 }
 .countdown-hint {
   font-size: 12px;
-  color: #98a2b3;
+  color: var(--tb-color-text-placeholder, #98a2b3);
   min-width: 62px;
 }
 .last-updated {
   font-size: 12px;
-  color: #98a2b3;
+  color: var(--tb-color-text-placeholder, #98a2b3);
 }
 /* 数据库心跳指示点 */
 .db-status {
@@ -385,21 +394,21 @@ onBeforeUnmount(() => {
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: #67c23a;
+  background: var(--tb-color-success, #16855b);
 }
 .heartbeat-dot::after {
   content: '';
   position: absolute;
   inset: -3px;
   border-radius: 50%;
-  border: 2px solid #67c23a;
+  border: 2px solid var(--tb-color-success, #16855b);
   animation: heartbeat 1.8s ease-out infinite;
 }
 .heartbeat-dot.bad {
-  background: #f56c6c;
+  background: var(--tb-color-danger, #d92d20);
 }
 .heartbeat-dot.bad::after {
-  border-color: #f56c6c;
+  border-color: var(--tb-color-danger, #d92d20);
 }
 @keyframes heartbeat {
   0% { transform: scale(.5); opacity: .9; }

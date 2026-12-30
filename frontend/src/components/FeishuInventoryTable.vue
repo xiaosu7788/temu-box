@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { Picture } from '@element-plus/icons-vue'
 import type { SkuResult } from '../types'
-import { formatFeishuField } from '../feishuFormat'
+import { formatFeishuField, imagePreviewUrl, isLinkValue, linkHref } from '../feishuFormat'
 import CopyableText from './CopyableText.vue'
 
 const props = defineProps<{
@@ -12,6 +13,7 @@ const props = defineProps<{
   columnSortable?: boolean
   columnWidths?: Record<string, number>
   columnResizable?: boolean
+  emptyText?: string
 }>()
 
 const emit = defineEmits<{
@@ -250,9 +252,56 @@ function cellText(row: SkuResult, column: string) {
   return '-'
 }
 
-function isUrl(value: string) {
-  return /^https?:\/\//i.test(value.trim())
+interface DisplayCell {
+  text: string
+  imageUrl: string
+  link: string
+  copyable: boolean
+  empty: boolean
 }
+
+interface DisplayRow {
+  row: SkuResult
+  cells: Record<string, DisplayCell>
+}
+
+const NUMERIC_TEXT = /^[¥$€£]?\s*-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?$/
+
+const tableModel = computed(() => {
+  const columns = effectiveColumns.value
+  const stats = new Map<string, { numeric: number; filled: number }>()
+  const rows: DisplayRow[] = props.items.map((row) => {
+    const cells: Record<string, DisplayCell> = {}
+    for (const column of columns) {
+      const text = cellText(row, column)
+      const imageUrl = imagePreviewUrl(text)
+      const trimmed = text.trim()
+      cells[column] = {
+        text,
+        imageUrl,
+        link: imageUrl || (isLinkValue(text) ? linkHref(text) : ''),
+        copyable: isSkuColumn(column),
+        empty: trimmed === '-' || trimmed === '',
+      }
+      if (trimmed && trimmed !== '-') {
+        const stat = stats.get(column) || { numeric: 0, filled: 0 }
+        stat.filled += 1
+        if (NUMERIC_TEXT.test(trimmed)) stat.numeric += 1
+        stats.set(column, stat)
+      }
+    }
+    return { row, cells }
+  })
+  const numericColumns = new Set<string>()
+  for (const [column, stat] of stats) {
+    if (stat.filled >= 2 && stat.numeric / stat.filled >= 0.6) numericColumns.add(column)
+  }
+  return { rows, numericColumns }
+})
+
+const displayRows = computed(() => tableModel.value.rows)
+const numericColumns = computed(() => tableModel.value.numericColumns)
+
 </script>
 
 <template>
@@ -263,15 +312,15 @@ function isUrl(value: string) {
   >
   <el-table
     v-loading="loading"
-    :data="items"
+    :data="displayRows"
     height="100%"
     :border="columnResizable"
     scrollbar-always-on
     stripe
   >
-    <el-table-column label="详情" width="78" fixed="left" align="center">
+    <el-table-column label="详情" width="76" fixed="left" align="center">
       <template #default="{ row }">
-        <el-button link type="primary" @click="emit('detail', row)">详情</el-button>
+        <button type="button" class="inventory-detail-chip" @click="emit('detail', row.row)">详情</button>
       </template>
     </el-table-column>
     <el-table-column
@@ -280,6 +329,8 @@ function isUrl(value: string) {
       :label="column"
       :width="columnWidth(column)"
       :min-width="columnWidth(column) ? undefined : columnMinWidth(column)"
+      :align="numericColumns.has(column) ? 'right' : undefined"
+      :header-align="numericColumns.has(column) ? 'right' : undefined"
       :resizable="false"
       show-overflow-tooltip
     >
@@ -310,19 +361,37 @@ function isUrl(value: string) {
         </div>
       </template>
       <template #default="{ row }">
-        <CopyableText v-if="isSkuColumn(column)" :text="cellText(row, column)" />
+        <CopyableText v-if="row.cells[column].copyable" :text="row.cells[column].text" />
+        <el-image
+          v-else-if="row.cells[column].imageUrl"
+          class="inventory-thumb"
+          :src="row.cells[column].imageUrl"
+          :preview-src-list="[row.cells[column].imageUrl]"
+          :initial-index="0"
+          fit="cover"
+          loading="lazy"
+          preview-teleported
+          hide-on-click-modal
+        >
+          <template #error>
+            <div class="inventory-thumb__error"><el-icon><Picture /></el-icon></div>
+          </template>
+        </el-image>
         <a
-          v-else-if="isUrl(cellText(row, column))"
+          v-else-if="row.cells[column].link"
           class="inventory-link"
-          :href="cellText(row, column)"
+          :href="row.cells[column].link"
           target="_blank"
           rel="noopener noreferrer"
         >
           打开链接
         </a>
-        <span v-else>{{ cellText(row, column) }}</span>
+        <span v-else :class="{ 'inventory-cell-empty': row.cells[column].empty }">{{ row.cells[column].text }}</span>
       </template>
     </el-table-column>
+    <template #empty>
+      <el-empty :image-size="64" :description="emptyText || '暂无数据'" />
+    </template>
   </el-table>
   <div ref="resizeGuideRef" class="column-resize-guide" />
   </div>
@@ -333,6 +402,121 @@ function isUrl(value: string) {
   position: relative;
   height: 100%;
   min-height: 0;
+  background: var(--tb-color-surface, #fff);
+}
+
+.feishu-table-wrap :deep(.el-table) {
+  --el-table-border-color: #eef1f5;
+  --el-table-header-bg-color: #f8fafc;
+  --el-table-row-hover-bg-color: #f3f7ff;
+  --el-table-tr-bg-color: #fff;
+  background: transparent;
+  color: #344054;
+  font-size: 13px;
+}
+
+.feishu-table-wrap :deep(.el-table__inner-wrapper::before) {
+  display: none;
+}
+
+.feishu-table-wrap :deep(th.el-table__cell) {
+  height: 40px;
+  padding: 0;
+  color: #5b6472;
+  background: #f8fafc;
+  border-bottom: 1px solid #e8edf4;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: .01em;
+}
+
+.feishu-table-wrap :deep(td.el-table__cell) {
+  height: 44px;
+  padding: 0;
+  color: #344054;
+  background: #fff;
+  border-bottom: 1px solid #f0f3f7;
+}
+
+.feishu-table-wrap :deep(.el-table__row--striped td.el-table__cell) {
+  background: #fbfcfe;
+}
+
+.feishu-table-wrap :deep(.el-table__body tr:hover > td.el-table__cell) {
+  background: #f3f7ff;
+}
+
+.feishu-table-wrap :deep(.cell) {
+  padding: 0 12px;
+  line-height: 1.45;
+}
+
+.feishu-table-wrap :deep(.el-table-fixed-column--left) {
+  box-shadow: inset -1px 0 0 #eef1f5;
+}
+
+.feishu-table-wrap :deep(th.el-table-fixed-column--left) {
+  background: #f8fafc;
+}
+
+.feishu-table-wrap :deep(.is-right .cell) {
+  font-variant-numeric: tabular-nums;
+}
+
+.feishu-table-wrap :deep(.el-scrollbar__bar.is-horizontal) {
+  height: 8px;
+  bottom: 2px;
+}
+
+.feishu-table-wrap :deep(.el-scrollbar__thumb) {
+  background: #c9d3e0;
+  border-radius: 999px;
+  opacity: 1;
+}
+
+.feishu-table-wrap :deep(.el-scrollbar__thumb:hover) {
+  background: #94a3b8;
+}
+
+.inventory-detail-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 10px;
+  color: #475467;
+  background: #f2f5f9;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  transition: color 140ms ease, background-color 140ms ease, transform 140ms ease;
+}
+
+.inventory-detail-chip:hover {
+  color: #1d4ed8;
+  background: #e8f0ff;
+}
+
+.inventory-detail-chip:active {
+  transform: scale(.97);
+}
+
+.inventory-detail-chip:focus-visible {
+  outline: 2px solid rgba(37, 99, 235, .4);
+  outline-offset: 1px;
+}
+
+.feishu-table-wrap :deep(.el-table__row:hover) .inventory-detail-chip {
+  color: #1d4ed8;
+  background: #e8f0ff;
+}
+
+.inventory-cell-empty {
+  color: #b0b8c4;
 }
 
 .column-header-wrap {
@@ -351,13 +535,17 @@ function isUrl(value: string) {
   text-overflow: ellipsis;
   white-space: nowrap;
   user-select: none;
-  padding: 2px 4px;
-  border-radius: 3px;
-  transition: background-color 0.12s ease, box-shadow 0.12s ease;
+  padding: 2px 5px;
+  border-radius: var(--tb-radius-xs, 6px);
+  transition: background-color 140ms ease, box-shadow 140ms ease;
 }
 
 .column-header.is-sortable {
   cursor: grab;
+}
+
+.column-header.is-sortable:hover {
+  background: rgba(37, 99, 235, .06);
 }
 
 .column-header.is-sortable:active {
@@ -369,8 +557,8 @@ function isUrl(value: string) {
 }
 
 .column-header.is-drop-target {
-  background: #dbeafe;
-  box-shadow: inset 2px 0 0 #2563eb;
+  background: var(--tb-color-primary-soft, #eef4ff);
+  box-shadow: inset 2px 0 0 var(--tb-color-primary, #2563eb);
 }
 
 .column-resize-handle {
@@ -385,7 +573,7 @@ function isUrl(value: string) {
 
 .column-resize-handle:hover,
 .column-resize-handle:active {
-  background: rgba(37, 99, 235, 0.22);
+  background: rgba(37, 99, 235, .24);
 }
 
 .column-resize-guide {
@@ -393,17 +581,78 @@ function isUrl(value: string) {
   z-index: 3000;
   display: none;
   width: 2px;
-  background: #2563eb;
+  background: var(--tb-color-primary, #2563eb);
   pointer-events: none;
   box-shadow: 0 0 0 1px rgba(37, 99, 235, 0.12);
 }
 
 .inventory-link {
-  color: #2563eb;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  margin: -2px -6px;
+  color: var(--tb-color-primary, #2563eb);
+  border-radius: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
   text-decoration: none;
+  transition: color 140ms ease, background-color 140ms ease;
 }
 
 .inventory-link:hover {
-  text-decoration: underline;
+  color: var(--tb-color-primary-hover, #1d4ed8);
+  background: #eef4ff;
+}
+
+.inventory-link:focus-visible {
+  outline: 2px solid rgba(37, 99, 235, .35);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.inventory-thumb {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  vertical-align: middle;
+  width: 34px;
+  height: 34px;
+  overflow: hidden;
+  background: #f7f9fc;
+  border: 1px solid #e6ebf2;
+  border-radius: 8px;
+  transition: transform 180ms var(--tb-ease-out, cubic-bezier(.22, 1, .36, 1)), box-shadow 180ms ease, border-color 140ms ease;
+}
+
+.inventory-thumb :deep(.el-image__inner) {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.inventory-thumb:hover {
+  border-color: rgba(37, 99, 235, .32);
+  transform: scale(1.06);
+  box-shadow: 0 6px 16px rgba(15, 23, 42, .14);
+}
+
+.inventory-thumb__error {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  color: #98a2b3;
+  background: #f5f7fa;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .inventory-detail-chip,
+  .inventory-link,
+  .inventory-thumb,
+  .column-header {
+    transition: none;
+  }
 }
 </style>

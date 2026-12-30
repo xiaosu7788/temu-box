@@ -64,7 +64,7 @@ onMounted(load)
 <template>
   <div class="admin-page">
     <section class="section-band">
-      <AdminPageHeader title="权限组" description="保存常用的功能权限组合；套用到用户后是独立快照，后续修改权限组不会改动已有用户。">
+      <AdminPageHeader>
         <template #actions>
           <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
           <el-button type="primary" :icon="Plus" @click="openCreate">新建权限组</el-button>
@@ -72,7 +72,7 @@ onMounted(load)
       </AdminPageHeader>
 
       <el-empty v-if="!loading && !groups.length" description="还没有权限组，创建后可在用户权限设置中一键套用" />
-      <el-table v-else :data="groups" v-loading="loading" stripe>
+      <el-table v-else :data="groups" v-loading="loading" stripe scrollbar-always-on>
         <el-table-column prop="name" label="权限组名称" min-width="180" />
         <el-table-column prop="description" label="说明" min-width="240">
           <template #default="scope"><span :class="{ 'table-muted': !scope.row.description }">{{ scope.row.description || '—' }}</span></template>

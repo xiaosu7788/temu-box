@@ -17,7 +17,7 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from sqlalchemy import delete, func, select
 
@@ -35,18 +35,23 @@ from app.database import (
     SYSTEM_COMPANY_ID,
     SessionLocal,
 )
-from app.services import image_brand_assets, image_studio
+from app.services import ecom_skill, image_brand_assets, image_studio, pi_agent
 
 logger = logging.getLogger(__name__)
 
 TEMPLATE_DIR = Path(__file__).resolve().parents[1] / "ecom_templates"
 ECOM_SETTINGS_KEY = "image_ecom_settings"
+ECOM_CHAT_DRAFT_KEY = "image_ecom_chat_draft"
+ECOM_CHAT_SUMMARY_KEY = "image_ecom_chat_summary"
 ECOM_SETTINGS_DEFAULTS = {
     "default_package_key": "full",
     "default_candidate_count": 1,
     "analysis_channel_id": "",
     "analysis_model": "",
+    "vision_channel_id": "",
+    "vision_model": "",
     "analysis_path": "chat/completions",
+    "assistant_capabilities": {},
     "qa_enabled": True,
     "disabled_template_ids": [],
     "disabled_package_keys": [],
@@ -94,6 +99,7 @@ ECOM_SETTINGS_DEFAULTS = {
 }
 ECOM_AI_TIMEOUT_SECONDS = 90
 ECOM_AI_TOTAL_TIMEOUT_SECONDS = 120
+ECOM_AI_VISION_MAX_TOKENS = 800
 ECOM_AI_RESPONSE_MAX_BYTES = 2 * 1024 * 1024
 ECOM_AI_IMAGE_MAX_SIDE = 1024
 ECOM_AI_IMAGE_QUALITY = 80
@@ -102,11 +108,27 @@ ECOM_AI_DEFAULT_MAX_TOKENS = 1600
 ECOM_AI_ANALYZE_MAX_TOKENS = 2400
 ECOM_AI_BLUEPRINT_MAX_TOKENS = 4096
 ECOM_AI_PLAN_MAX_TOKENS = 4096
+ECOM_PROMPT_TARGET_MAX = 6000
+ECOM_FINAL_PROMPT_TARGET_MAX = 4200
+ECOM_FINAL_PROMPT_TEXT_MAX = 4800
 ECOM_WORKFLOW_MODES = {"batch", "step", "auto"}
 ECOM_WORKFLOW_DEFAULT_MAX_RETRIES = 2
 ECOM_WORKFLOW_REVIEW_MAX_TOKENS = 1800
 ECOM_WORKFLOW_REPLAN_MAX_TOKENS = 3200
 ECOM_WORKFLOW_DEFAULT_MAX_REPLANS = 1
+ECOM_CHAT_AGENT_MAX_ITERATIONS = 3
+ECOM_CHAT_HISTORY_LIMIT = 80
+ECOM_CHAT_HISTORY_ITEM_MAX = 2000
+ECOM_CHAT_HISTORY_STORAGE_LIMIT = 300
+ECOM_CHAT_PRESENTATION_MAX_BYTES = 180_000
+ECOM_CHAT_STATE_MAX_BYTES = 500_000
+ECOM_CHAT_ACTIVE_WINDOW = 40
+ECOM_CHAT_SUMMARY_BATCH = 20
+ECOM_CHAT_SUMMARY_MAX = 6000
+ECOM_CHAT_MESSAGE_MAX = 2000
+ECOM_CHAT_AGENT_REPLY_MAX = 6000
+ECOM_CHAT_AGENT_IMAGE_WAIT_SECONDS = 180
+_VISUAL_PLAN_PROMPT_MODES = {"compiled", "direct"}
 _ADAPTIVE_RETRY_CODES = frozenset({
     "CAMERA_ANGLE_MISMATCH",
     "COMPOSITION_SUBJECT_RATIO",
@@ -128,6 +150,13 @@ _ADAPTIVE_RECOVERY_LOCK = threading.Lock()
 ECOM_ASSIST_TASK_RETENTION = timedelta(hours=1)
 ECOM_ASSIST_TASK_CONCURRENCY = 4
 _ASSIST_TASK_SEMAPHORE = threading.BoundedSemaphore(ECOM_ASSIST_TASK_CONCURRENCY)
+_ASSIST_TASK_STREAM_LOCK = threading.Lock()
+_ASSIST_TASK_STREAM_TEXT: dict[str, str] = {}
+_ASSIST_TASK_CANCEL_EVENTS: dict[str, threading.Event] = {}
+_AGENT_GENERATION_LOCK = threading.Lock()
+_AGENT_GENERATION_PENDING: dict[str, dict] = {}
+_AGENT_GENERATION_LIMIT = 400
+_HIDDEN_AGENT_PROGRESS_TOOLS = {"get_template", "generate_image"}
 QUALITY_LEARNING_MIN_RUNS = 3
 MODULE_LABELS = {"hero": "主图", "detail": "详情页", "marketing": "营销图"}
 TEMPLATE_GROUPS = {
@@ -230,25 +259,6 @@ SLOT_PROFILES = {
             "Medium product framing with the product occupying about 35–38% of the frame and at least 35% breathing space. Warm natural window light, commercial lifestyle photography. No people."
         ),
     },
-    "hero-04": {
-        "category": "front",
-        "shot": "matched vertical split comparison at identical camera scale",
-        "background_mode": "light",
-        "layout": "comparison",
-        "labels_en": ["Ordinary Option", "Our Product"],
-        "labels_zh": ["普通方案", "本产品"],
-        "directive": (
-            "Clean vertical split-screen comparison on {bg}. Left half: one ordinary competing model of the exact same product type as {product}, with a simpler conventional construction and a clearly different silhouette or component layout. It must remain immediately recognizable as the same type of product and never become an unrelated object. Use muted neutral tones and never make a recolored copy of the reference product. "
-            "Right half: the exact product from the reference image, slightly larger, sharper and more refined. Keep the same camera scale and lighting on both sides, with a thin vertical divider. "
-            "Never duplicate the exact reference product on the left. Products occupy about 40% of the total frame with generous whitespace."
-        ),
-        "directive_ai": (
-            "Clean vertical split-screen comparison infographic on {bg}. Left half: one ordinary competing model of the exact same product type as {product}, with a simpler conventional construction and a visibly different silhouette or component layout. It must remain the same type of product and never an unrelated object. Use muted neutral gray tones. "
-            "Right half: the exact product from the reference image, sharper and more refined. Thin vertical divider, aligned camera scale and lighting, products occupy 40% total. "
-            "Add the two provided labels as clean rounded comparison labels above their sides. Airy editorial commercial photography, no extra text."
-        ),
-        "negative": "different product type on left, unrelated object on left, mismatched product category between comparison sides, same product on both sides, duplicated reference product, identical silhouette on both sides, recolored reference product, identical component layout, mismatched perspective",
-    },
     "hero-05": {
         "category": "front",
         "shot": "commercial campaign hero with a clear product stage and generous negative space",
@@ -291,34 +301,6 @@ SLOT_PROFILES = {
             "Arrange four thin-line feature icons with the provided short labels around the product, two on each side, using the same restrained accent color and rounded label style. "
             "Airy premium editorial layout with generous whitespace, no dense body text and no extra copy."
         ),
-    },
-    "detail-02": {
-        "category": "side",
-        "shot": "clean 90-degree side-profile product view beside abstract pain-point cues",
-        "background_mode": "light",
-        "layout": "pain-points",
-        "content_fields": ("feature_list",),
-        "labels_en": ["Pain Points", "Our Product"],
-        "labels_zh": ["使用烦恼", "解决方案"],
-        "directive": (
-            "E-commerce infographic pain-point comparison base on {bg}. Reserve the top 20% for a fixed headline. "
-            "Left 44%: keep a calm, uniform empty column for three fixed pain-point rows; do not draw icons, tiles or text there. "
-            "Right 56%: the exact product from the reference image in a clean 90-degree side profile, occupying about 32% of the frame. "
-            "Keep the bottom edge clean and open; no benefit strip and no CTA button."
-        ),
-        "directive_no_copy": (
-            "E-commerce pain-point comparison base on {bg}. Reserve the top 20% for fixed headline and labels. "
-            "Left half: three restrained muted monochrome problem-symbol outlines in simple rounded tiles, evenly stacked and connected by thin arrows toward the right. "
-            "Right half: the exact product from the reference image in a clean 90-degree side profile, occupying about 30% of the frame. "
-            "Keep the bottom edge clean and open; do not draw a bottom benefit strip, benefit badges or icons beyond those three problem-symbol outlines."
-        ),
-        "directive_ai": (
-            "E-commerce pain-point infographic on a clean light {bg} background. Top: the provided headline in dark typography. "
-            "Left column: three stacked thin-line problem icons inside soft rounded tiles, each paired with the provided short pain-point label, with thin arrows pointing right. "
-            "Right column: the exact product from the reference image in a clean 90-degree side profile, occupying 30% of the frame, with the provided product label. "
-            "Restrained neutral palette with one accent color, generous whitespace, and no bottom benefit strip or extra text."
-        ),
-        "negative": "reference product duplicated in the pain-point column",
     },
     "detail-03": {
         "category": "top",
@@ -464,10 +446,8 @@ _SLOT_PROFILE_TEMPLATE_IDS = {
     "hero-01": "hero-image",
     "hero-02": "detail-macro",
     "hero-03": "lifestyle-scene",
-    "hero-04": "before-after",
     "hero-05": "poster-banner",
     "detail-01": "hero-image",
-    "detail-02": "before-after",
     "detail-03": "detail-macro",
     "detail-04": "infographic",
     "detail-05": "size-spec",
@@ -1131,12 +1111,24 @@ def _read_ecom_settings(session) -> dict:
         stored.get("disabled_package_keys"),
         custom_packages,
     )
+    stored_capabilities = (
+        stored.get("assistant_capabilities")
+        if isinstance(stored.get("assistant_capabilities"), dict)
+        else {}
+    )
     settings = {
         "default_package_key": _text(stored.get("default_package_key"), 64),
         "default_candidate_count": max(1, min(image_studio.IMAGE_COUNT_MAX, default_candidate_count)),
         "analysis_channel_id": _text(stored.get("analysis_channel_id"), 64),
         "analysis_model": _text(stored.get("analysis_model"), 200),
+        "vision_channel_id": _text(stored.get("vision_channel_id"), 64),
+        "vision_model": _text(stored.get("vision_model"), 200),
         "analysis_path": analysis_path,
+        "assistant_capabilities": {
+            key: bool(value)
+            for key, value in stored_capabilities.items()
+            if key in {"tools", "vision", "stream"} and isinstance(value, bool)
+        },
         "qa_enabled": stored.get("qa_enabled", True) is not False,
         "disabled_template_ids": disabled_template_ids,
         "disabled_package_keys": disabled_package_keys,
@@ -1187,10 +1179,156 @@ def _assistant_state(session, settings: dict) -> tuple[dict, Optional[ImageChann
         or (channel.protocol or "openai") == "stable-diffusion"
     ):
         reason = "电商策划模型需要 OpenAI 兼容渠道。"
+    try:
+        skill_state = {"available": True, **ecom_skill.metadata()}
+    except (OSError, ValueError) as exc:
+        skill_state = {
+            "available": False,
+            "error": str(exc)[:240],
+        }
     return (
-        {"configured": not reason, "reason": reason, "model": model},
+        {
+            "configured": not reason,
+            "reason": reason,
+            "model": model,
+            "vision_channel_id": settings.get("vision_channel_id", ""),
+            "vision_model": settings.get("vision_model") or model,
+            "capabilities": dict(settings.get("assistant_capabilities") or {}),
+            "runtime": "pi",
+            "pi_available": pi_agent.available(),
+            "skill": skill_state,
+        },
         channel,
     )
+
+
+def _assistant_channel_payload(channel: ImageChannel) -> dict:
+    try:
+        api_key = (
+            image_studio.credential_cipher.decrypt(channel.api_key_ciphertext)
+            if channel.api_key_ciphertext
+            else ""
+        )
+    except image_studio.credential_cipher.CredentialError as exc:
+        raise image_studio.ImageStudioError(
+            "渠道密钥无法解密，请管理员重新保存渠道密钥。",
+            "IMAGE_ECOM_AI_CHANNEL_INVALID",
+        ) from exc
+    return {
+        "provider": channel.provider,
+        "base_url": channel.base_url or "",
+        "auth_mode": channel.auth_mode or "bearer",
+        "auth_header": channel.auth_header or "",
+        "auth_prefix": channel.auth_prefix or "",
+        "api_key": api_key,
+    }
+
+
+def _vision_model_for_channel(
+    session,
+    settings: dict,
+    channel: ImageChannel,
+    fallback: Optional[ImageChannel] = None,
+) -> str:
+    models = image_studio._channel_models(channel)
+    explicit = _text(settings.get("vision_model"), 200)
+    analysis_model = _text(settings.get("analysis_model"), 200)
+    same_as_analysis = bool(fallback is not None and channel.id == fallback.id)
+    categories, _ = image_studio._channel_model_categories(
+        channel,
+        image_studio._model_category_overrides(session),
+    )
+    if explicit:
+        if explicit not in models:
+            return ""
+        if same_as_analysis and explicit == analysis_model:
+            return explicit
+        return explicit if (categories.get(explicit) or {}).get("category") == "vision" else ""
+    if same_as_analysis and analysis_model in models:
+        return analysis_model
+    return next(
+        (
+            model
+            for model in models
+            if (categories.get(model) or {}).get("category") == "vision"
+        ),
+        "",
+    )
+
+
+def _vision_route(
+    session,
+    settings: dict,
+    fallback: ImageChannel,
+) -> tuple[ImageChannel, str]:
+    channel_id = settings.get("vision_channel_id", "")
+    channel = session.get(ImageChannel, channel_id) if channel_id else None
+    if (
+        channel is not None
+        and channel.enabled
+        and channel.provider in {"fake", "openai-compatible"}
+        and (
+            channel.provider == "fake"
+            or (
+                channel.base_url
+                and (channel.protocol or "openai") != "stable-diffusion"
+            )
+        )
+    ):
+        model = _vision_model_for_channel(session, settings, channel, fallback)
+        if model:
+            return channel, model
+        logger.warning(
+            "视觉模型渠道“%s”没有可用视觉模型，回退到策划模型渠道。",
+            channel.name,
+        )
+    elif channel_id:
+        logger.warning("视觉模型渠道不可用，回退到策划模型渠道。")
+    model = _vision_model_for_channel(session, settings, fallback, fallback)
+    if not model:
+        raise image_studio.ImageStudioError(
+            "尚未配置可用的视觉模型，请先将策划模型渠道中的视觉模型分类为“视觉模型”。",
+            "IMAGE_ECOM_VISION_MODEL_INVALID",
+        )
+    return fallback, model
+
+
+def _vision_channel(
+    session,
+    settings: dict,
+    fallback: ImageChannel,
+) -> ImageChannel:
+    channel, _ = _vision_route(session, settings, fallback)
+    return channel
+
+
+def _record_assistant_capabilities(updates: Optional[dict]) -> None:
+    if not isinstance(updates, dict):
+        return
+    clean = {
+        key: bool(value)
+        for key, value in updates.items()
+        if key in {"tools", "vision", "stream"} and isinstance(value, bool)
+    }
+    if not clean:
+        return
+    try:
+        with SessionLocal.begin() as session:
+            row = session.get(AppSetting, (SYSTEM_COMPANY_ID, ECOM_SETTINGS_KEY))
+            if row is None:
+                return
+            stored = _json(row.value, {})
+            stored = dict(stored) if isinstance(stored, dict) else {}
+            current = stored.get("assistant_capabilities")
+            current = dict(current) if isinstance(current, dict) else {}
+            if all(current.get(key) is value for key, value in clean.items()):
+                return
+            current.update(clean)
+            stored["assistant_capabilities"] = current
+            row.value = json.dumps(stored, ensure_ascii=False)
+            row.updated_at = image_studio.now()
+    except Exception as exc:  # noqa: BLE001 - 能力缓存失败不能影响生图对话
+        logger.warning("记录策划渠道能力失败：%s", type(exc).__name__)
 
 
 def get_admin_settings() -> dict:
@@ -1200,6 +1338,7 @@ def get_admin_settings() -> dict:
         channels = session.scalars(
             select(ImageChannel).order_by(ImageChannel.priority, ImageChannel.created_at)
         ).all()
+        model_category_overrides = image_studio._model_category_overrides(session)
     _, _, template_map = _resolve_template_config(settings)
     disabled_ids = set(settings["disabled_template_ids"])
     templates = []
@@ -1250,25 +1389,34 @@ def get_admin_settings() -> dict:
             "builtin": bool(package.get("builtin")),
             "slots": slots,
         })
+    channel_items = []
+    for channel in channels:
+        if (
+            channel.provider not in {"fake", "openai-compatible"}
+            or (channel.protocol or "openai") == "stable-diffusion"
+        ):
+            continue
+        model_categories, manual_categories = image_studio._channel_model_categories(
+            channel,
+            model_category_overrides,
+        )
+        channel_items.append({
+            "id": channel.id,
+            "name": channel.name,
+            "provider": channel.provider,
+            "protocol": channel.protocol or "openai",
+            "enabled": bool(channel.enabled),
+            "models": image_studio._channel_models(channel),
+            "model_categories": model_categories,
+            "model_category_overrides": manual_categories,
+            "has_api_key": bool(channel.api_key_ciphertext),
+        })
     return {
         **settings,
         "assistant": assistant,
         "templates": templates,
         "packages": packages,
-        "channels": [
-            {
-                "id": channel.id,
-                "name": channel.name,
-                "provider": channel.provider,
-                "protocol": channel.protocol or "openai",
-                "enabled": bool(channel.enabled),
-                "models": image_studio._channel_models(channel),
-                "has_api_key": bool(channel.api_key_ciphertext),
-            }
-            for channel in channels
-            if channel.provider in {"fake", "openai-compatible"}
-            and (channel.protocol or "openai") != "stable-diffusion"
-        ],
+        "channels": channel_items,
     }
 
 
@@ -1287,12 +1435,81 @@ def save_admin_settings(payload: dict) -> dict:
     platform_rules = _normalize_platform_rules(payload.get("platform_rules"))
     channel_id = _text(payload.get("analysis_channel_id"), 64)
     analysis_model = _text(payload.get("analysis_model"), 200)
+    vision_channel_id = _text(payload.get("vision_channel_id"), 64)
+    vision_model = _text(payload.get("vision_model"), 200)
     try:
         analysis_path = image_studio._safe_channel_path(payload.get("analysis_path")) or ECOM_SETTINGS_DEFAULTS["analysis_path"]
     except image_studio.ImageStudioError as exc:
         raise image_studio.ImageStudioError("策划模型接口路径无效。", "IMAGE_ECOM_AI_PATH_INVALID") from exc
     with SessionLocal.begin() as session:
         existing = _read_ecom_settings(session)
+        if "vision_model" not in payload:
+            vision_model = existing.get("vision_model", "")
+        if "vision_channel_id" not in payload:
+            vision_channel_id = existing.get("vision_channel_id", "")
+        if vision_channel_id:
+            vision_channel = session.get(ImageChannel, vision_channel_id)
+            if (
+                vision_channel is None
+                or not vision_channel.enabled
+                or vision_channel.provider not in {"fake", "openai-compatible"}
+                or (
+                    vision_channel.provider != "fake"
+                    and (
+                        not vision_channel.base_url
+                        or (vision_channel.protocol or "openai") == "stable-diffusion"
+                    )
+                )
+            ):
+                raise image_studio.ImageStudioError(
+                    "视觉模型渠道不可用，请选择已启用的 OpenAI 兼容渠道。",
+                    "IMAGE_ECOM_VISION_CHANNEL_INVALID",
+                )
+            analysis_channel = session.get(ImageChannel, channel_id) if channel_id else None
+            resolved_vision_model = _vision_model_for_channel(
+                session,
+                {
+                    "analysis_model": analysis_model,
+                    "vision_model": vision_model,
+                },
+                vision_channel,
+                analysis_channel,
+            )
+            if not resolved_vision_model:
+                message = (
+                    f"模型「{vision_model}」不是视觉模型或不在所选渠道目录中。"
+                    if vision_model
+                    else "所选视觉模型渠道没有已分类为“视觉模型”的模型。"
+                )
+                raise image_studio.ImageStudioError(
+                    message,
+                    "IMAGE_ECOM_VISION_MODEL_INVALID",
+                )
+            if not vision_model:
+                vision_model = resolved_vision_model
+        elif vision_model:
+            analysis_channel = session.get(ImageChannel, channel_id) if channel_id else None
+            if analysis_channel is None or _vision_model_for_channel(
+                session,
+                {
+                    "analysis_model": analysis_model,
+                    "vision_model": vision_model,
+                },
+                analysis_channel,
+                analysis_channel,
+            ) != vision_model:
+                raise image_studio.ImageStudioError(
+                    "视觉模型不在策划渠道目录中，或尚未分类为“视觉模型”。",
+                    "IMAGE_ECOM_VISION_MODEL_INVALID",
+                )
+        raw_capabilities = payload.get("assistant_capabilities")
+        capabilities = existing.get("assistant_capabilities", {})
+        if isinstance(raw_capabilities, dict):
+            capabilities = {
+                key: bool(value)
+                for key, value in raw_capabilities.items()
+                if key in {"tools", "vision", "stream"} and isinstance(value, bool)
+            }
         _, _, templates = _resolve_template_config(existing)
         raw_disabled = payload.get("disabled_template_ids", [])
         if not isinstance(raw_disabled, list):
@@ -1325,7 +1542,10 @@ def save_admin_settings(payload: dict) -> dict:
             "default_candidate_count": default_candidate_count,
             "analysis_channel_id": channel_id,
             "analysis_model": analysis_model,
+            "vision_channel_id": vision_channel_id,
+            "vision_model": vision_model,
             "analysis_path": analysis_path,
+            "assistant_capabilities": capabilities,
             "qa_enabled": payload.get("qa_enabled", existing.get("qa_enabled", True)) is not False,
             "disabled_template_ids": disabled_template_ids,
             "disabled_package_keys": disabled_package_keys,
@@ -1927,6 +2147,7 @@ _VISUAL_PLAN_TEXT_LIMITS = {
     "creative_direction": 320,
     "category_direction": 180,
     "creative_prompt": 1800,
+    "final_prompt": ECOM_FINAL_PROMPT_TEXT_MAX,
     "director_note": 520,
 }
 _VISUAL_PLAN_NUMERIC_LIMITS = {
@@ -1947,6 +2168,7 @@ _DIRECTOR_VISUAL_TEXT_FIELDS = {
     "creative_direction": 320,
     "category_direction": 180,
     "creative_prompt": 1800,
+    "final_prompt": ECOM_FINAL_PROMPT_TEXT_MAX,
 }
 _SLOT_COMPOSITION_TARGETS = {
     "hero-01": {"subject_ratio_pct": 38, "whitespace_pct": 45, "headline_pt": 32, "label_pt": 14},
@@ -1994,16 +2216,16 @@ _TEMPLATE_STRUCTURE_RULES = {
     "hero-image": "clean white or plain-background packshot with the complete product silhouette and consistent scale",
     "lifestyle-scene": "believable real-world usage environment with the product recognizable at true scale and natural contact shadows",
     "flat-lay": "true 90-degree overhead flat-lay with neatly arranged product and restrained supporting props",
-    "detail-macro": "genuine tight macro of one visible material, texture, joint or construction detail from this exact SKU",
+    "detail-macro": "macro product photography with an extreme close-up on the selected visible detail and real material texture",
     "poster-banner": "commercial poster hierarchy with confirmed headline and subtitle, a calm typographic zone and no CTA button",
     "social-media": "platform-native social lifestyle composition with restrained short copy and an authentic editorial mood",
     "ugc-style": "candid phone-camera UGC with natural imperfections, real environment and no polished studio look",
     "model-showcase": "realistic model presentation with the exact product clearly visible and unobstructed by hands or body",
     "before-after": (
-        "clear comparison at matched scale and camera perspective; competitive comparison shows the same product "
-        "category on both sides, while transformation comparison keeps the exact same product identity in both panels"
+        "before/after comparison visualization with explicit before state, after state, confirmed data points, "
+        "a clear center divider and matched presentation"
     ),
-    "packaging": "packaging display with the exact product and package shown together, both fully visible and grounded in reference evidence",
+    "packaging": "packaging design visualization showing the product with its specified packaging components and presentation",
     "infographic": "structured e-commerce infographic with a clear headline, short icon or label callouts and readable information hierarchy",
     "creative-concept": "commercial concept built from confirmed product benefits while preserving the exact silhouette and components",
     "size-spec": "dimension infographic with thin measurement lines and arrowheads tied to confirmed values; omit unknown measurements and include supplied usage steps",
@@ -2328,16 +2550,33 @@ def _normalize_visual_plan(
     preserve_template = declared_origin == "template"
     changed = declared_origin == "ai"
     for field, limit in _VISUAL_PLAN_TEXT_LIMITS.items():
-        if field == "creative_prompt":
+        if field in {"creative_prompt", "final_prompt"}:
             continue
         candidate = _text(raw.get(field), limit)
         if candidate:
             plan[field] = candidate
             if not preserve_template and field != "director_note":
                 changed = True
+    prompt_mode = _text(raw.get("prompt_mode") or base.get("prompt_mode"), 16).lower()
+    if prompt_mode not in _VISUAL_PLAN_PROMPT_MODES:
+        prompt_mode = ""
     creative_prompt = _sanitize_creative_prompt(raw.get("creative_prompt"))
     if creative_prompt:
         plan["creative_prompt"] = creative_prompt
+        if not preserve_template:
+            changed = True
+    final_prompt = (
+        _sanitize_creative_prompt(
+            raw.get("final_prompt"),
+            max_length=ECOM_FINAL_PROMPT_TEXT_MAX,
+        )
+        if prompt_mode == "direct"
+        else _sanitize_final_prompt(raw.get("final_prompt"))
+    )
+    if final_prompt:
+        plan["final_prompt"] = final_prompt
+        if prompt_mode:
+            plan["prompt_mode"] = prompt_mode
         if not preserve_template:
             changed = True
     for field, (low, high) in _VISUAL_PLAN_NUMERIC_LIMITS.items():
@@ -2453,8 +2692,8 @@ def _visual_plan_rule(plan: dict, *, coverage_text: str = "") -> str:
     )
 
 
-def _sanitize_creative_prompt(value: object) -> str:
-    text = _text(value, 1800)
+def _sanitize_creative_prompt(value: object, *, max_length: int = 1800) -> str:
+    text = _text(value, max_length)
     if not text:
         return ""
     segments = re.split(r"(?<=[.!?。！？])\s+|\n+", text)
@@ -2470,7 +2709,27 @@ def _sanitize_creative_prompt(value: object) -> str:
         if segment.strip()
         and (not forbidden.search(segment) or negative.search(segment))
     ]
-    return " ".join(kept)[:1800].strip()
+    return " ".join(kept)[:max_length].strip()
+
+
+def _strip_campaign_style_lock(value: str) -> str:
+    return re.sub(
+        r"(?is)\bCampaign Style Lock\s*:.*?(?:\.\s+|$)",
+        "",
+        value,
+        count=1,
+    ).strip()
+
+
+def _sanitize_final_prompt(value: object) -> str:
+    cleaned = _sanitize_creative_prompt(
+        value,
+        max_length=ECOM_FINAL_PROMPT_TEXT_MAX,
+    )
+    if not cleaned:
+        return ""
+    cleaned = _strip_campaign_style_lock(cleaned)
+    return _text(cleaned, ECOM_FINAL_PROMPT_TEXT_MAX)
 
 
 def _reconciled_creative_prompt(
@@ -2478,9 +2737,10 @@ def _reconciled_creative_prompt(
     *,
     background_mode: str = "",
     visible_text_allowed: bool = True,
+    max_length: int = 1800,
 ) -> str:
     prompt_text = (
-        _sanitize_creative_prompt(plan.get("creative_prompt"))
+        _sanitize_creative_prompt(plan.get("creative_prompt"), max_length=max_length)
         if isinstance(plan, dict)
         else ""
     )
@@ -2526,7 +2786,28 @@ def _reconciled_creative_prompt(
         ):
             continue
         kept.append(value)
-    return " ".join(kept)[:1600].strip()
+    return " ".join(kept)[:max_length].strip()
+
+
+def _reconciled_final_prompt(
+    plan: dict,
+    *,
+    background_mode: str = "",
+    visible_text_allowed: bool = True,
+) -> str:
+    if not isinstance(plan, dict):
+        return ""
+    if plan.get("prompt_mode") == "direct":
+        return _sanitize_creative_prompt(
+            plan.get("final_prompt"),
+            max_length=ECOM_FINAL_PROMPT_TEXT_MAX,
+        )
+    return _reconciled_creative_prompt(
+        {"creative_prompt": plan.get("final_prompt")},
+        background_mode=background_mode,
+        visible_text_allowed=visible_text_allowed,
+        max_length=ECOM_FINAL_PROMPT_TEXT_MAX,
+    )
 
 
 def _plan_background_mode(plan: object) -> str:
@@ -2560,6 +2841,42 @@ def _creative_prompt_rule_from_text(prompt_text: str) -> str:
 
 def _creative_prompt_rule(plan: dict) -> str:
     return _creative_prompt_rule_from_text(_reconciled_creative_prompt(plan))
+
+
+def _final_prompt_rule_from_text(prompt_text: str) -> str:
+    prompt_text = _text(prompt_text, ECOM_FINAL_PROMPT_TEXT_MAX)
+    if not prompt_text:
+        return ""
+    return (
+        "Final execution prompt authored for this slot (apply it together with the mandatory "
+        f"identity, template, text, platform and exclusion rules): {prompt_text}"
+    )
+
+
+def _detail_infographic_rule(
+    slot_section: str,
+    *,
+    overlay_text: bool = False,
+    visible_text: bool = True,
+) -> str:
+    if slot_section != "detail":
+        return ""
+    if overlay_text:
+        text_tail = (
+            "reserve these zones and keep the base image completely free of text; "
+            "typography will be composited afterward."
+        )
+    elif visible_text:
+        text_tail = "render only supplied text."
+    else:
+        text_tail = "reserve these zones and do not add unsupplied text."
+    return (
+        "E-commerce infographic detail-page structure: structured information layout with a "
+        "clear headline zone and 2-4 short benefit labels, icon callouts, steps, comparison or "
+        "trust modules; "
+        + text_tail
+        + " Keep the product inside the layout and never reduce this screen to a plain product photo."
+    )
 
 
 def _compose_prompt_parts(
@@ -2599,6 +2916,19 @@ def _compose_prompt_parts(
 
 
 _TEMPLATE_STRUCTURE_GUARD_FIELDS = ("composition", "camera", "focus_area")
+_TEMPLATE_COPY_PROMPT_FIELDS = {
+    "cta",
+    "cta_text",
+    "feature_list",
+    "features",
+    "headline",
+    "headline_text",
+    "labels",
+    "price",
+    "price_info",
+    "subtitle",
+    "subtitle_text",
+}
 
 
 def _template_structure_guardrail(fields: dict, context: dict[str, str]) -> str:
@@ -2612,6 +2942,48 @@ def _template_structure_guardrail(fields: dict, context: dict[str, str]) -> str:
     return (
         "Template structure guardrails (preserve these template cues alongside the slot visual plan): "
         + "; ".join(parts)
+        + "."
+    )
+
+
+def _template_fidelity_rule(
+    fields: dict,
+    context: dict[str, str],
+    *,
+    coverage_text: str = "",
+    skip_fields: Optional[set[str]] = None,
+) -> str:
+    """Preserve template-specific prompt fields that the slot plan does not own."""
+    if not isinstance(fields, dict):
+        return ""
+    skipped = set(_PLAN_OWNED_PROMPT_FIELDS) | _TEMPLATE_COPY_PROMPT_FIELDS | set(skip_fields or ())
+    covered = _semantic_text(coverage_text)
+    seen: set[str] = set()
+    cues: list[str] = []
+    total = 0
+    for raw_key, raw_value in fields.items():
+        key = str(raw_key)
+        if key in skipped:
+            continue
+        resolved = _text(_resolve_placeholders(raw_value, context), 420)
+        normalized = _semantic_text(resolved)
+        if not resolved or len(normalized) < 3 or normalized in seen:
+            continue
+        if len(normalized) >= 18 and normalized in covered:
+            continue
+        label = key.replace("_", " ").strip()
+        cue = resolved if label == "type" else f"{label}: {resolved}"
+        if total + len(cue) > 1400:
+            break
+        cues.append(cue)
+        seen.add(normalized)
+        total += len(cue)
+    if not cues:
+        return ""
+    return (
+        "Template fidelity cues (preserve these template-specific requirements while following "
+        "the slot visual plan): "
+        + "; ".join(cues)
         + "."
     )
 
@@ -2658,8 +3030,6 @@ def _reference_state_rule(
     instances = max(1, int(plan.get("instances") or 1))
     if comparison_competitor:
         subject = "right-hand reference product"
-    elif slot_key == "detail-02":
-        subject = "right-column reference product"
     elif slot_key == "detail-06":
         subject = "reference product in each scene card"
     else:
@@ -2770,6 +3140,11 @@ def _normalize_product(
         "cta": "",
         "price": _text(raw.get("price"), 80),
         "usage_steps": _text(raw.get("usage_steps"), 800),
+        "target_audience": _text(raw.get("target_audience"), 500),
+        "usage_scenario": _text(raw.get("usage_scenario"), 1000),
+        "brand_restrictions": _text(raw.get("brand_restrictions"), 1000),
+        "before_state": _text(raw.get("before_state"), 300),
+        "after_state": _text(raw.get("after_state"), 300),
         "copy_language": copy_language if copy_language in {"zh", "en", "none"} else "zh",
         "text_render_mode": text_render_mode if text_render_mode in TEXT_RENDER_MODES else "ai",
     }
@@ -2822,8 +3197,16 @@ def _placeholder_context(product: dict, style_lock: dict, platform: str, categor
     price = _copy_text(product["price"], "", language, allow_numeric=True)
     dimensions = _copy_text(product["dimensions"], "", language, allow_numeric=True)
     usage_steps = _copy_text(product["usage_steps"], "", language)
-    before_label = localized("Ordinary Option", "普通方案")
-    after_label = localized("Our Product", "本产品")
+    before_label = _copy_text(
+        product.get("before_state"),
+        localized("dull, dry, uneven appearance", "暗沉、干燥、不均匀的外观"),
+        language,
+    )
+    after_label = _copy_text(
+        product.get("after_state"),
+        localized("radiant, smooth, healthy appearance", "明亮、光滑、健康的外观"),
+        language,
+    )
     exact_points = [] if language == "none" else [item for item in points if item]
     exact_points = (exact_points + ["", "", "", ""])[:4]
     base = {
@@ -2884,8 +3267,8 @@ def _placeholder_context(product: dict, style_lock: dict, platform: str, categor
             "克制的品牌装饰元素",
         ),
         "packaging_components": localized(
-            "packaging and accessories that match the exact product without inventing extra items",
-            "与商品匹配的包装、配件和说明卡",
+            "full spread: product, outer box, tissue, ribbon, brand card",
+            "完整陈列：商品、外盒、包装纸、丝带和品牌卡",
         ),
         "component_list": localized(
             "only the actual components of this exact product; never add, remove or substitute parts",
@@ -2988,13 +3371,13 @@ def _shot_direction(template_id: str, variant: str) -> str:
         "hero-image": "eye-level front view with a slight 3/4 turn, showing the complete product silhouette",
         "lifestyle-scene": "eye-level lifestyle view with the product recognizable at natural scale",
         "flat-lay": "90-degree overhead flat-lay of this exact product",
-        "detail-macro": "tight macro close-up of a genuine material or construction detail of this same product",
+        "detail-macro": "extreme close-up macro view focused on the selected visible product detail",
         "poster-banner": "clean commercial hero composition with strong visual separation between product and copy",
         "social-media": "casual handheld smartphone perspective, slightly off-center",
         "ugc-style": "authentic user-generated phone-camera perspective",
         "model-showcase": "natural model-use or held-product view with the product unobstructed",
-        "before-after": "matched split composition at identical camera scale and product placement",
-        "packaging": "packaging and product arranged together with the complete product clearly visible",
+        "before-after": "matched before/after presentation with consistent scale and clear comparison across the divider",
+        "packaging": "packaging design presentation showing the product and specified packaging components together",
         "infographic": "clean structured information layout with the product as the focal element",
         "creative-concept": "conceptual campaign angle that preserves the exact product silhouette",
         "size-spec": "front or side orthographic-style product view suitable for dimension callouts",
@@ -3080,7 +3463,7 @@ _SAFE_ANGLES = ("side", "top", "front", "scene", "model", "macro", "low")
 _SLOT_ALLOWED_CATEGORIES = {
     "hero-01": ("front", "side"),
     "hero-02": ("macro",),
-    "hero-03": ("scene", "model"),
+    "hero-03": ("scene", "model", "top"),
     "hero-04": ("front", "side"),
     "hero-05": ("front", "low"),
     "detail-01": ("front", "side"),
@@ -3473,6 +3856,194 @@ def _plan_shot_sequence(
     }
 
 
+_AUTO_SHOT_LABELS = {
+    "top": "补充俯视图",
+    "low": "补充低角度视图",
+    "macro": "补充微距细节图",
+}
+_SHOT_GAP_LABELS = {
+    "top": "俯视视角",
+    "low": "低角度视角",
+    "macro": "足够的特写或微距镜头",
+    "mid": "全景图不超过 40%",
+}
+_AUTO_SHOT_PURPOSES = {
+    "top": "补充全套图的俯视视角，清晰展示商品顶部结构和整体轮廓",
+    "low": "补充全套图的低角度视角，展示商品底部结构和体积感",
+    "macro": "补充全套图的微距细节，展示商品真实材质、接缝或工艺",
+}
+_AUTO_SHOT_REQUIRED = {
+    "top": (
+        "the exact product seen from directly above",
+        "complete product silhouette and all major components visible",
+    ),
+    "low": (
+        "the exact product seen from a low three-quarter angle",
+        "stable product silhouette with no invented parts",
+    ),
+    "macro": (
+        "a genuine macro detail of the exact product",
+        "one clearly visible material, seam, joint or construction detail",
+    ),
+}
+_AUTO_SHOT_SCENES = {
+    "top": "clean overhead product studio",
+    "low": "clean low-angle product studio",
+    "macro": "clean macro detail studio",
+}
+_AUTO_SHOT_COMPOSITIONS = {
+    "top": "centered overhead composition with the complete product silhouette and calm surrounding space",
+    "low": "centered low-angle three-quarter composition with the product grounded in the frame",
+    "macro": "tight diagonal macro composition focused on one authentic material or construction detail",
+}
+_AUTO_SHOT_FOCUS = {
+    "top": "complete top-down product silhouette and structural layout",
+    "low": "lower product structure, base and three-dimensional volume",
+    "macro": "real material grain, seam, joint or finish",
+}
+
+
+def _shot_constraint_gaps(slots: list[dict], shot_plan: dict) -> list[str]:
+    """返回尚未满足的套图镜头硬约束，供补充动态槽位和最终校验使用。"""
+    if not slots:
+        return []
+    categories = list(shot_plan.get("categories") or [])
+    framing = list(shot_plan.get("framing") or [])
+    gaps: list[str] = []
+    if len(slots) >= 5:
+        if "top" not in categories:
+            gaps.append("top")
+        if "low" not in categories:
+            gaps.append("low")
+    detail_indices = [
+        index for index, item in enumerate(slots)
+        if item.get("section") == "detail" or _text(item.get("slot_key"), 80).startswith("detail-")
+    ]
+    required_close = 2 if len(detail_indices) >= 5 else 1 if len(slots) >= 5 else 0
+    close_count = sum(
+        1
+        for index, frame in enumerate(framing)
+        if frame in {"close", "macro"}
+        and (index in detail_indices if len(detail_indices) >= 5 else True)
+    )
+    if close_count < required_close:
+        gaps.append("macro")
+    if len(slots) >= 3:
+        max_full = int(len(slots) * 0.4)
+        if sum(1 for frame in framing if frame == "full") > max_full:
+            gaps.append("mid")
+    return gaps
+
+
+def _auto_shot_slot(
+    slots: list[dict],
+    kind: str,
+    *,
+    platform_rule: dict,
+    settings: dict,
+    reference_count: int,
+) -> dict:
+    existing_keys = {_text(item.get("slot_key"), 80) for item in slots}
+    base_key = f"auto-{kind}"
+    slot_key = base_key
+    suffix = 2
+    while slot_key in existing_keys:
+        slot_key = f"{base_key}-{suffix}"
+        suffix += 1
+    category = kind
+    framing = "macro" if kind == "macro" else "mid"
+    subject_ratio = 50 if kind == "macro" else 38
+    whitespace = 45 if kind == "macro" else 48
+    scene = _AUTO_SHOT_SCENES[kind]
+    composition = _AUTO_SHOT_COMPOSITIONS[kind]
+    focus = _AUTO_SHOT_FOCUS[kind]
+    title = _AUTO_SHOT_LABELS[kind]
+    purpose = _AUTO_SHOT_PURPOSES[kind]
+    return {
+        "slot_key": slot_key,
+        "title": title,
+        "section": "hero",
+        "template_id": DYNAMIC_TEMPLATE_ID,
+        "template_name": title,
+        "template_basis": [],
+        "structure_spec": {
+            "name": title,
+            "purpose": purpose,
+            "image_type": "supplemental product angle view",
+            "required_elements": list(_AUTO_SHOT_REQUIRED[kind]),
+            "information_elements": [],
+            "layout": "single-product composition with clean negative space",
+            "composition": composition,
+            "scene": scene,
+            "background": "clean neutral studio background",
+            "lighting": "soft even studio light with clear product edges",
+            "visual_direction": "clear product view consistent with the Campaign Style Lock",
+            "allowed_camera_angles": [category],
+            "default_framing": framing,
+            "framing_flexible": False,
+            "subject_ratio_pct": subject_ratio,
+            "whitespace_pct": whitespace,
+            "quality_rubric": [
+                "the exact product is clearly visible from the requested angle",
+                "no invented parts, duplicate products or unrelated objects",
+                "product edges remain inside the frame with generous clean space",
+            ],
+        },
+        "visual_plan": {
+            "origin": "ai",
+            "camera_angle": category,
+            "framing": framing,
+            "subject_ratio_pct": subject_ratio,
+            "whitespace_pct": whitespace,
+            "scene": scene,
+            "pose": f"the exact product presented from a {kind} camera angle",
+            "composition": composition,
+            "background": "clean neutral studio background",
+            "lighting": "soft even studio light with clear product edges",
+            "focus": focus,
+            "creative_direction": "supplemental angle coverage for the same product identity",
+        },
+        "variant": "",
+        "size": _text(platform_rule.get("hero_size"), 32) or "1:1",
+        "candidate_count": settings.get("default_candidate_count", 1),
+        "enabled": True,
+        "use_reference": bool(reference_count),
+    }
+
+
+def _supplement_required_shot_slots(
+    slots: list[dict],
+    *,
+    platform_rule: dict,
+    settings: dict,
+    reference_count: int,
+    reference_views: Optional[list[str]] = None,
+) -> list[dict]:
+    """缺少俯视、低角度或微距时，自动加入动态槽位，避免套图千篇一律。"""
+    result = list(slots)
+    added: set[str] = set()
+    while len(result) < image_studio.IMAGE_ECOM_SLOT_MAX:
+        _, _, plan = _plan_shot_sequence(result, reference_views)
+        gap = next(
+            (
+                item for item in _shot_constraint_gaps(result, plan)
+                if item in _AUTO_SHOT_LABELS and item not in added
+            ),
+            "",
+        )
+        if not gap:
+            break
+        result.append(_auto_shot_slot(
+            result,
+            gap,
+            platform_rule=platform_rule,
+            settings=settings,
+            reference_count=reference_count,
+        ))
+        added.add(gap)
+    return result
+
+
 def _overlay_layout(template_id: str) -> str:
     return OVERLAY_LAYOUTS.get(template_id, "")
 
@@ -3671,10 +4242,8 @@ def _identity_lock(
         if use_reference
         else "No product reference image was supplied: treat this identity description as a strict product contract and do not invent variants, parts or accessories."
     )
-    is_comparison_competitor = slot_key == "hero-04" or comparison_competitor
+    is_comparison_competitor = comparison_competitor
     scope = {
-        "hero-04": "the right-hand product must be the same single SKU",
-        "detail-02": "the product on the right side must be the same single SKU",
         "detail-06": "the same single SKU appears once in each of the three scene cards",
     }.get(slot_key, "every image in this set must depict the same single SKU")
     if is_comparison_competitor:
@@ -3687,11 +4256,6 @@ def _identity_lock(
             f"{product['name']}{category_note}, with a simpler conventional construction and a visibly different silhouette or component layout. "
             "It must remain unmistakably the same type of product and never become an unrelated object. "
             "Never duplicate the reference product on the left; this identity lock applies to the right-hand product only."
-        )
-    elif slot_key == "detail-02":
-        exception = (
-            " Pain-point exception: the left column contains only abstract problem cues or simple shape icons, not a product. "
-            "Keep the reference product exclusively on the right side."
         )
     elif slot_key == "detail-06":
         exception = (
@@ -3976,7 +4540,7 @@ def _compile_negative(
         "low resolution",
         "malformed geometry",
     ]
-    if slot_key == "hero-04" or comparison_competitor:
+    if comparison_competitor:
         identity_negative = [
             "different product type on left",
             "unrelated object on left",
@@ -4469,8 +5033,41 @@ def _compile_prompt(
             visible_text_allowed=bool(visible_text_values),
         )
         creative_prompt_rule = _creative_prompt_rule_from_text(creative_text)
+        final_text = _reconciled_final_prompt(
+            visual_plan,
+            background_mode=background_mode,
+            visible_text_allowed=bool(visible_text_values),
+        )
+        final_prompt_rule = _final_prompt_rule_from_text(final_text)
+        use_final_prompt = bool(final_prompt_rule and ai_planned)
+        direct_prompt_mode = (
+            ai_planned
+            and visual_plan.get("prompt_mode") == "direct"
+            and bool(final_text)
+            and not render_spec
+        )
         if ai_planned:
-            plan_rule = _visual_plan_rule(visual_plan, coverage_text=creative_text)
+            plan_rule = _visual_plan_rule(
+                visual_plan,
+                coverage_text=final_text if use_final_prompt else creative_text,
+            )
+        template_fidelity_rule = (
+            _template_fidelity_rule(
+                template_guard_fields,
+                directive_context,
+                coverage_text=" ".join(
+                    part
+                    for part in (
+                        final_text if use_final_prompt else creative_text,
+                        plan_rule,
+                    )
+                    if part
+                ),
+                skip_fields=set(_TEMPLATE_STRUCTURE_GUARD_FIELDS),
+            )
+            if ai_planned
+            else ""
+        )
         if render_spec:
             presentation = _text(profile.get("presentation"), 32) or layout
             text_rule = (
@@ -4488,7 +5085,7 @@ def _compile_prompt(
             use_reference,
             slot_key,
             category,
-            comparison_competitor=slot_key == "hero-04" or identity_mode == "comparison_competitor",
+            comparison_competitor=identity_mode == "comparison_competitor",
             visual_plan=visual_plan,
             reference_states=reference_states,
         )
@@ -4498,29 +5095,73 @@ def _compile_prompt(
             slot_key,
             rendered_text_values,
             language,
-            comparison_competitor=slot_key == "hero-04" or identity_mode == "comparison_competitor",
+            comparison_competitor=identity_mode == "comparison_competitor",
         )
-        parts: list[tuple[str, str, int]] = [
-            ("role", "Commercial e-commerce product image.", 0),
-            ("campaign_style", _campaign_style_rule(style_lock, language), 0),
-            ("creative_prompt", creative_prompt_rule, 1),
-            ("visual_plan", plan_rule, 1),
-            ("template_guardrail", template_guardrail, 1),
-            ("director_note", director_rule, 0),
-            ("structure", structure_rule, 0),
-            ("composition", composition_rule, 0),
-            ("conversion_driver", _conversion_driver_rule(conversion_driver), 2),
-            ("identity", identity_rule, 0),
-            ("template_intent", directive, 1),
-            ("shot", f"Shot direction: {shot_direction}.", 1),
-            *[("template_guidance", item, 2) for item in template_guidance],
-            ("variant", variant_rule, 2),
-            ("text_policy", text_rule, 0),
-            ("brand_assets", brand_asset_rule, 1),
-            ("platform", platform_rule_text, 0),
-            ("negative", _inline_negative_rule(negative), 0),
-        ]
-        prompt, _ = _compose_prompt_parts(parts, image_studio.IMAGE_PROMPT_MAX)
+        if direct_prompt_mode:
+            campaign_style = _campaign_style_rule(style_lock, language)
+            prompt_body = _strip_campaign_style_lock(final_text)
+            body_limit = max(0, ECOM_FINAL_PROMPT_TEXT_MAX - len(campaign_style) - 1)
+            prompt_body = prompt_body[:body_limit].rstrip()
+            return (
+                f"{campaign_style}\n{prompt_body}".strip(),
+                negative,
+                render_spec,
+            )
+        detail_infographic_rule = _detail_infographic_rule(
+            slot_section,
+            overlay_text=bool(render_spec),
+            visible_text=bool(rendered_text_values),
+        )
+        if use_final_prompt:
+            parts: list[tuple[str, str, int]] = [
+                ("campaign_style", _campaign_style_rule(style_lock, language), 0),
+                ("detail_infographic", detail_infographic_rule, 0),
+                ("final_prompt", final_prompt_rule, 0),
+                ("template_fidelity", template_fidelity_rule, 0),
+                ("visual_plan_gaps", plan_rule, 1),
+                ("template_guardrail", template_guardrail, 0),
+                ("director_note", director_rule, 0),
+                ("structure", structure_rule, 0),
+                ("composition", composition_rule, 0),
+                ("conversion_driver", _conversion_driver_rule(conversion_driver), 2),
+                ("identity", identity_rule, 0),
+                ("template_intent", directive, 2),
+                ("shot", f"Shot direction: {shot_direction}.", 0),
+                *[("template_guidance", item, 2) for item in template_guidance],
+                ("variant", variant_rule, 2),
+                ("text_policy", text_rule, 0),
+                ("brand_assets", brand_asset_rule, 1),
+                ("platform", platform_rule_text, 0),
+                ("negative", _inline_negative_rule(negative), 0),
+            ]
+            prompt_limit = ECOM_FINAL_PROMPT_TARGET_MAX
+        else:
+            parts = [
+                ("campaign_style", _campaign_style_rule(style_lock, language), 0),
+                ("detail_infographic", detail_infographic_rule, 0),
+                ("template_fidelity", template_fidelity_rule, 0),
+                ("creative_prompt", creative_prompt_rule, 1),
+                ("visual_plan", plan_rule, 1),
+                ("template_guardrail", template_guardrail, 0),
+                ("director_note", director_rule, 0),
+                ("structure", structure_rule, 0),
+                ("composition", composition_rule, 0),
+                ("conversion_driver", _conversion_driver_rule(conversion_driver), 2),
+                ("identity", identity_rule, 0),
+                ("template_intent", directive, 1),
+                ("shot", f"Shot direction: {shot_direction}.", 0),
+                *[("template_guidance", item, 2) for item in template_guidance],
+                ("variant", variant_rule, 2),
+                ("text_policy", text_rule, 0),
+                ("brand_assets", brand_asset_rule, 1),
+                ("platform", platform_rule_text, 0),
+                ("negative", _inline_negative_rule(negative), 0),
+            ]
+            prompt_limit = ECOM_PROMPT_TARGET_MAX
+        prompt, _ = _compose_prompt_parts(
+            parts,
+            min(image_studio.IMAGE_PROMPT_MAX, prompt_limit),
+        )
         if len(prompt) > image_studio.IMAGE_PROMPT_MAX:
             raise image_studio.ImageStudioError(f"模板「{template['name']}」编译后的提示词过长。", "IMAGE_ECOM_PROMPT_TOO_LONG")
         return prompt, negative, render_spec
@@ -4594,8 +5235,41 @@ def _compile_prompt(
         visible_text_allowed=bool(rendered_text_values),
     )
     creative_prompt_rule = _creative_prompt_rule_from_text(creative_text)
+    final_text = _reconciled_final_prompt(
+        effective_visual_plan,
+        background_mode=_plan_background_mode(effective_visual_plan),
+        visible_text_allowed=bool(rendered_text_values),
+    )
+    final_prompt_rule = _final_prompt_rule_from_text(final_text)
+    use_final_prompt = bool(final_prompt_rule and effective_visual_plan.get("origin") == "ai")
+    direct_prompt_mode = (
+        effective_visual_plan.get("origin") == "ai"
+        and effective_visual_plan.get("prompt_mode") == "direct"
+        and bool(final_text)
+        and not render_spec
+    )
     if effective_visual_plan.get("origin") == "ai":
-        plan_rule = _visual_plan_rule(effective_visual_plan, coverage_text=creative_text)
+        plan_rule = _visual_plan_rule(
+            effective_visual_plan,
+            coverage_text=final_text if use_final_prompt else creative_text,
+        )
+    template_fidelity_rule = (
+        _template_fidelity_rule(
+            fields,
+            context,
+            coverage_text=" ".join(
+                part
+                for part in (
+                    final_text if use_final_prompt else creative_text,
+                    plan_rule,
+                )
+                if part
+            ),
+            skip_fields=set(_TEMPLATE_STRUCTURE_GUARD_FIELDS),
+        )
+        if use_final_prompt
+        else ""
+    )
     if render_spec:
         text_rule = (
             "Strictly no visible text in the generated base image. "
@@ -4606,10 +5280,7 @@ def _compile_prompt(
         text_rule = _exact_text_rule(rendered_text_values, language)
     else:
         text_rule = _exact_text_rule([], language)
-    comparison_competitor = (
-        (template["id"] == "before-after" and slot_key != "detail-02")
-        or identity_mode == "comparison_competitor"
-    )
+    comparison_competitor = identity_mode == "comparison_competitor"
     identity_rule = _identity_lock(
         product,
         use_reference,
@@ -4628,25 +5299,65 @@ def _compile_prompt(
         language=language,
         comparison_competitor=comparison_competitor,
     )
-    parts: list[tuple[str, str, int]] = [
-        ("role", "Commercial e-commerce product image.", 0),
-        ("campaign_style", _campaign_style_rule(style_lock, language), 0),
-        ("creative_prompt", creative_prompt_rule, 1),
-        ("visual_plan", plan_rule, 1),
-        ("template_guardrail", template_guardrail, 1),
-        ("structure", structure_rule, 0),
-        ("composition", composition_rule, 0),
-        ("conversion_driver", _conversion_driver_rule(conversion_driver), 2),
-        ("identity", identity_rule, 0),
-        ("template_fields", " ".join(prompt_parts), 1),
-        ("shot", f"Shot direction: {shot_direction}.", 1),
-        *[("template_guidance", item, 2) for item in template_guidance],
-        ("text_policy", text_rule, 0),
-        ("brand_assets", brand_asset_rule, 1),
-        ("platform", platform_rule_text, 0),
-        ("negative", _inline_negative_rule(negative), 0),
-    ]
-    prompt, _ = _compose_prompt_parts(parts, image_studio.IMAGE_PROMPT_MAX)
+    if direct_prompt_mode:
+        campaign_style = _campaign_style_rule(style_lock, language)
+        prompt_body = _strip_campaign_style_lock(final_text)
+        body_limit = max(0, ECOM_FINAL_PROMPT_TEXT_MAX - len(campaign_style) - 1)
+        prompt_body = prompt_body[:body_limit].rstrip()
+        return (
+            f"{campaign_style}\n{prompt_body}".strip(),
+            negative,
+            render_spec,
+        )
+    detail_infographic_rule = _detail_infographic_rule(
+        slot_section,
+        overlay_text=bool(render_spec),
+        visible_text=bool(rendered_text_values),
+    )
+    if use_final_prompt:
+        parts: list[tuple[str, str, int]] = [
+            ("campaign_style", _campaign_style_rule(style_lock, language), 0),
+            ("detail_infographic", detail_infographic_rule, 0),
+            ("final_prompt", final_prompt_rule, 0),
+            ("template_fidelity", template_fidelity_rule, 0),
+            ("visual_plan_gaps", plan_rule, 1),
+            ("template_guardrail", template_guardrail, 0),
+            ("structure", structure_rule, 0),
+            ("composition", composition_rule, 0),
+            ("conversion_driver", _conversion_driver_rule(conversion_driver), 2),
+            ("identity", identity_rule, 0),
+            ("shot", f"Shot direction: {shot_direction}.", 0),
+            *[("template_guidance", item, 2) for item in template_guidance],
+            ("text_policy", text_rule, 0),
+            ("brand_assets", brand_asset_rule, 1),
+            ("platform", platform_rule_text, 0),
+            ("negative", _inline_negative_rule(negative), 0),
+        ]
+        prompt_limit = ECOM_FINAL_PROMPT_TARGET_MAX
+    else:
+        parts = [
+            ("campaign_style", _campaign_style_rule(style_lock, language), 0),
+            ("detail_infographic", detail_infographic_rule, 0),
+            ("creative_prompt", creative_prompt_rule, 1),
+            ("visual_plan", plan_rule, 1),
+            ("template_guardrail", template_guardrail, 1),
+            ("structure", structure_rule, 0),
+            ("composition", composition_rule, 0),
+            ("conversion_driver", _conversion_driver_rule(conversion_driver), 2),
+            ("identity", identity_rule, 0),
+            ("template_fields", " ".join(prompt_parts), 0),
+            ("shot", f"Shot direction: {shot_direction}.", 0),
+            *[("template_guidance", item, 2) for item in template_guidance],
+            ("text_policy", text_rule, 0),
+            ("brand_assets", brand_asset_rule, 1),
+            ("platform", platform_rule_text, 0),
+            ("negative", _inline_negative_rule(negative), 0),
+        ]
+        prompt_limit = ECOM_PROMPT_TARGET_MAX
+    prompt, _ = _compose_prompt_parts(
+        parts,
+        min(image_studio.IMAGE_PROMPT_MAX, prompt_limit),
+    )
     if len(prompt) > image_studio.IMAGE_PROMPT_MAX:
         raise image_studio.ImageStudioError(f"模板「{template['name']}」编译后的提示词过长。", "IMAGE_ECOM_PROMPT_TOO_LONG")
     return prompt, negative, render_spec
@@ -4768,7 +5479,6 @@ def _default_slot_copy(slot_key: str, product: dict, category: str) -> dict:
         return result
     headlines = {
         "detail-01": ("Product Overview", "商品亮点"),
-        "detail-02": ("Everyday Problems", "常见烦恼"),
         "detail-03": ("How It Works", "核心机制"),
         "detail-04": ("Key Benefits", "核心利益"),
         "detail-05": ("How to Use", "使用步骤"),
@@ -4866,8 +5576,6 @@ def _normalize_slot(
             slot_product["headline"] = ""
         if "subtitle" not in explicit_copy:
             slot_product["subtitle"] = ""
-    if profile and slot_key == "detail-02" and "selling_points" not in explicit_copy:
-        slot_product["selling_points"] = []
     effective_copy = {
         **(_default_slot_copy(slot_key, slot_product, category) if profile else {}),
         **explicit_copy,
@@ -5052,7 +5760,9 @@ def _translate_product_fields_to_english(
             "role": "user",
             "content": (
                 '返回结构：{"product":{"name":"","description":"","material":"","selling_points":[""],'
-                '"dimensions":"","headline":"","subtitle":"","price":"","usage_steps":""}}。\n'
+                '"dimensions":"","headline":"","subtitle":"","price":"","usage_steps":"",'
+                '"target_audience":"","usage_scenario":"","brand_restrictions":"",'
+                '"before_state":"","after_state":""}}。\n'
                 f"目标平台：{platform}；商品类目：{category or '未填写'}。\n"
                 f"原始商品资料：{json.dumps(source, ensure_ascii=False)}"
             ),
@@ -5192,6 +5902,13 @@ def _prepare_payload(
     if len(selected_slots) > image_studio.IMAGE_ECOM_SLOT_MAX:
         raise image_studio.ImageStudioError(f"单个电商套图最多包含 {image_studio.IMAGE_ECOM_SLOT_MAX} 个槽位。", "IMAGE_ECOM_SLOT_LIMIT")
     reference_views = _normalize_reference_views(payload.get("reference_views"))
+    selected_slots = _supplement_required_shot_slots(
+        selected_slots,
+        platform_rule=platform_rule,
+        settings=settings,
+        reference_count=len(references),
+        reference_views=reference_views,
+    )
     shot_directions, shot_categories, shot_plan = _plan_shot_sequence(selected_slots, reference_views)
     slots = [
         _normalize_slot(
@@ -5227,6 +5944,13 @@ def _prepare_payload(
         "full_ratio": round(actual_framing.count("full") / len(slots), 3),
         "macro_count": actual_framing.count("macro"),
     }
+    shot_gaps = _shot_constraint_gaps(slots, shot_plan)
+    if shot_gaps:
+        missing = "、".join(_SHOT_GAP_LABELS.get(item, item) for item in shot_gaps)
+        raise image_studio.ImageStudioError(
+            f"当前套图槽位无法满足镜头硬约束：缺少{missing}。请调整槽位模板或减少槽位后重试。",
+            "IMAGE_ECOM_SHOT_CONSTRAINT_UNMET",
+        )
     seen_keys: set[str] = set()
     for slot in slots:
         if slot["slot_key"] in seen_keys:
@@ -5300,6 +6024,8 @@ def _assistant_template_directory(
     enabled_template_ids: set[str],
     category: str = "",
     quality_hints: Optional[dict] = None,
+    *,
+    compact: bool = False,
 ) -> str:
     lines = []
     for template in _templates().values():
@@ -5312,6 +6038,35 @@ def _assistant_template_directory(
         ) or "无"
         keywords = "、".join(_text_list(template.get("keywords"), 8, 80)) or "无"
         triggers = "、".join(_text_list(template.get("trigger_phrases"), 8, 120)) or "无"
+        hint = quality_hints.get(template["id"]) if isinstance(quality_hints, dict) else None
+        if compact:
+            pieces = [
+                f"- {template['id']} | {template['name']} | 变体：{'、'.join(variants) or '无'}",
+                f"关键词：{keywords}",
+            ]
+            if isinstance(hint, dict):
+                status = _text(hint.get("learning_status"), 24)
+                if status in {"recommended", "stable", "watch"}:
+                    pieces.append(
+                        f"历史质量：{status} {hint.get('quality_score') if hint.get('quality_score') is not None else '—'}"
+                    )
+                feedback_counts = hint.get("feedback_issue_counts")
+                if isinstance(feedback_counts, dict) and feedback_counts:
+                    top_feedback = sorted(
+                        (
+                            (_text(code, 80).upper(), int(count))
+                            for code, count in feedback_counts.items()
+                            if _text(code, 80)
+                        ),
+                        key=lambda item: (-item[1], item[0]),
+                    )[:2]
+                    if top_feedback:
+                        pieces.append(
+                            "高频问题："
+                            + "、".join(f"{code}×{count}" for code, count in top_feedback)
+                        )
+            lines.append(" | ".join(pieces))
+            continue
         category_tip = _matched_category_tip(template, category)
         examples = template.get("examples")
         example = _text(examples[0], 220) if isinstance(examples, list) and examples else ""
@@ -5340,7 +6095,6 @@ def _assistant_template_directory(
             pieces.append(f"类目方向：{category_tip}")
         if example:
             pieces.append(f"参考示例摘要：{example}")
-        hint = quality_hints.get(template["id"]) if isinstance(quality_hints, dict) else None
         if isinstance(hint, dict):
             status = _text(hint.get("learning_status"), 24)
             if status in {"recommended", "stable", "watch"}:
@@ -5379,6 +6133,27 @@ def _assistant_template_directory(
                         "人工审片高频方向："
                         + "、".join(f"{topic}×{count}" for topic, count in top_topics)
                     )
+            phrase_counts = hint.get("feedback_phrase_counts")
+            if isinstance(phrase_counts, dict) and phrase_counts:
+                top_phrases = sorted(
+                    (
+                        (_text(phrase, 180), int(count))
+                        for phrase, count in phrase_counts.items()
+                        if _text(phrase, 180)
+                    ),
+                    key=lambda item: (-item[1], item[0]),
+                )[:4]
+                if top_phrases:
+                    pieces.append(
+                        "历史审片原话："
+                        + " / ".join(f"「{phrase}」×{count}" for phrase, count in top_phrases)
+                    )
+            replan_attempts = int(hint.get("replan_attempts") or 0)
+            if replan_attempts:
+                pieces.append(
+                    f"重新规划改善 {int(hint.get('replan_improved') or 0)}/{replan_attempts}，"
+                    f"恶化 {int(hint.get('replan_worsened') or 0)}"
+                )
         lines.append(" | ".join(pieces))
     return "\n".join(lines)
 
@@ -5429,6 +6204,11 @@ def _assistant_dynamic_structure_hints(quality_hints: Optional[dict]) -> str:
             )[:3]
             if top_topics:
                 pieces.append("高频方向：" + "、".join(f"{topic}×{count}" for topic, count in top_topics))
+        replan_attempts = int(hint.get("replan_attempts") or 0)
+        if replan_attempts:
+            pieces.append(
+                f"重规划改善 {int(hint.get('replan_improved') or 0)}/{replan_attempts}"
+            )
         lines.append(" | ".join(pieces))
     return "\n".join(lines)
 
@@ -5480,26 +6260,82 @@ def _extract_json_object(text: str) -> dict:
     return parsed
 
 
-def _assistant_content_from_response(payload: dict) -> str:
+def _assistant_text_content(value) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts = []
+        for item in value:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                text_value = item.get("text")
+                if isinstance(text_value, dict):
+                    text_value = text_value.get("value")
+                if isinstance(text_value, str):
+                    parts.append(text_value)
+        return "\n".join(parts)
+    return ""
+
+
+def _assistant_tool_calls(value) -> list[dict]:
+    calls = []
+    for index, item in enumerate(value if isinstance(value, list) else []):
+        if not isinstance(item, dict):
+            continue
+        function = item.get("function") if isinstance(item.get("function"), dict) else {}
+        name = function.get("name") or item.get("name")
+        arguments = function.get("arguments")
+        if arguments is None:
+            arguments = item.get("arguments")
+        if isinstance(arguments, dict):
+            arguments = json.dumps(arguments, ensure_ascii=False)
+        if not isinstance(name, str) or not name.strip():
+            continue
+        calls.append({
+            "id": str(item.get("id") or f"call_{index}_{uuid.uuid4().hex[:10]}"),
+            "type": "function",
+            "function": {
+                "name": name.strip(),
+                "arguments": arguments if isinstance(arguments, str) else "{}",
+            },
+        })
+    return calls
+
+
+def _assistant_message_from_payload(payload: dict) -> dict:
     choices = payload.get("choices") if isinstance(payload.get("choices"), list) else []
+    message: dict = {}
     if choices and isinstance(choices[0], dict):
-        message = choices[0].get("message") if isinstance(choices[0].get("message"), dict) else {}
-        content = message.get("content")
-        if isinstance(content, str) and content.strip():
-            return content.strip()
-        if isinstance(content, list):
-            parts = []
-            for item in content:
-                if isinstance(item, str):
-                    parts.append(item)
-                elif isinstance(item, dict):
-                    text_value = item.get("text")
-                    if isinstance(text_value, dict):
-                        text_value = text_value.get("value")
-                    if isinstance(text_value, str):
-                        parts.append(text_value)
-            if any(part.strip() for part in parts):
-                return "\n".join(parts).strip()
+        candidate = choices[0].get("message")
+        message = candidate if isinstance(candidate, dict) else {}
+    content = _assistant_text_content(message.get("content")).strip()
+    if not content:
+        for key in ("output_text", "text"):
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                content = value.strip()
+                break
+    raw_tool_calls = message.get("tool_calls")
+    if not raw_tool_calls and isinstance(message.get("function_call"), dict):
+        raw_tool_calls = [message["function_call"]]
+    tool_calls = _assistant_tool_calls(raw_tool_calls)
+    if not tool_calls and not content:
+        raise image_studio.ImageStudioError(
+            "策划模型没有返回文本或工具调用。",
+            "IMAGE_ECOM_AI_INVALID_RESPONSE",
+        )
+    return {
+        "role": "assistant",
+        "content": content,
+        "tool_calls": tool_calls,
+    }
+
+
+def _assistant_content_from_response(payload: dict) -> str:
+    message = _assistant_message_from_payload(payload)
+    if message["content"]:
+        return message["content"]
     for key in ("output_text", "text"):
         value = payload.get(key)
         if isinstance(value, str) and value.strip():
@@ -5530,10 +6366,39 @@ def _assistant_http_error(exc: urllib.error.HTTPError, api_key: str) -> str:
     return detail or f"HTTP {exc.code}"
 
 
-def _read_limited_response(response, max_bytes: int, deadline: float) -> bytes:
+def _merge_assistant_usage(sink: Optional[dict], raw_usage: object) -> None:
+    if not isinstance(sink, dict) or not isinstance(raw_usage, dict):
+        return
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        try:
+            value = int(raw_usage.get(key) or 0)
+        except (TypeError, ValueError):
+            value = 0
+        if value > 0:
+            sink[key] = int(sink.get(key) or 0) + value
+    for key in ("cost", "cost_usd"):
+        try:
+            value = float(raw_usage.get(key) or 0)
+        except (TypeError, ValueError):
+            value = 0
+        if value > 0:
+            sink[key] = round(float(sink.get(key) or 0) + value, 8)
+
+
+def _read_limited_response(
+    response,
+    max_bytes: int,
+    deadline: float,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> bytes:
     chunks: list[bytes] = []
     total = 0
     while True:
+        if cancel_check and cancel_check():
+            raise image_studio.ImageStudioError(
+                "已停止生成。",
+                "IMAGE_ECOM_AI_CANCELLED",
+            )
         if time.monotonic() > deadline:
             raise socket.timeout("AI upstream total deadline exceeded")
         chunk = response.read(min(64 * 1024, max_bytes - total + 1))
@@ -5546,8 +6411,193 @@ def _read_limited_response(response, max_bytes: int, deadline: float) -> bytes:
                 "IMAGE_ECOM_AI_INVALID_RESPONSE",
             )
         chunks.append(chunk)
+        if cancel_check and cancel_check():
+            raise image_studio.ImageStudioError(
+                "已停止生成。",
+                "IMAGE_ECOM_AI_CANCELLED",
+            )
         if time.monotonic() > deadline:
             raise socket.timeout("AI upstream total deadline exceeded")
+
+
+def _watch_response_cancel(response, cancel_check: Callable[[], bool], done: threading.Event) -> None:
+    while not done.wait(0.2):
+        if cancel_check():
+            try:
+                response.close()
+            except Exception as exc:  # noqa: BLE001 - 关闭上游连接时连接可能已结束
+                logger.debug("关闭已取消的策划模型响应失败：%s", type(exc).__name__)
+            return
+
+
+def _read_assistant_stream(
+    response,
+    max_bytes: int,
+    deadline: float,
+    on_delta,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    usage_sink: Optional[dict] = None,
+) -> dict:
+    raw_lines: list[bytes] = []
+    saw_sse = False
+    content_parts: list[str] = []
+    calls: dict[int, dict] = {}
+    total = 0
+    pending: list[str] = []
+    pending_chars = 0
+    last_flush = time.monotonic()
+
+    def flush(force: bool = False) -> None:
+        nonlocal pending, pending_chars, last_flush
+        if not pending:
+            return
+        if not force and pending_chars < 48 and time.monotonic() - last_flush < 0.25:
+            return
+        delta = "".join(pending)
+        pending = []
+        pending_chars = 0
+        last_flush = time.monotonic()
+        on_delta(delta)
+
+    def merge_call(index: int, item: dict) -> None:
+        current = calls.setdefault(index, {
+            "id": "",
+            "type": "function",
+            "function": {"name": "", "arguments": ""},
+        })
+        if item.get("id"):
+            current["id"] = str(item["id"])
+        function = item.get("function") if isinstance(item.get("function"), dict) else {}
+        name = function.get("name") or item.get("name")
+        if isinstance(name, str) and name:
+            existing = current["function"]["name"]
+            if not existing or name.startswith(existing):
+                current["function"]["name"] = name
+            elif name != existing:
+                current["function"]["name"] = existing + name
+        arguments = function.get("arguments")
+        if arguments is None:
+            arguments = item.get("arguments")
+        if isinstance(arguments, dict):
+            arguments = json.dumps(arguments, ensure_ascii=False)
+        if isinstance(arguments, str):
+            current["function"]["arguments"] += arguments
+
+    for raw_line in response:
+        if cancel_check and cancel_check():
+            raise image_studio.ImageStudioError(
+                "已停止生成。",
+                "IMAGE_ECOM_AI_CANCELLED",
+            )
+        if time.monotonic() > deadline:
+            raise socket.timeout("AI upstream total deadline exceeded")
+        total += len(raw_line)
+        if total > max_bytes:
+            raise image_studio.ImageStudioError(
+                "策划模型响应超过大小限制。",
+                "IMAGE_ECOM_AI_INVALID_RESPONSE",
+            )
+        line = raw_line.decode("utf-8", errors="replace").strip()
+        if line.startswith("data:"):
+            saw_sse = True
+            data = line[5:].strip()
+            if not data or data == "[DONE]":
+                continue
+            try:
+                payload = json.loads(data)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            _merge_assistant_usage(usage_sink, payload.get("usage"))
+            if isinstance(payload.get("error"), dict):
+                detail = _text(payload["error"].get("message") or payload["error"].get("code"), 300)
+                raise image_studio.ImageStudioError(
+                    f"策划模型流式响应失败：{detail or '未知错误'}",
+                    "IMAGE_ECOM_AI_UPSTREAM_FAILED",
+                )
+            choices = payload.get("choices") if isinstance(payload.get("choices"), list) else []
+            if not choices or not isinstance(choices[0], dict):
+                continue
+            choice = choices[0]
+            delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
+            if not delta and isinstance(choice.get("message"), dict):
+                delta = choice["message"]
+            text = _assistant_text_content(delta.get("content"))
+            if text:
+                content_parts.append(text)
+                pending.append(text)
+                pending_chars += len(text)
+            for position, item in enumerate(delta.get("tool_calls") or []):
+                if not isinstance(item, dict):
+                    continue
+                index = item.get("index")
+                merge_call(index if isinstance(index, int) else position, item)
+            legacy_call = delta.get("function_call")
+            if isinstance(legacy_call, dict):
+                merge_call(0, {"function": legacy_call})
+            flush()
+        elif not saw_sse and line:
+            raw_lines.append(raw_line)
+    if not saw_sse:
+        payload = json.loads(b"".join(raw_lines).decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise image_studio.ImageStudioError(
+                "策划模型响应格式无效。",
+                "IMAGE_ECOM_AI_INVALID_RESPONSE",
+            )
+        message = _assistant_message_from_payload(payload)
+        if message.get("content"):
+            on_delta(message["content"])
+        return message
+    flush(force=True)
+    normalized_calls = []
+    for index in sorted(calls):
+        item = calls[index]
+        if not item["function"]["name"]:
+            continue
+        if not item["id"]:
+            item["id"] = f"call_{index}_{uuid.uuid4().hex[:10]}"
+        normalized_calls.append(item)
+    content = "".join(content_parts).strip()
+    if not content and not normalized_calls:
+        raise image_studio.ImageStudioError(
+            "策划模型没有返回文本或工具调用。",
+            "IMAGE_ECOM_AI_INVALID_RESPONSE",
+        )
+    return {"role": "assistant", "content": content, "tool_calls": normalized_calls}
+
+
+def _assistant_messages_have_images(messages: list[dict]) -> bool:
+    return any(
+        isinstance(message.get("content"), list)
+        and any(
+            isinstance(item, dict) and item.get("type") == "image_url"
+            for item in message["content"]
+        )
+        for message in messages
+        if isinstance(message, dict)
+    )
+
+
+def _assistant_text_only_messages(messages: list[dict]) -> list[dict]:
+    result = deepcopy(messages)
+    for message in result:
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            continue
+        text = "\n".join(
+            _text(item.get("text"), ECOM_CHAT_HISTORY_ITEM_MAX)
+            for item in content
+            if isinstance(item, dict) and item.get("type") == "text"
+        ).strip()
+        if text:
+            message["content"] = (
+                text
+                + "\n\n参考图视觉分析当前不可用，请按文字继续对话；"
+                "用户已上传的参考图仍会用于生图。"
+            )
+    return result
 
 
 def _assistant_chat(
@@ -5556,7 +6606,18 @@ def _assistant_chat(
     messages: list[dict],
     *,
     max_tokens: int = ECOM_AI_DEFAULT_MAX_TOKENS,
-) -> str:
+    tools: Optional[list[dict]] = None,
+    tool_choice: str = "auto",
+    on_delta: Optional[Callable[[str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    model_override: Optional[str] = None,
+    usage_sink: Optional[dict] = None,
+) -> str | dict:
+    if cancel_check and cancel_check():
+        raise image_studio.ImageStudioError(
+            "已停止生成。",
+            "IMAGE_ECOM_AI_CANCELLED",
+        )
     base_url = _text(channel_payload.get("base_url"), 1024)
     endpoint = image_studio._channel_endpoint(
         base_url,
@@ -5585,26 +6646,80 @@ def _assistant_chat(
         channel_payload.get("auth_header") or "",
         channel_payload.get("auth_prefix") or "",
     ))
-    body = json.dumps({
-        "model": settings["analysis_model"],
+    request_payload = {
+        "model": model_override or settings["analysis_model"],
         "messages": messages,
         "temperature": 0.2,
         "max_tokens": max_tokens,
-        "stream": False,
-    }, ensure_ascii=False).encode("utf-8")
+        "stream": on_delta is not None,
+    }
+    if tools:
+        request_payload["tools"] = tools
+        request_payload["tool_choice"] = tool_choice
+    body = json.dumps(request_payload, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
     deadline = time.monotonic() + ECOM_AI_TOTAL_TIMEOUT_SECONDS
+    cancel_done = threading.Event()
+    cancel_watcher: Optional[threading.Thread] = None
     try:
         opener = urllib.request.build_opener(image_studio._NoRedirectHandler())
         with opener.open(request, timeout=ECOM_AI_TIMEOUT_SECONDS) as response:
-            content = _read_limited_response(response, ECOM_AI_RESPONSE_MAX_BYTES, deadline)
-        payload = json.loads(content.decode("utf-8"))
+            if cancel_check:
+                cancel_watcher = threading.Thread(
+                    target=_watch_response_cancel,
+                    args=(response, cancel_check, cancel_done),
+                    daemon=True,
+                    name="ecom-ai-cancel-watch",
+                )
+                cancel_watcher.start()
+            if on_delta is not None:
+                message = _read_assistant_stream(
+                    response,
+                    ECOM_AI_RESPONSE_MAX_BYTES,
+                    deadline,
+                    on_delta,
+                    cancel_check,
+                    usage_sink,
+                )
+            else:
+                content = _read_limited_response(
+                    response,
+                    ECOM_AI_RESPONSE_MAX_BYTES,
+                    deadline,
+                    cancel_check,
+                )
+                payload = json.loads(content.decode("utf-8"))
+                if not isinstance(payload, dict):
+                    raise image_studio.ImageStudioError(
+                        "策划模型响应格式无效。",
+                        "IMAGE_ECOM_AI_INVALID_RESPONSE",
+                    )
+                _merge_assistant_usage(usage_sink, payload.get("usage"))
+                message = _assistant_message_from_payload(payload)
     except urllib.error.HTTPError as exc:
         detail = _assistant_http_error(exc, api_key)
+        code = "IMAGE_ECOM_AI_UPSTREAM_FAILED"
+        if exc.code in {400, 404, 422} and _assistant_messages_have_images(messages):
+            code = "IMAGE_ECOM_AI_VISION_UNSUPPORTED"
+        if (
+            tools
+            and exc.code in {400, 404, 422}
+        ):
+            code = "IMAGE_ECOM_AI_TOOLS_UNSUPPORTED"
         raise image_studio.ImageStudioError(
             f"策划模型请求失败：{detail}",
-            "IMAGE_ECOM_AI_UPSTREAM_FAILED",
+            code,
         ) from exc
+    except image_studio.ImageStudioError as exc:
+        if (
+            exc.code == "IMAGE_ECOM_AI_UPSTREAM_FAILED"
+            and _assistant_messages_have_images(messages)
+        ):
+            raise image_studio.ImageStudioError(
+                str(exc),
+                "IMAGE_ECOM_AI_VISION_UNSUPPORTED",
+            ) from exc
+        raise
     except (socket.timeout, TimeoutError) as exc:
         raise image_studio.ImageStudioError(
             "策划模型响应超时，请稍后重试。",
@@ -5621,6 +6736,11 @@ def _assistant_chat(
             "IMAGE_ECOM_AI_UPSTREAM_FAILED",
         ) from exc
     except (OSError, http.client.HTTPException) as exc:
+        if cancel_check and cancel_check():
+            raise image_studio.ImageStudioError(
+                "已停止生成。",
+                "IMAGE_ECOM_AI_CANCELLED",
+            ) from exc
         raise image_studio.ImageStudioError(
             "无法连接电商策划模型，请检查渠道 Base URL。",
             "IMAGE_ECOM_AI_UPSTREAM_FAILED",
@@ -5630,12 +6750,34 @@ def _assistant_chat(
             "策划模型返回了无法解析的响应。",
             "IMAGE_ECOM_AI_INVALID_RESPONSE",
         ) from exc
-    if not isinstance(payload, dict):
+    except ValueError as exc:
+        if cancel_check and cancel_check():
+            raise image_studio.ImageStudioError(
+                "已停止生成。",
+                "IMAGE_ECOM_AI_CANCELLED",
+            ) from exc
         raise image_studio.ImageStudioError(
-            "策划模型响应格式无效。",
+            "策划模型返回了无法解析的响应。",
+            "IMAGE_ECOM_AI_INVALID_RESPONSE",
+        ) from exc
+    finally:
+        cancel_done.set()
+        if cancel_watcher is not None:
+            cancel_watcher.join(timeout=0.5)
+    if cancel_check and cancel_check():
+        raise image_studio.ImageStudioError(
+            "已停止生成。",
+            "IMAGE_ECOM_AI_CANCELLED",
+        )
+    if tools:
+        return message
+    content = message.get("content") if isinstance(message.get("content"), str) else ""
+    if not content:
+        raise image_studio.ImageStudioError(
+            "策划模型没有返回文本内容。",
             "IMAGE_ECOM_AI_INVALID_RESPONSE",
         )
-    return _assistant_content_from_response(payload)
+    return content
 
 
 def _vision_content_urls(images: list[dict]) -> list[str]:
@@ -5679,6 +6821,129 @@ def _vision_image_urls(owner_id: int, references: list[str]) -> list[str]:
             "IMAGE_ECOM_REFERENCE_TOO_LARGE",
         )
     return _vision_content_urls(images)
+
+
+def _vision_generated_asset_urls(owner_id: int, asset_ids: list[str]) -> list[str]:
+    selected = list(dict.fromkeys(asset_ids))[:2]
+    images: list[dict] = []
+    for asset_id in selected:
+        item = image_studio.get_asset(asset_id, owner_id)
+        if not item:
+            continue
+        content = image_studio.read_asset_bytes(item)
+        if len(content) > image_studio.IMAGE_UPLOAD_MAX_BYTES:
+            continue
+        images.append({
+            "bytes": content,
+            "mime": item.get("mime") or "image/png",
+            "filename": item.get("filename") or f"{asset_id}.png",
+        })
+    if not images:
+        return []
+    return _vision_content_urls(images)
+
+
+def _vision_analyze_chat_inputs(
+    owner_id: int,
+    references: list[str],
+    result_asset_ids: list[str],
+    channel_payload: dict,
+    settings: dict,
+    *,
+    progress: Optional[Callable[[str, str, dict], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    usage_sink: Optional[dict] = None,
+    capabilities_sink: Optional[dict] = None,
+) -> tuple[str, Optional[dict]]:
+    started = time.monotonic()
+    image_urls: list[str] = []
+    reference_count = 0
+    result_count = 0
+    if references:
+        try:
+            urls = _vision_image_urls(owner_id, references[:4])
+            image_urls.extend(urls)
+            reference_count = len(urls)
+        except image_studio.ImageStudioError as exc:
+            logger.warning("电商对话参考图分析输入跳过：%s", exc.code)
+    if result_asset_ids:
+        try:
+            urls = _vision_generated_asset_urls(owner_id, result_asset_ids)
+            image_urls.extend(urls)
+            result_count = len(urls)
+        except image_studio.ImageStudioError as exc:
+            logger.warning("电商对话生成结果分析输入跳过：%s", exc.code)
+    if not image_urls:
+        return "", None
+    if progress:
+        progress("tool", "分析参考图", {
+            "tool": "vision_analyze",
+            "reference_count": reference_count,
+            "result_count": result_count,
+        })
+    prompt = (
+        "你是电商视觉分析器。请只根据图片中真实可见的内容，用简体中文输出精炼的视觉简报。"
+        "区分商品参考图和最近生成结果，说明商品类型、颜色、材质、轮廓和可见部件，"
+        "以及构图、镜头、光线、背景、文字和需要修改的问题。"
+        "无法确认的规格、认证、价格或功效直接省略，不要编造，不要输出 Markdown 标题。"
+    )
+    messages = [
+        {"role": "system", "content": "只输出可供视觉策划使用的客观图片观察。"},
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": (
+                        f"{prompt}\n"
+                        f"输入图片：参考图 {reference_count} 张，最近生成结果 {result_count} 张。"
+                    ),
+                },
+                *[
+                    {"type": "image_url", "image_url": {"url": url, "detail": "high"}}
+                    for url in image_urls
+                ],
+            ],
+        },
+    ]
+    model = settings.get("vision_model") or settings.get("analysis_model") or ""
+    try:
+        analysis = _assistant_chat(
+            channel_payload,
+            settings,
+            messages,
+            max_tokens=ECOM_AI_VISION_MAX_TOKENS,
+            cancel_check=cancel_check,
+            model_override=model,
+            usage_sink=usage_sink,
+        )
+        analysis = _text(analysis, 3000)
+        trace = {
+            "id": f"vision_{uuid.uuid4().hex[:10]}",
+            "name": "vision_analyze",
+            "status": "done" if analysis else "error",
+            "detail": (
+                f"已分析参考图 {reference_count} 张、生成结果 {result_count} 张"
+                if analysis else "视觉分析未返回有效内容"
+            ),
+            "duration_ms": max(0, int((time.monotonic() - started) * 1000)),
+        }
+        if capabilities_sink is not None:
+            capabilities_sink["vision"] = bool(analysis)
+        return analysis, trace
+    except image_studio.ImageStudioError as exc:
+        if exc.code == "IMAGE_ECOM_AI_CANCELLED":
+            raise
+        if capabilities_sink is not None and exc.code == "IMAGE_ECOM_AI_VISION_UNSUPPORTED":
+            capabilities_sink["vision"] = False
+        logger.warning("电商对话视觉分析失败，继续文字对话：%s", exc.code)
+        return "", {
+            "id": f"vision_{uuid.uuid4().hex[:10]}",
+            "name": "vision_analyze",
+            "status": "error",
+            "detail": _text(str(exc), 300) or "视觉分析不可用",
+            "duration_ms": max(0, int((time.monotonic() - started) * 1000)),
+        }
 
 
 def _fake_assistant_result(mode: str, payload: dict, settings: dict) -> dict:
@@ -5992,9 +7257,14 @@ def _normalize_assistant_plan(
         "product": _merge_product_input(payload, raw.get("product")),
     }
     product = _normalize_product(product_input, style_lock, "zh", text_render_mode)
+    raw_title = _text(raw.get("title"), 160)
     title = (
-        _text(payload.get("title"), 160)
-        or _chinese_project_title(raw.get("title"), product["name"])
+        raw_title
+        if _text(payload.get("mode"), 24) == "chat" and raw_title
+        else (
+            _text(payload.get("title"), 160)
+            or _chinese_project_title(raw_title, product["name"])
+        )
     )
     reason = _text(raw.get("reason"), 500) or "已按商品特点推荐套图结构与统一视觉风格。"
     if requested_driver != "auto":
@@ -6003,6 +7273,13 @@ def _normalize_assistant_plan(
         driver = suggested_driver
     else:
         driver = _resolve_conversion_driver(payload, product)["key"]
+    selected_slots = _supplement_required_shot_slots(
+        selected_slots,
+        platform_rule=platform_rule,
+        settings=settings,
+        reference_count=reference_count,
+        reference_views=_normalize_reference_views(payload.get("reference_views")),
+    )
     return {
         "package_key": package_key,
         "title": title,
@@ -6153,6 +7430,11 @@ def _missing_information(
         description_label = ""
         needs_dimensions = False
         needs_usage_steps = False
+        needs_audience = False
+        needs_scenario = False
+        needs_brand_restrictions = False
+        needs_before_state = False
+        needs_after_state = False
         for slot in slots:
             if not isinstance(slot, dict):
                 continue
@@ -6170,6 +7452,8 @@ def _missing_information(
                 description_label = description_label or "包装内容与商品说明"
             elif template_id == "before-after":
                 description_label = description_label or "商品与对比说明"
+                needs_before_state = True
+                needs_after_state = True
             elif template_id in {
                 "lifestyle-scene",
                 "social-media",
@@ -6182,45 +7466,1548 @@ def _missing_information(
                 "sports-campaign",
             }:
                 description_label = description_label or "使用场景与目标用户"
+                needs_scenario = True
+                needs_audience = True
+            if template_id in {
+                "poster-banner",
+                "magazine-editorial",
+                "seasonal-campaign",
+                "luxury-atmospherics",
+                "sports-campaign",
+            }:
+                needs_brand_restrictions = True
         if description_label and not _text(product.get("description"), 2000):
             add("description", description_label)
         if needs_dimensions and not _text(product.get("dimensions"), 500):
             add("dimensions", "尺寸规格")
         if needs_usage_steps and not _text(product.get("usage_steps"), 800):
             add("usage_steps", "使用步骤")
+        if needs_audience and not _text(product.get("target_audience"), 500):
+            add("target_audience", "目标受众")
+        if needs_scenario and not _text(product.get("usage_scenario"), 1000):
+            add("usage_scenario", "使用场景")
+        if needs_brand_restrictions and not _text(product.get("brand_restrictions"), 1000):
+            add("brand_restrictions", "品牌限制")
+        if needs_before_state and not _text(product.get("before_state"), 300):
+            add("before_state", "使用前状态")
+        if needs_after_state and not _text(product.get("after_state"), 300):
+            add("after_state", "使用后状态")
     return gaps
 
 
-def assist_project(owner_id: int, payload: dict) -> dict:
+def _fake_assistant_chat_result(payload: dict) -> dict:
+    return {
+        "reply": "当前为本地模拟策划渠道，已保留现有套图方案。",
+        "title": _text(payload.get("title"), 160),
+        "package_key": _text(payload.get("package_key"), 64),
+        "product": payload.get("product") if isinstance(payload.get("product"), dict) else {},
+        "style_lock": payload.get("style_lock") if isinstance(payload.get("style_lock"), dict) else {},
+        "conversion_driver": _normalize_conversion_driver(payload.get("conversion_driver")),
+        "reference_states": payload.get("reference_states") if isinstance(payload.get("reference_states"), list) else [],
+        "slots": payload.get("slots") if isinstance(payload.get("slots"), list) else [],
+        "generate_slot_key": "",
+        "reason": "本地模拟对话调整",
+    }
+
+
+def _assistant_slot_plan_item(slot: dict, status: str = "") -> dict:
+    visual_plan = slot.get("visual_plan") if isinstance(slot.get("visual_plan"), dict) else {}
+    template_id = _text(slot.get("template_id"), 80)
+    template_name = _text(slot.get("template_name"), 160) or (
+        _template(template_id)["name"] if template_id in _templates() else template_id
+    )
+    prompt = _text(
+        slot.get("compiled_prompt")
+        or visual_plan.get("final_prompt")
+        or visual_plan.get("creative_prompt"),
+        6000,
+    )
+    return {
+        "slot_key": _text(slot.get("slot_key"), 120),
+        "title": _text(slot.get("title"), 160),
+        "section": _text(slot.get("section"), 32),
+        "template_id": template_id,
+        "template_name": template_name,
+        "variant": _text(slot.get("variant"), 80),
+        "size": _text(slot.get("size"), 24),
+        "purpose": _text(slot.get("purpose"), 400),
+        "status": _text(status or slot.get("status"), 40),
+        "prompt_ready": bool(prompt),
+        "prompt": prompt,
+        "negative_prompt": _text(slot.get("negative_prompt"), 2000),
+    }
+
+
+def _assistant_presentation(
+    payload: dict,
+    plan: dict,
+    artifacts: list[dict],
+) -> dict:
+    product = plan.get("product") if isinstance(plan.get("product"), dict) else {}
+    style_lock = plan.get("style_lock") if isinstance(plan.get("style_lock"), dict) else {}
+    available_slots = {
+        _text(slot.get("slot_key"), 120): slot
+        for slot in (payload.get("active_project") or {}).get("slots", [])
+        if isinstance(slot, dict) and _text(slot.get("slot_key"), 120)
+    } if isinstance(payload.get("active_project"), dict) else {}
+    artifact_by_slot = {
+        _text(item.get("slot_key"), 120): item
+        for item in artifacts
+        if isinstance(item, dict) and item.get("kind") == "slot" and _text(item.get("slot_key"), 120)
+    }
+    plan_items = []
+    for slot in plan.get("slots") or []:
+        if not isinstance(slot, dict):
+            continue
+        slot_key = _text(slot.get("slot_key"), 120)
+        status = _text((available_slots.get(slot_key) or {}).get("status"), 40)
+        item = _assistant_slot_plan_item(slot, status=status)
+        artifact = artifact_by_slot.get(slot_key)
+        if artifact:
+            item.update({
+                "status": _text(artifact.get("status"), 40) or item["status"],
+                "prompt": _text(artifact.get("prompt"), 6000),
+                "negative_prompt": _text(artifact.get("negative_prompt"), 2000),
+                "prompt_ready": bool(_text(artifact.get("prompt"), 6000)),
+                "assets": artifact.get("assets") if isinstance(artifact.get("assets"), list) else [],
+            })
+        plan_items.append(item)
+    results = []
+    for artifact in artifacts:
+        if not isinstance(artifact, dict):
+            continue
+        slot_key = _text(artifact.get("slot_key"), 120)
+        slot_item = next(
+            (item for item in plan_items if item["slot_key"] == slot_key),
+            None,
+        ) if slot_key else None
+        prompt = _text(artifact.get("prompt"), 6000) or (slot_item or {}).get("prompt", "")
+        if not prompt and artifact.get("kind") == "standalone":
+            prompt = _text(plan.get("standalone", {}).get("prompt"), 6000) if isinstance(plan.get("standalone"), dict) else ""
+        results.append({
+            "kind": _text(artifact.get("kind"), 24) or "standalone",
+            "slot_key": slot_key,
+            "title": _text(artifact.get("title"), 160) or (slot_item or {}).get("title", ""),
+            "template_id": _text(artifact.get("template_id"), 80) or (slot_item or {}).get("template_id", ""),
+            "template_name": _text(artifact.get("template_name"), 160) or (slot_item or {}).get("template_name", ""),
+            "variant": _text(artifact.get("variant"), 80) or (slot_item or {}).get("variant", ""),
+            "size": _text(artifact.get("size"), 24) or (slot_item or {}).get("size", ""),
+            "status": _text(artifact.get("status"), 40),
+            "prompt": prompt,
+            "negative_prompt": _text(artifact.get("negative_prompt"), 2000),
+            "assets": artifact.get("assets") if isinstance(artifact.get("assets"), list) else [],
+        })
+    driver_key = _normalize_conversion_driver(plan.get("conversion_driver"))
+    driver_info = _resolve_conversion_driver({"conversion_driver": driver_key}, product)
+    assumptions = []
+    platform = _text(payload.get("platform"), 40) or "通用电商"
+    assumptions.append(f"目标平台：{platform}")
+    copy_language = _text(product.get("copy_language"), 16)
+    if copy_language:
+        assumptions.append({
+            "en": "图片文案使用英文",
+            "zh": "图片文案使用简体中文",
+            "none": "图片不显示文字",
+        }.get(copy_language, f"图片文案语言：{copy_language}"))
+    if not payload.get("references"):
+        assumptions.append("未提供商品参考图，商品身份依据当前商品资料")
+    return {
+        "visual_brief": {
+            "product_name": _text(product.get("name"), 160),
+            "description": _text(product.get("description"), 1000),
+            "visual_direction": _text(style_lock.get("visual_direction"), 500),
+            "palette": list(style_lock.get("palette") or [])[:8],
+            "color_temperature": _text(style_lock.get("color_temperature"), 500),
+            "lighting": _text(style_lock.get("lighting"), 500),
+            "background": _text(style_lock.get("background"), 500),
+            "camera": _text(style_lock.get("camera"), 500),
+        },
+        "conversion_driver": driver_key if driver_key != "auto" else "",
+        "conversion_driver_reason": driver_info.get("reason") or "",
+        "assumptions": assumptions,
+        "plan": plan_items,
+        "results": results,
+    }
+
+
+def _normalize_agent_presentation(value: object) -> Optional[dict]:
+    if not isinstance(value, dict):
+        return None
+    brief = value.get("visual_brief") if isinstance(value.get("visual_brief"), dict) else {}
+    palette = value.get("palette")
+    normalized_brief = {
+        "product_name": _text(brief.get("product_name"), 160),
+        "description": _text(brief.get("description"), 1000),
+        "visual_direction": _text(brief.get("visual_direction"), 500),
+        "palette": [
+            color
+            for item in (palette if isinstance(palette, list) else [])[:8]
+            if (color := _normalize_hex(str(item)))
+        ],
+        "color_temperature": _text(brief.get("color_temperature"), 500),
+        "lighting": _text(brief.get("lighting"), 500),
+        "background": _text(brief.get("background"), 500),
+        "camera": _text(brief.get("camera"), 500),
+    }
+
+    def assets(value_items: object) -> list[dict]:
+        result = []
+        for item in (value_items if isinstance(value_items, list) else [])[:8]:
+            if not isinstance(item, dict) or not _text(item.get("url"), 500):
+                continue
+            result.append({
+                "id": _text(item.get("id"), 80),
+                "url": _text(item.get("url"), 500),
+                "mime": _text(item.get("mime"), 80),
+            })
+        return result
+
+    plan_items = []
+    for item in (value.get("plan") if isinstance(value.get("plan"), list) else [])[:40]:
+        if not isinstance(item, dict):
+            continue
+        slot_key = _text(item.get("slot_key"), 120)
+        if not slot_key:
+            continue
+        plan_items.append({
+            "slot_key": slot_key,
+            "title": _text(item.get("title"), 160),
+            "section": _text(item.get("section"), 32),
+            "template_id": _text(item.get("template_id"), 80),
+            "template_name": _text(item.get("template_name"), 160),
+            "variant": _text(item.get("variant"), 80),
+            "size": _text(item.get("size"), 24),
+            "purpose": _text(item.get("purpose"), 400),
+            "status": _text(item.get("status"), 40),
+            "prompt_ready": bool(item.get("prompt_ready")),
+            "prompt": _text(item.get("prompt"), 6000),
+            "negative_prompt": _text(item.get("negative_prompt"), 2000),
+            "assets": assets(item.get("assets")),
+        })
+
+    results = []
+    for item in (value.get("results") if isinstance(value.get("results"), list) else [])[:40]:
+        if not isinstance(item, dict):
+            continue
+        results.append({
+            "kind": "slot" if item.get("kind") == "slot" else "standalone",
+            "slot_key": _text(item.get("slot_key"), 120),
+            "title": _text(item.get("title"), 160),
+            "template_id": _text(item.get("template_id"), 80),
+            "template_name": _text(item.get("template_name"), 160),
+            "variant": _text(item.get("variant"), 80),
+            "size": _text(item.get("size"), 24),
+            "status": _text(item.get("status"), 40),
+            "prompt": _text(item.get("prompt"), 6000),
+            "negative_prompt": _text(item.get("negative_prompt"), 2000),
+            "assets": assets(item.get("assets")),
+        })
+
+    return {
+        "visual_brief": normalized_brief,
+        "conversion_driver": _normalize_conversion_driver(value.get("conversion_driver")),
+        "conversion_driver_reason": _text(value.get("conversion_driver_reason"), 500),
+        "assumptions": _text_list(value.get("assumptions"), 12, 300),
+        "plan": plan_items,
+        "results": results,
+    }
+
+
+def _normalize_chat_history(value: object) -> list[dict]:
+    if not isinstance(value, list):
+        return []
+    result: list[dict] = []
+    for item in value[-ECOM_CHAT_HISTORY_STORAGE_LIMIT:]:
+        if not isinstance(item, dict):
+            continue
+        role = _text(item.get("role"), 16)
+        content = _text(item.get("content"), 2000)
+        tool_name = _text(item.get("toolName") or item.get("tool_name"), 80)
+        tool_detail = _text(item.get("toolDetail") or item.get("tool_detail"), 2000)
+        presentation = (
+            _normalize_agent_presentation(item.get("presentation"))
+            if role == "assistant"
+            else None
+        )
+        if role not in {"user", "assistant", "tool", "system"}:
+            continue
+        if role == "user" and not content:
+            continue
+        if role == "assistant" and not content and not presentation:
+            continue
+        if role in {"tool", "system"} and not content and not tool_name and not tool_detail:
+            continue
+        message: dict = {"role": role, "content": content}
+        if role == "user":
+            explicit_attachments = isinstance(item.get("attachments"), list)
+            raw_attachments = (
+                item.get("attachments")
+                if explicit_attachments
+                else [item.get("attachment")] if isinstance(item.get("attachment"), dict) else []
+            )
+            attachments = []
+            for attachment in raw_attachments[:image_studio.IMAGE_REFERENCE_MAX]:
+                if not isinstance(attachment, dict):
+                    continue
+                attachment_id = _text(attachment.get("id"), 120)
+                attachment_url = _text(attachment.get("url"), 500)
+                if attachment_id and attachment_url:
+                    attachments.append({
+                        "id": attachment_id,
+                        "url": attachment_url,
+                        "filename": _text(attachment.get("filename"), 200) or attachment_id,
+                    })
+            if attachments:
+                message["attachment"] = attachments[0]
+                if explicit_attachments or len(attachments) > 1:
+                    message["attachments"] = attachments
+        if role == "assistant":
+            if presentation:
+                encoded_presentation = json.dumps(presentation, ensure_ascii=False).encode("utf-8")
+                if len(encoded_presentation) <= ECOM_CHAT_PRESENTATION_MAX_BYTES:
+                    message["presentation"] = presentation
+            try:
+                duration_ms = max(0, int(item.get("durationMs") or item.get("duration_ms") or 0))
+            except (TypeError, ValueError):
+                duration_ms = 0
+            if duration_ms:
+                message["durationMs"] = duration_ms
+            raw_usage = item.get("usage") if isinstance(item.get("usage"), dict) else None
+            if raw_usage:
+                usage: dict = {}
+                for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                    try:
+                        value = int(raw_usage.get(key) or 0)
+                    except (TypeError, ValueError):
+                        value = 0
+                    if value > 0:
+                        usage[key] = value
+                for key in ("cost", "cost_usd"):
+                    try:
+                        value = float(raw_usage.get(key) or 0)
+                    except (TypeError, ValueError):
+                        value = 0
+                    if value > 0:
+                        usage[key] = round(value, 8)
+                if usage:
+                    message["usage"] = usage
+        if role in {"tool", "system"}:
+            tool_status = _text(item.get("toolStatus") or item.get("tool_status"), 24)
+            tool_call_id = _text(item.get("toolCallId") or item.get("tool_call_id"), 120)
+            if tool_name:
+                message["toolName"] = tool_name
+            if tool_status in {"running", "done", "error"}:
+                message["toolStatus"] = tool_status
+            if tool_detail:
+                message["toolDetail"] = tool_detail
+            if tool_call_id:
+                message["toolCallId"] = tool_call_id
+            try:
+                duration_ms = max(0, int(item.get("durationMs") or item.get("duration_ms") or 0))
+            except (TypeError, ValueError):
+                duration_ms = 0
+            if duration_ms:
+                message["durationMs"] = duration_ms
+        project_id = _text(item.get("projectId") or item.get("project_id"), 80)
+        slot_key = _text(item.get("slotKey") or item.get("slot_key"), 120)
+        review_key = _text(item.get("reviewKey") or item.get("review_key"), 200)
+        standalone_job_id = _text(item.get("standaloneJobId") or item.get("standalone_job_id"), 80)
+        if project_id:
+            message["projectId"] = project_id
+        if slot_key:
+            message["slotKey"] = slot_key
+        if review_key:
+            message["reviewKey"] = review_key
+        if standalone_job_id:
+            message["standaloneJobId"] = standalone_job_id
+        result.append(message)
+    return result
+
+
+def _normalize_chat_summary_state(value: object) -> dict:
+    raw = value if isinstance(value, dict) else {}
+    try:
+        count = max(0, int(raw.get("count") or 0))
+    except (TypeError, ValueError):
+        count = 0
+    return {
+        "summary": _text(raw.get("summary"), ECOM_CHAT_SUMMARY_MAX),
+        "count": count,
+        "anchor": _text(raw.get("anchor"), ECOM_CHAT_HISTORY_ITEM_MAX),
+    }
+
+
+def _chat_history_anchor(item: dict) -> str:
+    content = item.get("content") or item.get("toolDetail") or item.get("toolName") or ""
+    return _text(f"{item.get('role') or ''}|{content}", ECOM_CHAT_HISTORY_ITEM_MAX)
+
+
+def _load_chat_summary_state(owner_id: int, project_id: str = "") -> dict:
+    if project_id:
+        with SessionLocal() as session:
+            project = session.scalar(select(ImageEcomProject).where(
+                ImageEcomProject.id == project_id,
+                ImageEcomProject.owner_id == int(owner_id),
+                ImageEcomProject.deleted_at.is_(None),
+            ))
+            if project is not None:
+                params = _json(project.params_json, {})
+                if isinstance(params, dict) and params.get("chat_summary"):
+                    return _normalize_chat_summary_state(params.get("chat_summary"))
+    key = f"{ECOM_CHAT_SUMMARY_KEY}:{int(owner_id)}"
+    with SessionLocal() as session:
+        row = session.get(AppSetting, (SYSTEM_COMPANY_ID, key))
+        return _normalize_chat_summary_state(_json(row.value, {}) if row else {})
+
+
+def _save_chat_summary_state(
+    owner_id: int,
+    project_id: str,
+    summary: str,
+    count: int,
+    anchor: str = "",
+) -> None:
+    state = {
+        "summary": _text(summary, ECOM_CHAT_SUMMARY_MAX),
+        "count": max(0, int(count)),
+        "anchor": _text(anchor, ECOM_CHAT_HISTORY_ITEM_MAX),
+    }
+    if project_id:
+        with SessionLocal.begin() as session:
+            project = session.scalar(select(ImageEcomProject).where(
+                ImageEcomProject.id == project_id,
+                ImageEcomProject.owner_id == int(owner_id),
+                ImageEcomProject.deleted_at.is_(None),
+            ).with_for_update())
+            if project is not None:
+                params = _json(project.params_json, {})
+                params = dict(params) if isinstance(params, dict) else {}
+                params["chat_summary"] = state
+                project.params_json = json.dumps(params, ensure_ascii=False)
+                project.updated_at = image_studio.now()
+    key = f"{ECOM_CHAT_SUMMARY_KEY}:{int(owner_id)}"
+    with SessionLocal.begin() as session:
+        row = session.get(AppSetting, (SYSTEM_COMPANY_ID, key))
+        value = json.dumps(state, ensure_ascii=False)
+        if row is None:
+            session.add(AppSetting(
+                company_id=SYSTEM_COMPANY_ID,
+                key=key,
+                value=value,
+                updated_at=image_studio.now(),
+            ))
+        else:
+            row.value = value
+            row.updated_at = image_studio.now()
+
+
+def _fallback_chat_summary(previous: str, messages: list[dict]) -> str:
+    lines = [previous] if previous else []
+    for item in messages[-12:]:
+        content = _text(item.get("content"), 300)
+        if content:
+            lines.append(f"{'用户' if item.get('role') == 'user' else '助手'}：{content}")
+    return _text("\n".join(lines), ECOM_CHAT_SUMMARY_MAX)
+
+
+def _summarize_chat_messages(
+    channel_payload: dict,
+    settings: dict,
+    messages: list[dict],
+    previous_summary: str,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> str:
+    transcript = "\n".join(
+        f"{'用户' if item.get('role') == 'user' else '助手'}：{_text(item.get('content'), 1200)}"
+        for item in messages
+        if item.get("role") in {"user", "assistant"} and _text(item.get("content"), 1200)
+    )[-18000:]
+    if not transcript:
+        return previous_summary
+    try:
+        raw = _assistant_chat(
+            channel_payload,
+            settings,
+            [
+                {
+                    "role": "system",
+                    "content": (
+                        "你负责压缩电商生图对话历史。保留用户明确提出的产品事实、品牌限制、"
+                        "视觉偏好、修改意见、已确认方案、失败原因和待办，删除寒暄与重复内容。"
+                        "只输出简体中文摘要，不输出 Markdown 标题，不超过 1200 字。"
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"已有摘要：\n{previous_summary or '无'}\n\n"
+                        f"新增历史：\n{transcript}"
+                    ),
+                },
+            ],
+            max_tokens=900,
+            cancel_check=cancel_check,
+        )
+    except image_studio.ImageStudioError as exc:
+        if exc.code == "IMAGE_ECOM_AI_CANCELLED":
+            raise
+        logger.warning("电商对话历史摘要失败，使用本地压缩：%s", exc.code)
+        return _fallback_chat_summary(previous_summary, messages)
+    summary = raw if isinstance(raw, str) else ""
+    return _text(summary, ECOM_CHAT_SUMMARY_MAX) or _fallback_chat_summary(previous_summary, messages)
+
+
+def _compile_agent_standalone_generation(
+    plan: dict,
+    args: dict,
+    context: dict,
+) -> tuple[dict, dict]:
+    """为 Agent 独立生图补齐与套图一致的结构、身份和平台护栏。"""
+    payload = context.get("payload") if isinstance(context.get("payload"), dict) else {}
+    raw_product = payload.get("product") if isinstance(payload.get("product"), dict) else {}
+    raw_style_lock = payload.get("style_lock") if isinstance(payload.get("style_lock"), dict) else {}
+    brand_colors = [
+        color
+        for item in _text_list(
+            raw_product.get("brand_colors") or raw_style_lock.get("palette"),
+            8,
+            16,
+        )
+        if (color := _normalize_hex(item))
+    ]
+    style_lock = _normalize_style_lock(raw_style_lock, brand_colors)
+    copy_language = _text(payload.get("copy_language") or raw_product.get("copy_language"), 16)
+    if copy_language not in {"zh", "en", "none"}:
+        copy_language = "zh"
+    platform = _text(payload.get("platform"), 40) or "通用电商"
+    try:
+        settings = _current_ecom_settings()
+        platform_rule = _platform_profile(settings, platform)
+    except Exception:  # noqa: BLE001 - 独立生图在配置读取失败时仍使用内建平台默认值
+        platform_rule = {
+            "safe_margin_pct": 4,
+            "whitespace_pct": 20,
+            "reserved_zones": [],
+        }
+    template_id = _text(args.get("template_id"), 80)
+    enabled_template_ids = {
+        _text(item, 80)
+        for item in context.get("enabled_template_ids") or []
+        if _text(item, 80)
+    }
+    template = None
+    if template_id and template_id != DYNAMIC_TEMPLATE_ID and template_id in enabled_template_ids:
+        try:
+            template = _template(template_id)
+        except image_studio.ImageStudioError:
+            template = None
+    section = "detail" if template_id in {"infographic", "size-spec"} else "hero"
+
+    body = _strip_campaign_style_lock(plan["prompt"])
+    campaign_style = _campaign_style_rule(style_lock, copy_language)
+    platform_label = platform or "通用电商"
+    language_label = {
+        "en": "English",
+        "zh": "Simplified Chinese",
+        "none": "no visible text",
+    }.get(copy_language, copy_language)
+    safe_margin = int(platform_rule.get("safe_margin_pct", 4))
+    whitespace = int(platform_rule.get("whitespace_pct", 20))
+    platform_text = (
+        f"Platform framing: keep at least {safe_margin}% clear safe margin on all four edges, "
+        f"reserve at least {whitespace}% clean whitespace, and keep the product mobile-friendly. "
+        f"Target marketplace: {platform_label}. Required on-image language: {language_label}."
+    )
+    reserved = _reserved_zone_rule(platform_rule, section)
+    if reserved:
+        platform_text = f"{platform_text} {reserved}"
+    qa_platform_rule = {
+        **platform_rule,
+        "reserved_zones": _matching_reserved_zones(
+            platform_rule.get("reserved_zones"),
+            section,
+        ),
+    }
+
+    references = _text_list(payload.get("references"), image_studio.IMAGE_REFERENCE_MAX, 120)
+    reference_states = _normalize_reference_states(
+        payload.get("reference_states") or raw_product.get("reference_states"),
+        len(references),
+    )
+    product_name = _text(
+        payload.get("product_name")
+        or raw_product.get("name")
+        or payload.get("title"),
+        160,
+    )
+    product = {
+        "name": product_name,
+        "description": _text(raw_product.get("description"), 700),
+        "material": _text(raw_product.get("material"), 500),
+        "selling_points": _text_list(raw_product.get("selling_points"), 8, 240),
+        "dimensions": _text(raw_product.get("dimensions"), 500),
+    }
+    identity_text = ""
+    if references or product_name:
+        identity_text = _identity_lock(
+            product,
+            bool(references),
+            slot_key="standalone",
+            category=_text(payload.get("category"), 80),
+            reference_states=reference_states,
+        )
+
+    visible_raw = args.get("visible_text")
+    visible_text_known = isinstance(visible_raw, list)
+    visible_text = _text_list(visible_raw, 20, 160) if visible_text_known else []
+    visual_plan: dict = {
+        "background": style_lock.get("background") or "",
+        "lighting": style_lock.get("lighting") or "",
+    }
+    for field, low, high in (
+        ("subject_ratio_pct", 20, 65),
+        ("whitespace_pct", 20, 60),
+    ):
+        try:
+            number = int(round(float(args.get(field))))
+        except (TypeError, ValueError):
+            continue
+        visual_plan[field] = max(low, min(high, number))
+    text_guard = (
+        _exact_text_rule(visible_text, copy_language)
+        if visible_text_known
+        else ""
+    )
+    template_rule = ""
+    if template is not None:
+        structure = _required_template_structure(template, None)
+        if structure:
+            template_rule = f"Template structure requirement: {structure}"
+
+    parts = [
+        ("campaign_style", campaign_style, 0),
+        ("standalone_prompt", body, 0),
+        ("identity", identity_text, 0),
+        ("template_structure", template_rule, 0),
+        ("platform", platform_text, 0),
+        ("visible_text", text_guard, 0),
+    ]
+    compiled, _ = _compose_prompt_parts(parts, ECOM_FINAL_PROMPT_TEXT_MAX)
+    negative_parts = [
+        _text(plan.get("negative_prompt"), 4000),
+        _compile_negative(
+            style_lock,
+            None,
+            "standalone",
+            visible_text if visible_text_known else ["text specified by the final prompt"],
+            copy_language,
+        ),
+    ]
+    negative = ", ".join(dict.fromkeys(part for part in negative_parts if part))
+    metadata = {
+        "slot_key": "standalone",
+        "title": template["name"] if template is not None else "独立图片",
+        "section": section,
+        "template_id": template["id"] if template is not None else DYNAMIC_TEMPLATE_ID,
+        "template_name": template["name"] if template is not None else DYNAMIC_TEMPLATE_NAME,
+        "size": plan["size"],
+        "compiled_prompt": compiled,
+        "negative_prompt": negative,
+        "visual_plan": visual_plan,
+        "structure_spec": {},
+        "template_basis": [template["id"]] if template is not None else [],
+        "copy": {
+            "labels": visible_text,
+        } if visible_text_known else {},
+        "product": product,
+        "style_lock": style_lock,
+        "copy_language": copy_language,
+        "text_render_mode": "ai",
+        "reference_states": reference_states,
+        "platform_rule": qa_platform_rule,
+        "visible_text_known": visible_text_known,
+    }
+    return {
+        **plan,
+        "prompt": compiled,
+        "negative_prompt": negative,
+    }, metadata
+
+
+def _normalize_standalone_plan(value: object) -> Optional[dict]:
+    if not isinstance(value, dict):
+        return None
+    prompt = _sanitize_creative_prompt(
+        value.get("prompt") or value.get("final_prompt"),
+        max_length=ECOM_FINAL_PROMPT_TEXT_MAX,
+    )
+    if not prompt:
+        return None
+    try:
+        size = image_studio._normalize_size(value.get("size") or "1:1")
+    except image_studio.ImageStudioError:
+        size = "1:1"
+    quality = _text(value.get("quality"), 16).lower() or "auto"
+    if quality not in {"auto", "low", "medium", "high"}:
+        quality = "auto"
+    output_format = _text(value.get("output_format") or value.get("format"), 8).lower() or "png"
+    if output_format not in {"png", "jpeg", "webp"}:
+        output_format = "png"
+    try:
+        count = int(value.get("count") or 1)
+    except (TypeError, ValueError):
+        count = 1
+    result = {
+        "prompt": prompt,
+        "negative_prompt": _sanitize_creative_prompt(
+            value.get("negative_prompt"),
+            max_length=4000,
+        ),
+        "size": size,
+        "quality": quality,
+        "output_format": output_format,
+        "count": max(1, min(4, count)),
+    }
+    image_key = _text(value.get("image_key") or value.get("imageKey"), 120)
+    if image_key:
+        result["image_key"] = image_key
+    return result
+
+
+def get_chat_draft(owner_id: int) -> dict:
+    key = f"{ECOM_CHAT_DRAFT_KEY}:{int(owner_id)}"
+    with SessionLocal() as session:
+        row = session.get(AppSetting, (SYSTEM_COMPANY_ID, key))
+        raw = _json(row.value, {}) if row else {}
+        raw = raw if isinstance(raw, dict) else {}
+        return {
+            "messages": _normalize_chat_history(raw.get("messages")),
+            "state": raw.get("state") if isinstance(raw.get("state"), dict) else {},
+            "updated_at": _text(raw.get("updated_at"), 80),
+        }
+
+
+def _normalize_chat_state(value: object) -> dict:
+    if not isinstance(value, dict):
+        return {}
+    state = {
+        key: deepcopy(value[key])
+        for key in ("plan", "active_project", "result_context")
+        if isinstance(value.get(key), dict)
+    }
+    session_id = _text(value.get("session_id") or value.get("sessionId"), 180)
+    if session_id:
+        state["session_id"] = session_id
+    active_task_id = _text(value.get("active_assist_task_id"), 80)
+    if active_task_id:
+        state["active_assist_task_id"] = active_task_id
+    if len(json.dumps(state, ensure_ascii=False).encode("utf-8")) > ECOM_CHAT_STATE_MAX_BYTES:
+        raise image_studio.ImageStudioError(
+            "Agent 对话状态过大，请新建对话后重试。",
+            "IMAGE_ECOM_CHAT_STATE_TOO_LARGE",
+        )
+    return state
+
+
+def save_chat_draft(owner_id: int, messages: object, state: object = None) -> dict:
+    normalized = _normalize_chat_history(messages)
+    updated_at = image_studio.now().isoformat()
+    key = f"{ECOM_CHAT_DRAFT_KEY}:{int(owner_id)}"
+    with SessionLocal.begin() as session:
+        row = session.get(AppSetting, (SYSTEM_COMPANY_ID, key))
+        stored = _json(row.value, {}) if row else {}
+        stored = stored if isinstance(stored, dict) else {}
+        normalized_state = (
+            _normalize_chat_state(state)
+            if state is not None
+            else (
+                stored.get("state")
+                if normalized and isinstance(stored.get("state"), dict)
+                else {}
+            )
+        )
+        value = json.dumps({
+            "messages": normalized,
+            "state": normalized_state,
+            "updated_at": updated_at,
+        }, ensure_ascii=False)
+        if row is None:
+            session.add(AppSetting(
+                company_id=SYSTEM_COMPANY_ID,
+                key=key,
+                value=value,
+                updated_at=image_studio.now(),
+            ))
+        else:
+            row.value = value
+            row.updated_at = image_studio.now()
+    if not normalized:
+        summary_key = f"{ECOM_CHAT_SUMMARY_KEY}:{int(owner_id)}"
+        with SessionLocal.begin() as session:
+            row = session.get(AppSetting, (SYSTEM_COMPANY_ID, summary_key))
+            if row is not None:
+                session.delete(row)
+    return {"messages": normalized, "state": normalized_state, "updated_at": updated_at}
+
+
+def _chat_generate_slot_key(
+    message: str,
+    slots: list[dict],
+    project_progress: Optional[dict] = None,
+) -> str:
+    text = _text(message, 1000)
+    if not text or not slots:
+        return ""
+    if not re.search(r"(生成|出图|画一|重做|重画|再生成|再来一张|开始生成)", text):
+        return ""
+    ordinal_map = {
+        "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
+        "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
+    }
+    match = re.search(r"第\s*([0-9]+|[一二两三四五六七八九十]+)\s*(?:张|幅|个|槽位)", text)
+    if match:
+        raw_number = match.group(1)
+        if raw_number.isdigit():
+            number = int(raw_number)
+        elif raw_number == "十":
+            number = 10
+        elif raw_number.startswith("十") and len(raw_number) == 2:
+            number = 10 + ordinal_map.get(raw_number[1], 0)
+        elif raw_number.endswith("十") and len(raw_number) == 2:
+            number = ordinal_map.get(raw_number[0], 0) * 10
+        elif len(raw_number) == 3 and raw_number[1] == "十":
+            number = ordinal_map.get(raw_number[0], 0) * 10 + ordinal_map.get(raw_number[2], 0)
+        else:
+            number = ordinal_map.get(raw_number, 0)
+        if 1 <= number <= len(slots):
+            return _text(slots[number - 1].get("slot_key"), 120)
+    if re.search(r"(下一张|下一个|继续生成)", text):
+        progress_items = (
+            project_progress.get("slots")
+            if isinstance(project_progress, dict) and isinstance(project_progress.get("slots"), list)
+            else []
+        )
+        progress_by_key = {
+            _text(item.get("slot_key"), 120): item
+            for item in progress_items
+            if isinstance(item, dict) and _text(item.get("slot_key"), 120)
+        }
+        for slot in slots:
+            slot_key = _text(slot.get("slot_key"), 120)
+            if not slot_key:
+                continue
+            progress = progress_by_key.get(slot_key)
+            if progress and (
+                progress.get("has_assets") is True
+                or _text(progress.get("status"), 40) in {"queued", "running", "succeeded"}
+            ):
+                continue
+            return slot_key
+    for slot in slots:
+        title = _text(slot.get("title"), 160)
+        if title and title in text:
+            return _text(slot.get("slot_key"), 120)
+    return ""
+
+
+def _assistant_tool_arguments(value) -> dict:
+    if isinstance(value, dict):
+        return value
+    if not isinstance(value, str) or not value.strip():
+        return {}
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _report_agent_wait_progress(
+    progress: Optional[Callable[[str, str, dict], None]],
+    tool: str,
+    job_id: str,
+    started: float,
+    status: str,
+    **extra,
+) -> None:
+    if progress is None:
+        return
+    elapsed_ms = max(0, int((time.monotonic() - started) * 1000))
+    progress(
+        "tool",
+        f"{tool} 生成中 · {elapsed_ms // 1000}s",
+        {
+            "tool": tool,
+            "job_id": job_id,
+            "status": status,
+            "elapsed_ms": elapsed_ms,
+            **extra,
+        },
+    )
+
+
+def _wait_for_agent_image_job(
+    owner_id: int,
+    job_id: str,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    progress: Optional[Callable[[str, str, dict], None]] = None,
+) -> Optional[dict]:
+    deadline = time.monotonic() + ECOM_CHAT_AGENT_IMAGE_WAIT_SECONDS
+    started = time.monotonic()
+    last_report = -1
+    job = None
+    while time.monotonic() < deadline:
+        if cancel_check and cancel_check():
+            image_studio.cancel_job(job_id, owner_id)
+            raise image_studio.ImageStudioError(
+                "已停止生成。",
+                "IMAGE_ECOM_AI_CANCELLED",
+            )
+        job = image_studio.get_job(job_id, owner_id)
+        if job is None:
+            return None
+        if job.get("status") not in {"queued", "running"}:
+            return job
+        elapsed = max(0, int((time.monotonic() - started) * 1000))
+        if last_report < 0 or elapsed - last_report >= 2000:
+            last_report = elapsed
+            _report_agent_wait_progress(
+                progress,
+                "generate_image",
+                job_id,
+                started,
+                job.get("status") or "running",
+            )
+        time.sleep(0.8)
+    return job
+
+
+def _wait_for_agent_project_slot(
+    owner_id: int,
+    project_id: str,
+    slot_key: str,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    progress: Optional[Callable[[str, str, dict], None]] = None,
+) -> tuple[Optional[dict], Optional[dict]]:
+    deadline = time.monotonic() + ECOM_CHAT_AGENT_IMAGE_WAIT_SECONDS
+    started = time.monotonic()
+    last_report = -1
+    project = None
+    slot = None
+    while time.monotonic() < deadline:
+        if cancel_check and cancel_check():
+            if slot and slot.get("job_id"):
+                try:
+                    image_studio.cancel_job(slot["job_id"], owner_id)
+                except image_studio.ImageStudioError:
+                    pass
+            raise image_studio.ImageStudioError(
+                "已停止生成。",
+                "IMAGE_ECOM_AI_CANCELLED",
+            )
+        project = get_project(project_id, owner_id)
+        if project is None:
+            return None, None
+        slot = next(
+            (item for item in project.get("slots") or [] if item.get("slot_key") == slot_key),
+            None,
+        )
+        if slot and slot.get("status") not in {"queued", "running", "pending"}:
+            return project, slot
+        elapsed = max(0, int((time.monotonic() - started) * 1000))
+        if last_report < 0 or elapsed - last_report >= 2000:
+            last_report = elapsed
+            _report_agent_wait_progress(
+                progress,
+                "generate_slot",
+                slot.get("job_id") if slot else "",
+                started,
+                slot.get("status") if slot else "running",
+                slot_key=slot_key,
+            )
+        time.sleep(0.8)
+    return project, slot
+
+
+def _agent_generation_key(kind: str, job_id: str) -> str:
+    return f"{_text(kind, 24)}:{_text(job_id, 120)}"
+
+
+def _remember_agent_generation(value: dict) -> None:
+    job_id = _text(value.get("job_id"), 120)
+    if not job_id:
+        return
+    key = _agent_generation_key(_text(value.get("kind"), 24), job_id)
+    with _AGENT_GENERATION_LOCK:
+        if len(_AGENT_GENERATION_PENDING) >= _AGENT_GENERATION_LIMIT:
+            overflow = max(1, len(_AGENT_GENERATION_PENDING) - _AGENT_GENERATION_LIMIT + 1)
+            for old_key in list(_AGENT_GENERATION_PENDING)[:overflow]:
+                _AGENT_GENERATION_PENDING.pop(old_key, None)
+        _AGENT_GENERATION_PENDING[key] = dict(value)
+
+
+def _get_agent_generation(kind: str, job_id: str) -> Optional[dict]:
+    with _AGENT_GENERATION_LOCK:
+        value = _AGENT_GENERATION_PENDING.get(_agent_generation_key(kind, job_id))
+        return dict(value) if isinstance(value, dict) else None
+
+
+def _cancel_agent_generations_for_task(owner_id: int, task_id: str) -> None:
+    if not task_id:
+        return
+    with _AGENT_GENERATION_LOCK:
+        job_ids = [
+            _text(item.get("job_id"), 120)
+            for item in _AGENT_GENERATION_PENDING.values()
+            if int(item.get("owner_id") or 0) == int(owner_id)
+            and _text(item.get("task_id"), 80) == task_id
+        ]
+    for job_id in dict.fromkeys(job_id for job_id in job_ids if job_id):
+        try:
+            image_studio.cancel_job(job_id, owner_id)
+        except image_studio.ImageStudioError:
+            pass
+
+
+def _evaluate_agent_standalone_qa(
+    job: dict,
+    standalone_metadata: dict,
+) -> Optional[dict]:
+    if job.get("status") not in {"succeeded", "completed"} or not job.get("assets"):
+        return None
+    try:
+        from app.services import image_ecom_quality
+
+        return image_ecom_quality.evaluate_standalone_job(
+            job["id"],
+            slot=standalone_metadata,
+            project=standalone_metadata,
+        )
+    except Exception as exc:  # noqa: BLE001 - 质检故障不丢弃已生成图片
+        logger.warning("Agent 独立生图质检失败：%s (%s)", job["id"], type(exc).__name__)
+        return {
+            "status": "warning",
+            "score": 0,
+            "mode": "unavailable",
+            "summary": "自动质检暂不可用，请人工检查生成结果。",
+            "issues": [],
+            "checked_at": image_studio.now().isoformat(),
+        }
+
+
+def _agent_standalone_artifact(
+    job: dict,
+    plan: dict,
+    standalone_metadata: dict,
+    qa: Optional[dict],
+) -> dict:
+    return {
+        "kind": "standalone",
+        "project_id": "",
+        "slot_key": "",
+        "job_id": job["id"],
+        "status": job.get("status") or "",
+        "assets": job.get("assets") or [],
+        "error": job.get("error_message") or "",
+        "title": standalone_metadata["title"],
+        "size": plan["size"],
+        "quality": plan["quality"],
+        "output_format": plan["output_format"],
+        "prompt": plan["prompt"],
+        "negative_prompt": plan["negative_prompt"],
+        "template_id": standalone_metadata["template_id"],
+        "template_name": standalone_metadata["template_name"],
+        "qa": qa,
+    }
+
+
+def _agent_slot_artifact(project: dict, slot: dict, slot_key: str) -> dict:
+    return {
+        "kind": "slot",
+        "project_id": project["id"],
+        "slot_key": slot_key,
+        "job_id": slot.get("job_id") or "",
+        "status": slot.get("status") or "",
+        "assets": slot.get("assets") or [],
+        "error": slot.get("error_message") or "",
+        "title": _text(slot.get("title"), 160),
+        "template_id": _text(slot.get("template_id"), 80),
+        "template_name": _text(slot.get("template_name"), 160),
+        "variant": _text(slot.get("variant"), 80),
+        "size": _text(slot.get("size"), 24),
+        "prompt": _text(slot.get("compiled_prompt"), 6000),
+        "negative_prompt": _text(slot.get("negative_prompt"), 2000),
+    }
+
+
+def _agent_generation_status(
+    owner_id: int,
+    args: dict,
+    context: dict,
+) -> dict:
+    kind = _text(args.get("kind"), 24)
+    job_id = _text(args.get("job_id"), 120)
+    if kind not in {"standalone", "slot"} or not job_id:
+        return {"ok": False, "error": "生成任务状态参数无效。"}
+    record = _get_agent_generation(kind, job_id)
+    if record is not None and int(record.get("owner_id") or 0) != int(owner_id):
+        return {"ok": False, "error": "生成任务不存在。"}
+    if kind == "standalone":
+        job = image_studio.get_job(job_id, owner_id)
+        if job is None:
+            return {"ok": False, "pending": False, "error": "独立图片任务不存在。"}
+        status = _text(job.get("status"), 24)
+        if status in {"queued", "running"}:
+            if record and record.get("status") != status:
+                _remember_agent_generation({**record, "status": status})
+            return {
+                "ok": True,
+                "accepted": True,
+                "pending": True,
+                "kind": kind,
+                "job_id": job_id,
+                "status": status,
+            }
+        if record is None:
+            return {"ok": False, "pending": False, "error": "生成任务上下文已失效，请重新生成。"}
+        plan = record.get("plan") if isinstance(record.get("plan"), dict) else {}
+        metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+        qa = record.get("qa") if isinstance(record.get("qa"), dict) else None
+        if status in {"succeeded", "completed"} and qa is None:
+            qa = _evaluate_agent_standalone_qa(job, metadata)
+        artifact = _agent_standalone_artifact(job, plan, metadata, qa)
+        if status not in {"succeeded", "completed"}:
+            return {
+                "ok": False,
+                "pending": False,
+                "kind": kind,
+                "job_id": job_id,
+                "status": status,
+                "error": job.get("error_message") or "图片生成失败。",
+                "artifact": artifact,
+            }
+        return {
+            "ok": True,
+            "accepted": True,
+            "pending": False,
+            "kind": kind,
+            "job_id": job_id,
+            "status": status,
+            "assets": job.get("assets") or [],
+            "artifact": artifact,
+            "qa": qa,
+            "needs_retry": bool(qa and qa.get("status") == "failed"),
+        }
+    project_id = _text(args.get("project_id") or (record or {}).get("project_id"), 120)
+    slot_key = _text(args.get("slot_key") or (record or {}).get("slot_key"), 120)
+    project = get_project(project_id, owner_id) if project_id else None
+    if project is None:
+        return {"ok": False, "pending": False, "error": "套图项目不存在。"}
+    slot = next(
+        (item for item in project.get("slots") or [] if item.get("slot_key") == slot_key),
+        None,
+    )
+    if slot is None:
+        return {"ok": False, "pending": False, "error": "套图槽位不存在。"}
+    status = _text(slot.get("status"), 24)
+    if status in {"queued", "running", "pending"}:
+        return {
+            "ok": True,
+            "accepted": True,
+            "pending": True,
+            "kind": kind,
+            "project_id": project_id,
+            "slot_key": slot_key,
+            "job_id": slot.get("job_id") or job_id,
+            "status": status,
+        }
+    artifact = _agent_slot_artifact(project, slot, slot_key)
+    if status != "completed":
+        return {
+            "ok": False,
+            "pending": False,
+            "kind": kind,
+            "project_id": project_id,
+            "slot_key": slot_key,
+            "job_id": slot.get("job_id") or job_id,
+            "status": status,
+            "error": slot.get("error_message") or "套图槽位生成失败。",
+            "artifact": artifact,
+        }
+    return {
+        "ok": True,
+        "accepted": True,
+        "pending": False,
+        "kind": kind,
+        "project_id": project_id,
+        "slot_key": slot_key,
+        "job_id": slot.get("job_id") or job_id,
+        "status": status,
+        "assets": slot.get("assets") or [],
+        "artifact": artifact,
+    }
+
+
+def _execute_ecom_agent_tool(
+    owner_id: int,
+    name: str,
+    raw_arguments: str,
+    context: dict,
+    progress: Optional[Callable[[str, str, dict], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> dict:
+    if cancel_check and cancel_check():
+        raise image_studio.ImageStudioError(
+            "已停止生成。",
+            "IMAGE_ECOM_AI_CANCELLED",
+        )
+    args = _assistant_tool_arguments(raw_arguments)
+    payload = context["payload"]
+    if name in {"generate_image", "generate_slot"}:
+        context["generation_attempted"] = True
+    if name == "get_template":
+        template_id = _text(args.get("template_id"), 80)
+        if not template_id or template_id not in context["enabled_template_ids"]:
+            return {"ok": False, "error": "模板不存在、已停用或不属于当前可用模板。"}
+        template = _template(template_id)
+        context.setdefault("read_template_ids", set()).add(template_id)
+        if progress:
+            progress("template", f"读取模板 {template['name']}", {
+                "tool": "get_template",
+                "template_id": template_id,
+            })
+        return {
+            "ok": True,
+            "template": {
+                "id": template["id"],
+                "name": template["name"],
+                "groups": template.get("groups") or [],
+                "prompt_template": template.get("prompt_template") or "",
+                "variants": template.get("variants") or {},
+                "category_tips": template.get("category_tips") or {},
+                "examples": template.get("examples") or [],
+                "anti_ai_tips": template.get("anti_ai_tips") or "",
+                "structure_spec": template.get("structure_spec") or {},
+            },
+        }
+    if name == "generate_image":
+        plan = _normalize_standalone_plan({
+            **args,
+            "output_format": args.get("output_format") or args.get("format"),
+            "count": 1,
+        })
+        if plan is None:
+            return {"ok": False, "error": "独立图片参数无效，prompt 需要是自包含的最终英文提示词。"}
+        available_references = _text_list(
+            payload.get("references"),
+            image_studio.IMAGE_REFERENCE_MAX,
+            120,
+        )
+        image_key = _text(args.get("image_key") or args.get("imageKey"), 120)
+        if image_key and image_key not in available_references:
+            return {"ok": False, "error": "image_key 不在当前商品参考图中。"}
+        selected_references = [image_key] if image_key else available_references
+        plan, standalone_metadata = _compile_agent_standalone_generation(
+            plan,
+            args,
+            context,
+        )
+        if progress:
+            progress("tool", "调用生图工具", {
+                "tool": "generate_image",
+                "image_key": image_key,
+            })
+        try:
+            job = image_studio.create_job(
+                owner_id,
+                {
+                    "prompt": plan["prompt"],
+                    "negative_prompt": plan["negative_prompt"],
+                    "model": payload.get("model") or "",
+                    "size": plan["size"],
+                    "quality": plan["quality"],
+                    "output_format": plan["output_format"],
+                    "count": 1,
+                    "references": selected_references,
+                },
+                request_key=f"ecom-agent:{uuid.uuid4().hex}",
+                metadata={
+                    "ecom_agent_standalone": True,
+                },
+            )
+            if args.get("async") is True:
+                _remember_agent_generation({
+                    "owner_id": owner_id,
+                    "task_id": _text(payload.get("_assist_task_id"), 80),
+                    "kind": "standalone",
+                    "job_id": job["id"],
+                    "project_id": "",
+                    "slot_key": "",
+                    "status": job.get("status") or "queued",
+                    "plan": plan,
+                    "metadata": standalone_metadata,
+                })
+                return {
+                    "ok": True,
+                    "accepted": True,
+                    "pending": True,
+                    "kind": "standalone",
+                    "job_id": job["id"],
+                    "status": job.get("status") or "queued",
+                }
+            job = _wait_for_agent_image_job(
+                owner_id,
+                job["id"],
+                cancel_check=cancel_check,
+                progress=progress,
+            ) or job
+        except image_studio.ImageStudioError as exc:
+            return {"ok": False, "error": _text(str(exc), 500), "code": exc.code}
+        qa = _evaluate_agent_standalone_qa(job, standalone_metadata)
+        artifact = _agent_standalone_artifact(job, plan, standalone_metadata, qa)
+        context.setdefault("artifacts", []).append(artifact)
+        if progress:
+            progress(
+                "file_output",
+                "图片生成完成" if job.get("assets") else "图片生成失败",
+                {
+                    "tool": "generate_image",
+                    "artifact": artifact,
+                },
+            )
+        if job.get("status") not in {"succeeded", "completed"}:
+            return {
+                "ok": False,
+                "job_id": job["id"],
+                "status": job.get("status") or "",
+                "error": job.get("error_message") or "图片仍在生成，结果会继续更新。",
+                "artifact": artifact,
+            }
+        return {
+            "ok": True,
+            "job_id": job["id"],
+            "status": job.get("status") or "",
+            "assets": job.get("assets") or [],
+            "artifact": artifact,
+            "qa": qa,
+            "needs_retry": bool(qa and qa.get("status") == "failed"),
+        }
+    if name == "generate_slot":
+        slot_key = _text(args.get("slot_key"), 120)
+        if not slot_key:
+            return {"ok": False, "error": "缺少 slot_key。"}
+        next_slots = [deepcopy(item) for item in context.get("current_slots") or [] if isinstance(item, dict)]
+        candidate = args.get("slot") if isinstance(args.get("slot"), dict) else None
+        if candidate is not None:
+            candidate = deepcopy(candidate)
+            candidate["slot_key"] = slot_key
+            replaced = False
+            for index, item in enumerate(next_slots):
+                if item.get("slot_key") == slot_key:
+                    next_slots[index] = candidate
+                    replaced = True
+                    break
+            if not replaced:
+                next_slots.append(candidate)
+        else:
+            candidate = next(
+                (item for item in next_slots if item.get("slot_key") == slot_key),
+                None,
+            )
+            if candidate is None:
+                return {"ok": False, "error": "槽位不存在，缺少完整 slot 配置。"}
+            prompt = _text(args.get("prompt"), ECOM_FINAL_PROMPT_TEXT_MAX)
+            if prompt:
+                visual_plan = dict(candidate.get("visual_plan") or {}) if isinstance(candidate.get("visual_plan"), dict) else {}
+                visual_plan.update({"prompt_mode": "direct", "final_prompt": prompt})
+                candidate["visual_plan"] = visual_plan
+        if progress:
+            progress("tool", f"调用套图生成 {slot_key}", {
+                "tool": "generate_slot",
+                "slot_key": slot_key,
+            })
+        try:
+            project = generate_chat_slot(
+                owner_id,
+                {
+                    **payload,
+                    "slots": next_slots,
+                    "chat_history": _normalize_chat_history(payload.get("chat_history")),
+                },
+                slot_key,
+                project_id=_text(context.get("project_id"), 120),
+                instruction=context.get("message") or "",
+            )
+            if args.get("async") is True:
+                created_slot = next(
+                    (
+                        item
+                        for item in project.get("slots") or []
+                        if item.get("slot_key") == slot_key
+                    ),
+                    None,
+                )
+                job_id = _text((created_slot or {}).get("job_id"), 120)
+                _remember_agent_generation({
+                    "owner_id": owner_id,
+                    "task_id": _text(payload.get("_assist_task_id"), 80),
+                    "kind": "slot",
+                    "job_id": job_id,
+                    "project_id": project["id"],
+                    "slot_key": slot_key,
+                    "status": _text((created_slot or {}).get("status"), 24) or "queued",
+                })
+                return {
+                    "ok": True,
+                    "accepted": True,
+                    "pending": True,
+                    "kind": "slot",
+                    "project_id": project["id"],
+                    "slot_key": slot_key,
+                    "job_id": job_id,
+                    "status": _text((created_slot or {}).get("status"), 24) or "queued",
+                }
+            if cancel_check and cancel_check():
+                created_slot = next(
+                    (
+                        item
+                        for item in project.get("slots") or []
+                        if item.get("slot_key") == slot_key and item.get("job_id")
+                    ),
+                    None,
+                )
+                if created_slot:
+                    try:
+                        image_studio.cancel_job(created_slot["job_id"], owner_id)
+                    except image_studio.ImageStudioError:
+                        pass
+                raise image_studio.ImageStudioError(
+                    "已停止生成。",
+                    "IMAGE_ECOM_AI_CANCELLED",
+                )
+            project, slot = _wait_for_agent_project_slot(
+                owner_id,
+                project["id"],
+                slot_key,
+                cancel_check=cancel_check,
+                progress=progress,
+            )
+        except image_studio.ImageStudioError as exc:
+            return {"ok": False, "error": _text(str(exc), 500), "code": exc.code}
+        if project is None or slot is None:
+            return {"ok": False, "error": "套图槽位生成后无法读取结果。"}
+        artifact = _agent_slot_artifact(project, slot, slot_key)
+        context.setdefault("artifacts", []).append(artifact)
+        if progress:
+            progress(
+                "file_output",
+                "槽位图片生成完成" if slot.get("assets") else "槽位图片生成失败",
+                {
+                    "tool": "generate_slot",
+                    "slot_key": slot_key,
+                    "artifact": artifact,
+                },
+            )
+        if slot.get("status") != "completed":
+            return {
+                "ok": False,
+                "project_id": project["id"],
+                "slot_key": slot_key,
+                "job_id": slot.get("job_id") or "",
+                "status": slot.get("status") or "",
+                "error": slot.get("error_message") or "套图任务已创建，结果会继续更新。",
+                "artifact": artifact,
+            }
+        return {
+            "ok": True,
+            "project_id": project["id"],
+            "slot_key": slot_key,
+            "job_id": slot.get("job_id") or "",
+            "status": slot.get("status") or "",
+            "assets": slot.get("assets") or [],
+            "artifact": artifact,
+        }
+    return {"ok": False, "error": f"未知工具：{name}"}
+
+
+def execute_pi_tool(payload: dict) -> dict:
+    """供 Pi Agent sidecar 调用的受控工具入口。"""
+    if not isinstance(payload, dict):
+        return {"ok": False, "error": "工具参数无效。"}
+    name = _text(payload.get("tool_name") or payload.get("name"), 80)
+    if name not in {"get_template", "generate_image", "generate_slot", "generation_status"}:
+        return {"ok": False, "error": f"不允许调用工具：{name or '空'}"}
+    try:
+        owner_id = int(payload.get("owner_id") or 0)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "工具调用缺少有效用户。"}
+    if owner_id <= 0:
+        return {"ok": False, "error": "工具调用缺少有效用户。"}
+    raw_context = payload.get("context") if isinstance(payload.get("context"), dict) else {}
+    context = dict(raw_context)
+    context["payload"] = (
+        dict(context.get("payload"))
+        if isinstance(context.get("payload"), dict)
+        else {}
+    )
+    context["current_slots"] = [
+        item for item in context.get("current_slots") or []
+        if isinstance(item, dict)
+    ]
+    context["enabled_template_ids"] = set(
+        _text_list(context.get("enabled_template_ids"), 200, 80)
+    )
+    context["project_id"] = _text(context.get("project_id"), 120)
+    context["message"] = _text(context.get("message"), ECOM_CHAT_MESSAGE_MAX)
+    arguments = payload.get("arguments") if isinstance(payload.get("arguments"), dict) else {}
+    try:
+        if name == "generation_status":
+            return _agent_generation_status(owner_id, arguments, context)
+        return _execute_ecom_agent_tool(
+            owner_id,
+            name,
+            json.dumps(arguments, ensure_ascii=False),
+            context,
+        )
+    except image_studio.ImageStudioError as exc:
+        return {"ok": False, "error": _text(str(exc), 500), "code": exc.code}
+
+
+def assist_project(
+    owner_id: int,
+    payload: dict,
+    *,
+    progress: Optional[Callable[[str, str, dict], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> dict:
     if not isinstance(payload, dict):
         raise image_studio.ImageStudioError("AI 策划参数无效。", "IMAGE_ECOM_AI_INVALID")
+    def ensure_not_cancelled() -> None:
+        if cancel_check and cancel_check():
+            raise image_studio.ImageStudioError(
+                "已停止生成。",
+                "IMAGE_ECOM_AI_CANCELLED",
+            )
+
+    ensure_not_cancelled()
     mode = _text(payload.get("mode"), 24) or "analyze"
-    if mode not in {"analyze", "plan"}:
+    if mode not in {"analyze", "plan", "chat"}:
         raise image_studio.ImageStudioError("AI 策划操作无效。", "IMAGE_ECOM_AI_ACTION_INVALID")
     with SessionLocal() as session:
         settings = _read_ecom_settings(session)
         assistant, channel = _assistant_state(session, settings)
         if not assistant["configured"] or channel is None:
             raise image_studio.ImageStudioError(assistant["reason"], "IMAGE_ECOM_AI_UNAVAILABLE")
-        try:
-            api_key = (
-                image_studio.credential_cipher.decrypt(channel.api_key_ciphertext)
-                if channel.api_key_ciphertext
-                else ""
-            )
-        except image_studio.credential_cipher.CredentialError as exc:
-            raise image_studio.ImageStudioError(
-                "电商策划渠道密钥无法解密，请管理员重新保存渠道密钥。",
-                "IMAGE_ECOM_AI_CHANNEL_INVALID",
-            ) from exc
-        channel_payload = {
-            "provider": channel.provider,
-            "base_url": channel.base_url or "",
-            "auth_mode": channel.auth_mode or "bearer",
-            "auth_header": channel.auth_header or "",
-            "auth_prefix": channel.auth_prefix or "",
-            "api_key": api_key,
-        }
+        channel_payload = _assistant_channel_payload(channel)
+        vision_channel, vision_model = _vision_route(session, settings, channel)
+        vision_channel_payload = (
+            channel_payload
+            if vision_channel is channel
+            else _assistant_channel_payload(vision_channel)
+        )
+        vision_settings = {**settings, "vision_model": vision_model}
+    if progress:
+        progress("prepare", "准备 AI 渠道", {"provider": channel_payload.get("provider") or ""})
     references = list(dict.fromkeys(
         _text_list(payload.get("references"), image_studio.IMAGE_REFERENCE_MAX, 120)
     ))
@@ -6259,6 +9046,390 @@ def assist_project(owner_id: int, payload: dict) -> dict:
         or raw_product.get("conversion_driver")
         or "auto"
     )
+    if mode == "chat":
+        message = _text(payload.get("message"), ECOM_CHAT_MESSAGE_MAX)
+        if not message:
+            raise image_studio.ImageStudioError("请输入要调整的内容。", "IMAGE_ECOM_AI_MESSAGE_REQUIRED")
+        if channel_payload["provider"] != "fake" and not pi_agent.available():
+            raise image_studio.ImageStudioError(
+                "Pi Agent 服务尚未配置，请检查 PI_AGENT_URL 和 PI_AGENT_TOKEN。",
+                "IMAGE_ECOM_PI_UNAVAILABLE",
+            )
+        chat_started = time.monotonic()
+        chat_usage: dict = {}
+        chat_capabilities: dict = {}
+        vision_analysis = ""
+        vision_trace: Optional[dict] = None
+
+        def attach_chat_stats(plan_result: dict) -> dict:
+            trace = list(plan_result.get("trace") or [])
+            if vision_trace:
+                trace = [vision_trace, *trace]
+            plan_result["trace"] = trace
+            plan_result["usage"] = dict(chat_usage)
+            plan_result["duration_ms"] = max(0, int((time.monotonic() - chat_started) * 1000))
+            _record_assistant_capabilities(chat_capabilities)
+            return plan_result
+
+        current_slots = [
+            item for item in (payload.get("slots") if isinstance(payload.get("slots"), list) else [])
+            if isinstance(item, dict)
+        ]
+        current_product_name = _text(payload.get("product_name") or raw_product.get("name"), 160)
+        standalone_request = bool(re.search(
+            r"生成|出图|画一|画张|帮我画|直接画|设计一张|制作.{0,12}(图|海报|插画|封面)",
+            message,
+        ))
+        product_placeholder = ""
+        if not current_product_name:
+            product_placeholder = "独立单图" if standalone_request else "对话"
+        current_product = _normalize_product(
+            {**payload, "product_name": current_product_name or product_placeholder},
+            style_lock,
+            copy_language,
+            text_render_mode,
+        )
+        if not current_product_name:
+            current_product["name"] = ""
+        current_driver = (
+            requested_driver
+            if requested_driver != "auto"
+            else _resolve_conversion_driver(payload, current_product)["key"]
+        )
+        current_reference_states = _normalize_reference_states(
+            payload.get("reference_states"),
+            len(references),
+        )
+        current_missing_info = _missing_information(
+            current_product,
+            _text(payload.get("category"), 80),
+            current_slots or None,
+        )
+        current_reference_views = _normalize_reference_views(payload.get("reference_views"))
+        result_context = (
+            payload.get("result_context")
+            if isinstance(payload.get("result_context"), dict)
+            else {}
+        )
+        result_asset_ids = _text_list(result_context.get("asset_ids"), 4, 120)
+        result_context_text = (
+            "最近一次生成结果（用户说刚才那张、这张图时优先指代它）："
+            + json.dumps({
+                "slot_key": _text(result_context.get("slot_key"), 120),
+                "title": _text(result_context.get("title"), 160),
+                "status": _text(result_context.get("status"), 40),
+                "quality": result_context.get("quality")
+                if isinstance(result_context.get("quality"), dict)
+                else None,
+            }, ensure_ascii=False)
+            + "\n"
+            if result_context else ""
+        )
+        active_project = (
+            payload.get("active_project")
+            if isinstance(payload.get("active_project"), dict)
+            else {}
+        )
+        summary_project_id = _text(
+            active_project.get("id") or payload.get("project_id"),
+            120,
+        )
+        full_history = _normalize_chat_history(payload.get("conversation"))
+        summary_state = _load_chat_summary_state(owner_id, summary_project_id)
+        summary_text = summary_state["summary"]
+        summary_count = summary_state["count"]
+        summary_anchor = summary_state.get("anchor") or ""
+        summary_anchor_lost = False
+        if summary_count > len(full_history):
+            summary_text, summary_count, summary_anchor = "", 0, ""
+        elif summary_count > 0 and summary_text:
+            expected_anchor = _chat_history_anchor(full_history[summary_count - 1])
+            if summary_anchor and expected_anchor == summary_anchor:
+                pass
+            elif summary_anchor:
+                matching_index = next(
+                    (
+                        index for index in range(summary_count - 2, -1, -1)
+                        if _chat_history_anchor(full_history[index]) == summary_anchor
+                    ),
+                    -1,
+                )
+                if matching_index >= 0:
+                    summary_count = matching_index + 1
+                else:
+                    summary_count = 0
+                    summary_anchor_lost = True
+        cutoff = max(0, len(full_history) - ECOM_CHAT_ACTIVE_WINDOW)
+        should_summarize = (
+            cutoff > 0
+            and (
+                (not summary_text)
+                or summary_anchor_lost
+                or cutoff - summary_count >= ECOM_CHAT_SUMMARY_BATCH
+            )
+        )
+        if should_summarize:
+            pending_summary_messages = full_history[summary_count:cutoff]
+            if pending_summary_messages:
+                if progress:
+                    progress("summary", "压缩较早对话", {
+                        "from": summary_count,
+                        "to": cutoff,
+                    })
+                if channel_payload.get("provider") == "fake":
+                    summary_text = _fallback_chat_summary(
+                        summary_text,
+                        pending_summary_messages,
+                    )
+                else:
+                    summary_text = _summarize_chat_messages(
+                        channel_payload,
+                        settings,
+                        pending_summary_messages,
+                        summary_text,
+                        cancel_check,
+                    )
+                summary_count = cutoff
+                summary_anchor = _chat_history_anchor(full_history[cutoff - 1])
+                _save_chat_summary_state(
+                    owner_id,
+                    summary_project_id,
+                    summary_text,
+                    summary_count,
+                    summary_anchor,
+                )
+        ensure_not_cancelled()
+        history = [
+            {
+                "role": item["role"],
+                "content": _text(item.get("content"), ECOM_CHAT_HISTORY_ITEM_MAX),
+            }
+            for item in full_history[summary_count:]
+            if item.get("role") in {"user", "assistant"}
+            and _text(item.get("content"), ECOM_CHAT_HISTORY_ITEM_MAX)
+        ][-ECOM_CHAT_ACTIVE_WINDOW:]
+        template_quality_hints = quality_learning_hints().get("templates") or {}
+        dynamic_structure_hints = _assistant_dynamic_structure_hints(template_quality_hints)
+        chat_packages = _effective_packages(settings)
+        template_directory = _assistant_template_directory(
+            enabled_template_ids,
+            payload.get("category") or "",
+            template_quality_hints,
+            compact=True,
+        )
+        package_directory = _assistant_package_directory(enabled_template_ids, chat_packages)
+        platform_profile = _platform_profile(settings, platform)
+        current_plan = {
+            "title": _text(payload.get("title"), 160),
+            "package_key": _text(payload.get("package_key"), 64) or settings["default_package_key"],
+            "product": current_product,
+            "style_lock": style_lock,
+            "conversion_driver": current_driver,
+            "reference_states": current_reference_states,
+            "missing_info": current_missing_info,
+            "copy_language": copy_language,
+            "slots": current_slots,
+            "project_progress": (
+                payload.get("active_project")
+                if isinstance(payload.get("active_project"), dict)
+                else None
+            ),
+            "reference_images": [
+                {"id": reference, "index": index + 1}
+                for index, reference in enumerate(references)
+            ],
+        }
+        if channel_payload["provider"] != "fake":
+            vision_analysis, vision_trace = _vision_analyze_chat_inputs(
+                owner_id,
+                references,
+                result_asset_ids,
+                vision_channel_payload,
+                vision_settings,
+                progress=progress,
+                cancel_check=cancel_check,
+                usage_sink=chat_usage,
+                capabilities_sink=chat_capabilities,
+            )
+        pi_runtime_context = "\n".join(
+            part for part in (
+                "本轮运行上下文：",
+                f"目标平台：{platform}",
+                f"平台配置：{json.dumps(platform_profile, ensure_ascii=False)}",
+                f"类目：{_text(payload.get('category'), 120) or '未指定'}",
+                f"图片文案语言：{copy_language}",
+                f"图片文字方式：{text_render_mode}",
+                f"待确认信息：{json.dumps(current_missing_info, ensure_ascii=False)}",
+                f"当前方案：{json.dumps(current_plan, ensure_ascii=False)}",
+                f"参考图与生成结果视觉分析：{vision_analysis or '当前没有可用的图片视觉分析。'}",
+                result_context_text.strip(),
+                f"较早对话摘要：{summary_text or '无'}",
+                f"可用模板目录：\n{template_directory}",
+                f"可用起始方案：\n{package_directory}",
+                (
+                    f"历史动态结构经验：\n{dynamic_structure_hints}"
+                    if dynamic_structure_hints else ""
+                ),
+            )
+            if part
+        )
+        if progress:
+            progress("chat", "更新套图方案", {
+                "tool": "assistant_chat",
+                "operation": "plan_revision",
+                "slot_count": len(current_slots),
+                "template_count": len(enabled_template_ids),
+            })
+        if channel_payload["provider"] == "fake":
+            raw = _fake_assistant_chat_result(payload)
+            agent_reply = ""
+            agent_artifacts: list[dict] = []
+            agent_generation_attempted = False
+            agent_traces: list[dict] = []
+        else:
+            if progress:
+                progress("agent", "Pi Agent 正在规划", {
+                    "tool": "pi_agent",
+                    "runtime": "pi",
+                })
+            pi_result = pi_agent.run_agent(
+                owner_id,
+                payload,
+                settings,
+                channel_payload,
+                current_slots=current_slots,
+                enabled_template_ids=enabled_template_ids,
+                project_id=_text(payload.get("active_project", {}).get("id") or payload.get("project_id"), 120)
+                if isinstance(payload.get("active_project"), dict)
+                else _text(payload.get("project_id"), 120),
+                message=message,
+                vision_analysis=vision_analysis,
+                runtime_context=pi_runtime_context,
+                conversation=history,
+                progress=progress,
+                cancel_check=cancel_check,
+            )
+            raw = pi_result.get("plan") if isinstance(pi_result.get("plan"), dict) else {}
+            agent_reply = _text(pi_result.get("reply"), ECOM_CHAT_AGENT_REPLY_MAX)
+            agent_artifacts = [
+                item for item in pi_result.get("artifacts") or []
+                if isinstance(item, dict)
+            ]
+            agent_traces = [
+                item for item in pi_result.get("trace") or []
+                if isinstance(item, dict)
+            ]
+            agent_generation_attempted = bool(agent_artifacts) or any(
+                item.get("name") in {"generate_image", "generate_slot"}
+                for item in agent_traces
+            )
+            _merge_assistant_usage(chat_usage, pi_result.get("usage") or {})
+            chat_capabilities["tools"] = True
+            chat_capabilities["stream"] = True
+        ensure_not_cancelled()
+        if not isinstance(raw, dict):
+            raw = {}
+        if not raw:
+            plan = {
+                "mode": "chat",
+                "reply": agent_reply or "好的。",
+                "title": _text(payload.get("title"), 160),
+                "package_key": _text(payload.get("package_key"), 64) or settings["default_package_key"],
+                "product": current_product,
+                "style_lock": style_lock,
+                "conversion_driver": current_driver,
+                "reference_states": current_reference_states,
+                "reference_views": current_reference_views,
+                "slots": current_slots,
+                "generate_slot_key": "",
+                "standalone": None,
+                "missing_info": _missing_information(
+                    current_product,
+                    payload.get("category") or "",
+                    current_slots,
+                ),
+            }
+            if agent_artifacts:
+                plan["generated_results"] = agent_artifacts
+            elif agent_generation_attempted:
+                plan["generation_attempted"] = True
+            plan["trace"] = agent_traces
+            plan["presentation"] = _assistant_presentation(
+                payload,
+                plan,
+                agent_artifacts,
+            )
+            return attach_chat_stats(plan)
+        if not isinstance(raw.get("slots"), list) or not raw["slots"]:
+            raw["slots"] = current_slots
+        if not raw.get("package_key"):
+            raw["package_key"] = payload.get("package_key") or settings["default_package_key"]
+        if not raw.get("title"):
+            raw["title"] = payload.get("title") or ""
+        if not raw.get("conversion_driver"):
+            raw["conversion_driver"] = current_driver
+        if not raw.get("reference_states"):
+            raw["reference_states"] = current_reference_states
+        normalize_payload = {
+            **payload,
+            "mode": "chat",
+            "conversion_driver": "auto",
+        }
+        plan = _normalize_assistant_plan(
+            normalize_payload,
+            raw,
+            settings,
+            enabled_template_ids,
+        )
+        plan["mode"] = "chat"
+        plan["reply"] = (
+            agent_reply
+            or _text(raw.get("reply"), ECOM_CHAT_AGENT_REPLY_MAX)
+            or "已更新套图方案。"
+        )
+        plan["trace"] = agent_traces
+        valid_slot_keys = {
+            _text(item.get("slot_key"), 120)
+            for item in (plan.get("slots") or [])
+            if isinstance(item, dict) and _text(item.get("slot_key"), 120)
+        }
+        standalone = _normalize_standalone_plan(raw.get("standalone"))
+        generate_slot_key = _text(raw.get("generate_slot_key"), 120)
+        if agent_artifacts or agent_generation_attempted:
+            standalone = None
+            generate_slot_key = ""
+            if agent_artifacts:
+                plan["generated_results"] = agent_artifacts
+            else:
+                plan["generation_attempted"] = True
+        elif standalone:
+            generate_slot_key = ""
+        elif generate_slot_key not in valid_slot_keys:
+            generate_slot_key = _chat_generate_slot_key(
+                message,
+                plan.get("slots") or [],
+                payload.get("active_project") if isinstance(payload.get("active_project"), dict) else None,
+            )
+        plan["generate_slot_key"] = generate_slot_key if generate_slot_key in valid_slot_keys else ""
+        plan["standalone"] = standalone
+        plan["reference_views"] = current_reference_views
+        plan["missing_info"] = _missing_information(
+            plan.get("product") if isinstance(plan.get("product"), dict) else {},
+            payload.get("category") or "",
+            plan.get("slots") or [],
+        )
+        if progress:
+            progress("compile", "整理槽位与 Prompt", {
+                "event": "slots_compiled",
+                "slot_count": len(plan.get("slots") or []),
+                "generate_slot_key": plan.get("generate_slot_key") or "",
+            })
+        plan["presentation"] = _assistant_presentation(
+            payload,
+            plan,
+            agent_artifacts,
+        )
+        return attach_chat_stats(plan)
     if mode == "analyze":
         image_urls = _vision_image_urls(owner_id, references)
         messages = [
@@ -6279,7 +9450,8 @@ def assist_project(owner_id: int, payload: dict) -> dict:
                             "分析这些商品参考图，并按以下结构返回："
                             '{"title":"","product":{"name":"","description":"","material":"","selling_points":[""],'
                             '"brand_colors":["#FFFFFF"],"dimensions":"","headline":"","subtitle":"",'
-                            '"price":"","usage_steps":""},"style_lock":{"palette":["#FFFFFF"],"lighting":"","background":"",'
+                            '"price":"","usage_steps":"","target_audience":"","usage_scenario":"","brand_restrictions":"",'
+                            '"before_state":"","after_state":""},"style_lock":{"palette":["#FFFFFF"],"lighting":"","background":"",'
                             '"visual_direction":"","color_temperature":"","typography":"","layout_system":"","icon_system":"",'
                             '"product_presentation":"","camera":"","negative":""},"conversion_driver":"visual|pain|emotion",'
                             '"reference_views":["front"],"reference_states":[{"key":"unfolded","label":"","description":"",'
@@ -6287,6 +9459,7 @@ def assist_project(owner_id: int, payload: dict) -> dict:
                             "title 是中文项目名称，使用「商品名称 · 电商套图」的简洁格式。"
                             "返回结果中的 product 是给用户检查和修改的商品资料，name、description、material、selling_points、dimensions、"
                             "headline、subtitle、price、usage_steps 必须全部使用简体中文，不要按平台翻译成英文；reason 也使用简体中文。"
+                            "target_audience、usage_scenario、brand_restrictions、before_state、after_state 仅在图片或输入中能确认时填写，无法确认时留空并加入 missing_info。"
                             "卖点返回 3–5 条，措辞简短；usage_steps 返回 3–4 条具体操作步骤，每行一步，不要用安全免责声明代替步骤；"
                             "brand_colors 返回 3–4 个 #RRGGBB，至少包含一个深色文字色和一个与商品协调的强调色，不要只返回灰阶配色；"
                             "不要输出 CTA 或 Shop Now 按钮文案；文案简洁、具体、可直接用于电商图片；不要加书名号或引号。"
@@ -6307,14 +9480,20 @@ def assist_project(owner_id: int, payload: dict) -> dict:
                 ],
             },
         ]
+        if progress:
+            progress("analyze", "分析商品参考图", {
+                "tool": "vision_analyze",
+                "reference_count": len(references),
+            })
         if channel_payload["provider"] == "fake":
             raw = _fake_assistant_result(mode, payload, settings)
         else:
             raw = _extract_json_object(_assistant_chat(
-                channel_payload,
-                settings,
+                vision_channel_payload,
+                vision_settings,
                 messages,
                 max_tokens=ECOM_AI_ANALYZE_MAX_TOKENS,
+                model_override=vision_model,
             ))
         final_style = _normalize_style_lock(
             _merge_style_input(payload, raw.get("style_lock")),
@@ -6356,6 +9535,11 @@ def assist_project(owner_id: int, payload: dict) -> dict:
             raw.get("reference_states"),
             len(references),
         )
+        if progress:
+            progress("compile", "整理商品资料", {
+                "event": "product_normalized",
+                "product_name": product.get("name") or "",
+            })
         return {
             "mode": "analyze",
             "title": _chinese_project_title(raw.get("title"), product["name"]),
@@ -6462,14 +9646,21 @@ def assist_project(owner_id: int, payload: dict) -> dict:
                         for url in plan_image_urls
                     ],
                 ]
+    if progress:
+        progress("blueprint", "规划套图结构", {
+            "tool": "template_directory",
+            "template_count": len(enabled_template_ids),
+            "reference_count": len(references),
+        })
     if channel_payload["provider"] == "fake":
         raw = _fake_assistant_result(mode, payload, settings)
     else:
         blueprint_raw = _extract_json_object(_assistant_chat(
-            channel_payload,
-            settings,
+            vision_channel_payload,
+            vision_settings,
             blueprint_messages,
             max_tokens=ECOM_AI_BLUEPRINT_MAX_TOKENS,
+            model_override=vision_model,
         ))
         blueprint_plan = _normalize_assistant_plan(
             payload,
@@ -6477,10 +9668,26 @@ def assist_project(owner_id: int, payload: dict) -> dict:
             settings,
             enabled_template_ids,
         )
+        if progress:
+            progress("detail", "生成逐图视觉方案", {
+                "tool": "assistant_chat",
+                "operation": "visual_director",
+                "template_count": len(blueprint_plan.get("slots") or []),
+            })
         template_bundle = _planning_template_bundle(
             blueprint_plan["slots"],
             payload.get("category") or "",
         )
+        if progress:
+            progress("tool", "加载模板", {
+                "tool": "get_template",
+                "template_ids": list(dict.fromkeys(
+                    _text(slot.get("template_id"), 80)
+                    for slot in blueprint_plan.get("slots") or []
+                    if _text(slot.get("template_id"), 80)
+                ))[:16],
+                "loaded_count": len(template_bundle),
+            })
         detail_blueprints = []
         for slot in blueprint_plan["slots"]:
             profile = _active_slot_profile(slot["slot_key"], slot["template_id"])
@@ -6516,7 +9723,8 @@ def assist_project(owner_id: int, payload: dict) -> dict:
                 "content": (
                     "读取每个槽位对应的完整模板配置，为每个槽位生成最终 copy 和 visual_plan。返回结构："
                     '{"title":"","product":{"name":"","description":"","material":"","selling_points":[""],'
-                    '"brand_colors":["#FFFFFF"],"dimensions":"","headline":"","subtitle":"","price":"","usage_steps":""},'
+                    '"brand_colors":["#FFFFFF"],"dimensions":"","headline":"","subtitle":"","price":"","usage_steps":"",'
+                    '"target_audience":"","usage_scenario":"","brand_restrictions":"","before_state":"","after_state":""},'
                     '"style_lock":{"palette":["#FFFFFF"],"visual_direction":"","color_temperature":"","lighting":"",'
                     '"background":"","typography":"","layout_system":"","icon_system":"","product_presentation":"",'
                     '"camera":"","negative":""},"conversion_driver":"visual|pain|emotion",'
@@ -6524,7 +9732,7 @@ def assist_project(owner_id: int, payload: dict) -> dict:
                     '"visual_plan":{"subject_state":"primary","instances":1,"scene":"","pose":"",'
                     '"camera_angle":"front|side|top|rear|low|macro|scene|model","framing":"full|mid|close|macro",'
                     '"composition":"","background":"","background_hex":"#FFFFFF","lighting":"","props":"","focus":"",'
-                    '"copy_space":"","creative_direction":"","category_direction":"","creative_prompt":"",'
+                    '"copy_space":"","creative_direction":"","category_direction":"","creative_prompt":"","final_prompt":"","prompt_mode":"direct",'
                     '"subject_ratio_pct":38,"whitespace_pct":42,"headline_pt":32,"label_pt":14,'
                     '"reference_indexes":[1]}}],"reason":""}。'
                     "slots 必须与蓝图逐项对应，slot_key、template_id、section、size 和顺序保持不变；只补充 copy、visual_plan 和文案。"
@@ -6536,6 +9744,9 @@ def assist_project(owner_id: int, payload: dict) -> dict:
                     "category_direction 只在模板配置 category_tip 为空时填写，用一句不超过 20 个英文词给出安全可执行的品类视觉规则；已有 category_tip 时留空，不得编造参数、认证、功效或数据。"
                     "creative_prompt 用 70–130 个英文词写本槽位可直接执行的完整视觉提示，具体描述场景、产品呈现、镜头、构图、光线、材质和视觉叙事，保持商品真实且不改变商品身份。"
                     "creative_prompt 不要写 CTA、Shop Now、价格、虚构认证或未确认功效，也不要重复负面清单，编译器会自动附加统一的身份、文字、平台和禁止项规则。"
+                    "final_prompt 用 220–350 个英文词写成一份自包含、可直接提交生图模型的完整最终提示，prompt_mode 固定为 direct。"
+                    "它必须完整写出 Campaign Style Lock、商品身份与参考图约束、模板关键结构、商品状态、场景、镜头、构图、光线、材质、道具、精确可见文案、平台留白与安全边距、负面约束和视觉重点，并与同套其他槽位形成明确差异。"
+                    "direct 模式会原样使用 final_prompt，不再由编译器补写画面规则，因此不得依赖编译器补全任何画面要求。"
                     "subject_ratio_pct 取 20–65 的整数，whitespace_pct 取 20–60 的整数，headline_pt 取 24–48，label_pt 取 10–18；"
                     "优先参考蓝图 composition_targets，并根据模板必需结构微调。required_structure 必须落实到 composition、focus 和 props。"
                     "camera_angle 只能取该槽位 allowed_camera_angles 中的值；framing 只能取 full|mid|close|macro，默认参考 default_framing；相邻图不要重复同一组合，"
@@ -6546,20 +9757,23 @@ def assist_project(owner_id: int, payload: dict) -> dict:
                     "必须应用选中模板的 prompt_template 结构、variants 覆盖、category_tips、examples 和 anti_ai_tips，"
                     "但不能覆盖本次 visual_plan 明确决定的主体状态、场景、姿态、镜头和构图。"
                     "每个槽位必须生成独立 copy，不能所有详情页共用同一主标题或同一组文案。"
+                    "图片文案保持移动端可读：中文主标题不超过 15 字，英文主标题 2–6 个词；"
+                    "核心卖点或标签通常 2–3 条，每条用短语，不把长句塞进图片。"
                     "以下默认角色文案提示仅适用于蓝图保留对应默认角色时；当模板被替换或新增槽位时，按新目标重新编写。"
-                    "detail-01 首屏用独立开场标题和 3–4 条核心卖点；"
+                    "detail-01 首屏用独立开场标题和 2–3 条核心卖点；"
                     "detail-02 痛点对比用独立痛点标题和 3 条痛点标签；"
-                    "detail-03 核心机制用独立机制标题和 2–4 条可见结构或功能标注；"
-                    "detail-04 核心利益用独立利益标题和 3–4 条利益点；"
+                    "detail-03 核心机制用独立机制标题和 2–3 条可见结构或功能标注；"
+                    "detail-04 核心利益用独立利益标题和 2–3 条利益点；"
                     "detail-05 使用步骤用独立标题和 3–4 条具体操作步骤；"
                     "detail-06 场景覆盖用独立标题和 2–3 个与商品用途匹配的场景 labels；"
-                    "detail-07 工艺与信任用独立标题和 3–4 条有依据的材质、做工或保障标签；"
-                    "detail-08 收尾展示用独立标题和 3 条短标签；"
+                    "detail-07 工艺与信任用独立标题和 2–3 条有依据的材质、做工或保障标签；"
+                    "detail-08 收尾展示用独立标题和 2–3 条短标签；"
                     "hero-05 用促销标题和副标题；hero-01、hero-02、hero-03、hero-04 的 copy 可留空。"
                     "所有槽位不要生成任何 CTA 或 Shop Now 按钮文案，cta 保持空字符串。"
                     "title、reason、style_lock 和 product 使用简体中文供用户检查和修改；product 的卖点、尺寸、材质等不要按平台翻译。"
                     "slots[].copy 使用目标图片语言。"
-                    "英文槽位文案要短适合移动端：headline 2–6 个英文词，卖点和标签每条尽量不超过 5 个英文词；"
+                    "槽位文案要短适合移动端：中文 headline 不超过 15 字，英文 headline 2–6 个词；"
+                    "中文卖点和标签每条尽量不超过 12 字，英文每条尽量不超过 5 个英文词；"
                     f"{language_instruction}\n"
                     "标题和正文不要加书名号或引号。\n"
                     f"已确认槽位蓝图：{json.dumps(detail_blueprints, ensure_ascii=False)}\n"
@@ -6579,6 +9793,11 @@ def assist_project(owner_id: int, payload: dict) -> dict:
             detail_raw,
             blueprint_plan["slots"],
         )
+    if progress:
+        progress("finalize", "整理套图方案", {
+            "event": "plan_finalized",
+            "slot_count": len(raw.get("slots") or []) if isinstance(raw, dict) else 0,
+        })
     plan = _normalize_assistant_plan(
         payload,
         raw,
@@ -6596,11 +9815,41 @@ def assist_project(owner_id: int, payload: dict) -> dict:
 
 def _assist_task_dict(row: ImageEcomAssistTask) -> dict:
     result = _json(row.result_json, {}) if row.status == "succeeded" else None
+    payload = _json(row.payload_json, {})
+    progress = payload.get("_progress") if isinstance(payload, dict) else None
+    progress = progress if isinstance(progress, dict) else None
+    events = payload.get("_events") if isinstance(payload, dict) else None
+    with _ASSIST_TASK_STREAM_LOCK:
+        stream_text = _ASSIST_TASK_STREAM_TEXT.get(row.id) or ""
+    if not stream_text and isinstance(payload, dict):
+        stream_text = _text(payload.get("_stream_text"), 12000)
     return {
         "id": row.id,
         "action": row.action,
         "status": row.status,
+        "progress": (
+            {
+                "stage": _text(progress.get("stage"), 40),
+                "label": _text(progress.get("label"), 80),
+                "detail": progress.get("detail")
+                if isinstance(progress.get("detail"), dict)
+                else {},
+                "updated_at": _text(progress.get("updated_at"), 40),
+            }
+            if progress else None
+        ),
+        "events": [
+            {
+                "stage": _text(item.get("stage"), 40),
+                "label": _text(item.get("label"), 80),
+                "detail": item.get("detail") if isinstance(item.get("detail"), dict) else {},
+                "updated_at": _text(item.get("updated_at"), 40),
+            }
+            for item in (events if isinstance(events, list) else [])[-20:]
+            if isinstance(item, dict)
+        ],
         "result": result or None,
+        "stream_text": stream_text,
         "error_code": row.error_code or "",
         "error_message": row.error_message or "",
         "created_at": row.created_at.isoformat() if row.created_at else None,
@@ -6611,22 +9860,82 @@ def _assist_task_dict(row: ImageEcomAssistTask) -> dict:
 
 def _prune_assist_tasks(session) -> None:
     cutoff = image_studio.now() - ECOM_ASSIST_TASK_RETENTION
+    expired_ids = list(session.scalars(select(ImageEcomAssistTask.id).where(
+        ImageEcomAssistTask.status.in_(("succeeded", "failed", "cancelled")),
+        ImageEcomAssistTask.created_at < cutoff,
+    )).all())
+    if expired_ids:
+        with _ASSIST_TASK_STREAM_LOCK:
+            for task_id in expired_ids:
+                _ASSIST_TASK_STREAM_TEXT.pop(task_id, None)
+                _ASSIST_TASK_CANCEL_EVENTS.pop(task_id, None)
     session.execute(delete(ImageEcomAssistTask).where(
-        ImageEcomAssistTask.status.in_(("succeeded", "failed")),
+        ImageEcomAssistTask.status.in_(("succeeded", "failed", "cancelled")),
         ImageEcomAssistTask.created_at < cutoff,
     ))
 
 
 def _run_assist_task(task_id: str, owner_id: int, payload: dict) -> None:
     with _ASSIST_TASK_SEMAPHORE:
+        with _ASSIST_TASK_STREAM_LOCK:
+            _ASSIST_TASK_STREAM_TEXT.pop(task_id, None)
+            cancel_event = _ASSIST_TASK_CANCEL_EVENTS.get(task_id)
+            if cancel_event is None:
+                cancel_event = threading.Event()
+                _ASSIST_TASK_CANCEL_EVENTS[task_id] = cancel_event
         with SessionLocal.begin() as session:
             row = session.get(ImageEcomAssistTask, task_id)
             if row is None or row.status != "queued":
+                with _ASSIST_TASK_STREAM_LOCK:
+                    _ASSIST_TASK_CANCEL_EVENTS.pop(task_id, None)
                 return
             row.status = "running"
             row.updated_at = image_studio.now()
+
+        def report_progress(stage: str, label: str, detail: Optional[dict] = None) -> None:
+            try:
+                if (
+                    stage == "tool"
+                    and isinstance(detail, dict)
+                    and _text(detail.get("tool"), 80) in _HIDDEN_AGENT_PROGRESS_TOOLS
+                ):
+                    return
+                raw_delta = (detail or {}).get("delta")
+                delta = raw_delta[:4000] if isinstance(raw_delta, str) else ""
+                if delta:
+                    with _ASSIST_TASK_STREAM_LOCK:
+                        current = _ASSIST_TASK_STREAM_TEXT.get(task_id) or ""
+                        _ASSIST_TASK_STREAM_TEXT[task_id] = (current + delta)[-12000:]
+                    return
+                with SessionLocal.begin() as session:
+                    row = session.get(ImageEcomAssistTask, task_id)
+                    if row is None or row.status != "running":
+                        return
+                    stored_payload = _json(row.payload_json, {})
+                    stored_payload = dict(stored_payload) if isinstance(stored_payload, dict) else {}
+                    event = {
+                        "stage": _text(stage, 40),
+                        "label": _text(label, 80),
+                        "detail": detail if isinstance(detail, dict) else {},
+                        "updated_at": image_studio.now().isoformat(),
+                    }
+                    stored_payload["_progress"] = event
+                    events = stored_payload.get("_events")
+                    events = list(events) if isinstance(events, list) else []
+                    events.append(event)
+                    stored_payload["_events"] = events[-20:]
+                    row.payload_json = json.dumps(stored_payload, ensure_ascii=False)
+                    row.updated_at = image_studio.now()
+            except Exception as exc:  # noqa: BLE001 - 进度更新失败不能中断 AI 任务
+                logger.warning("AI 任务进度更新失败：%s (%s)", task_id, type(exc).__name__)
+
         try:
-            result = assist_project(owner_id, payload)
+            result = assist_project(
+                owner_id,
+                {**payload, "_assist_task_id": task_id},
+                progress=report_progress,
+                cancel_check=cancel_event.is_set,
+            )
         except image_studio.ImageStudioError as exc:
             error_code, error_message = exc.code, str(exc)
         except Exception as exc:  # noqa: BLE001 - 后台任务必须落失败状态
@@ -6634,27 +9943,58 @@ def _run_assist_task(task_id: str, owner_id: int, payload: dict) -> None:
             error_code, error_message = "IMAGE_ECOM_AI_INTERNAL", "AI 处理失败，请稍后重试。"
         else:
             error_code, error_message = "", ""
+        with _ASSIST_TASK_STREAM_LOCK:
+            stream_text_snapshot = _ASSIST_TASK_STREAM_TEXT.get(task_id) or ""
         with SessionLocal.begin() as session:
             row = session.get(ImageEcomAssistTask, task_id)
             if row is None:
+                with _ASSIST_TASK_STREAM_LOCK:
+                    _ASSIST_TASK_CANCEL_EVENTS.pop(task_id, None)
+                return
+            if row.status == "cancelled":
+                with _ASSIST_TASK_STREAM_LOCK:
+                    _ASSIST_TASK_CANCEL_EVENTS.pop(task_id, None)
+                    _ASSIST_TASK_STREAM_TEXT.pop(task_id, None)
                 return
             moment = image_studio.now()
             row.updated_at = moment
             row.finished_at = moment
+            stored_payload = _json(row.payload_json, {})
+            stored_payload = dict(stored_payload) if isinstance(stored_payload, dict) else {}
+            stored_payload["_progress"] = {
+                "stage": "failed" if error_code else "done",
+                "label": "处理失败" if error_code else "完成",
+                "detail": {},
+                "updated_at": moment.isoformat(),
+            }
+            if stream_text_snapshot:
+                stored_payload["_stream_text"] = stream_text_snapshot
+            events = stored_payload.get("_events")
+            events = list(events) if isinstance(events, list) else []
+            events.append(stored_payload["_progress"])
+            stored_payload["_events"] = events[-20:]
+            row.payload_json = json.dumps(stored_payload, ensure_ascii=False)
             if error_code:
-                row.status = "failed"
+                row.status = (
+                    "cancelled"
+                    if error_code == "IMAGE_ECOM_AI_CANCELLED"
+                    else "failed"
+                )
                 row.error_code = error_code[:80]
                 row.error_message = error_message[:500]
             else:
                 row.status = "succeeded"
                 row.result_json = json.dumps(result, ensure_ascii=False)
+        with _ASSIST_TASK_STREAM_LOCK:
+            _ASSIST_TASK_CANCEL_EVENTS.pop(task_id, None)
+            _ASSIST_TASK_STREAM_TEXT.pop(task_id, None)
 
 
 def create_assist_task(owner_id: int, payload: dict) -> dict:
     if not isinstance(payload, dict):
         raise image_studio.ImageStudioError("AI 策划参数无效。", "IMAGE_ECOM_AI_INVALID")
     mode = _text(payload.get("mode"), 24) or "analyze"
-    if mode not in {"analyze", "plan"}:
+    if mode not in {"analyze", "plan", "chat"}:
         raise image_studio.ImageStudioError("AI 策划操作无效。", "IMAGE_ECOM_AI_ACTION_INVALID")
     references = _text_list(payload.get("references"), image_studio.IMAGE_REFERENCE_MAX, 120)
     if mode == "analyze" and not references:
@@ -6662,6 +10002,9 @@ def create_assist_task(owner_id: int, payload: dict) -> dict:
     product_raw = payload.get("product") if isinstance(payload.get("product"), dict) else {}
     if mode == "plan" and not _text(payload.get("product_name") or product_raw.get("name"), 160):
         raise image_studio.ImageStudioError("请先填写商品名称。", "IMAGE_ECOM_AI_PRODUCT_REQUIRED")
+    if mode == "chat":
+        if not _text(payload.get("message"), ECOM_CHAT_MESSAGE_MAX):
+            raise image_studio.ImageStudioError("请输入要调整的内容。", "IMAGE_ECOM_AI_MESSAGE_REQUIRED")
     moment = image_studio.now()
     with SessionLocal.begin() as session:
         _prune_assist_tasks(session)
@@ -6689,6 +10032,8 @@ def create_assist_task(owner_id: int, payload: dict) -> dict:
         session.add(row)
         session.flush()
         result = _assist_task_dict(row)
+    with _ASSIST_TASK_STREAM_LOCK:
+        _ASSIST_TASK_CANCEL_EVENTS[result["id"]] = threading.Event()
     threading.Thread(
         target=_run_assist_task,
         args=(result["id"], int(owner_id), deepcopy(payload)),
@@ -6696,6 +10041,46 @@ def create_assist_task(owner_id: int, payload: dict) -> dict:
         name=f"ecom-assist-{result['id'][:8]}",
     ).start()
     return result
+
+
+def cancel_assist_task(owner_id: int, task_id: str) -> Optional[dict]:
+    canceled: Optional[dict] = None
+    with SessionLocal.begin() as session:
+        row = session.scalar(select(ImageEcomAssistTask).where(
+            ImageEcomAssistTask.id == task_id,
+            ImageEcomAssistTask.owner_id == int(owner_id),
+        ))
+        if row is None:
+            return None
+        if row.status in {"queued", "running"}:
+            moment = image_studio.now()
+            row.status = "cancelled"
+            row.error_code = "IMAGE_ECOM_AI_CANCELLED"
+            row.error_message = "已停止生成。"
+            row.updated_at = moment
+            row.finished_at = moment
+            stored_payload = _json(row.payload_json, {})
+            stored_payload = dict(stored_payload) if isinstance(stored_payload, dict) else {}
+            event = {
+                "stage": "cancelled",
+                "label": "已停止",
+                "detail": {},
+                "updated_at": moment.isoformat(),
+            }
+            stored_payload["_progress"] = event
+            events = stored_payload.get("_events")
+            events = list(events) if isinstance(events, list) else []
+            events.append(event)
+            stored_payload["_events"] = events[-20:]
+            row.payload_json = json.dumps(stored_payload, ensure_ascii=False)
+        canceled = _assist_task_dict(row)
+    if canceled and canceled["status"] == "cancelled":
+        with _ASSIST_TASK_STREAM_LOCK:
+            cancel_event = _ASSIST_TASK_CANCEL_EVENTS.get(task_id)
+            if cancel_event:
+                cancel_event.set()
+        _cancel_agent_generations_for_task(int(owner_id), task_id)
+    return canceled
 
 
 def get_assist_task(owner_id: int, task_id: str) -> Optional[dict]:
@@ -6982,6 +10367,11 @@ def statistics() -> dict:
                 "qa_issue_counts": {},
                 "feedback_issue_counts": {},
                 "feedback_topic_counts": {},
+                "feedback_phrase_counts": {},
+                "replan_attempts": 0,
+                "replan_improved": 0,
+                "replan_worsened": 0,
+                "replan_issue_counts": {},
             }
         return template_stats[template_id]
 
@@ -7164,9 +10554,41 @@ def statistics() -> dict:
                 for key in ("summary", "instruction", "note")
                 if (value := _text(event.get(key), 600))
             )
+            normalized_phrase = _text(feedback_text, 180)
+            if normalized_phrase:
+                phrase_counts = entry["feedback_phrase_counts"]
+                if normalized_phrase in phrase_counts or len(phrase_counts) < 80:
+                    phrase_counts[normalized_phrase] = phrase_counts.get(normalized_phrase, 0) + 1
             for topic in _feedback_topics(codes, feedback_text):
                 counts = entry["feedback_topic_counts"]
                 counts[topic] = counts.get(topic, 0) + 1
+
+    for slot in slots:
+        render_spec = _json(slot.render_json, {})
+        history = render_spec.get("replan_history") if isinstance(render_spec, dict) else []
+        if not isinstance(history, list) or not history:
+            continue
+        identity = slot_stat_identities.get(slot.id)
+        if not identity:
+            continue
+        entry = template_entry(*identity)
+        for record in history[-8:]:
+            if not isinstance(record, dict):
+                continue
+            entry["replan_attempts"] += 1
+            for code in record.get("previous_issue_codes") or []:
+                normalized_code = _text(code, 80).upper()
+                if normalized_code:
+                    counts = entry["replan_issue_counts"]
+                    counts[normalized_code] = counts.get(normalized_code, 0) + 1
+            previous_score = record.get("previous_quality_score")
+            outcome_score = record.get("outcome_score")
+            if not isinstance(previous_score, (int, float)) or not isinstance(outcome_score, (int, float)):
+                continue
+            if outcome_score >= previous_score + 2:
+                entry["replan_improved"] += 1
+            elif outcome_score <= previous_score - 2:
+                entry["replan_worsened"] += 1
 
     for entry in template_stats.values():
         entry["success_rate"] = round(entry["succeeded"] / entry["runs"], 4) if entry["runs"] else 0.0
@@ -7181,6 +10603,10 @@ def statistics() -> dict:
         )
         entry["qa_pass_rate"] = round(entry["qa_passed"] / entry["qa_checked"], 4) if entry["qa_checked"] else 0.0
         entry["qa_failure_rate"] = round(entry["qa_failed"] / entry["qa_checked"], 4) if entry["qa_checked"] else 0.0
+        entry["replan_success_rate"] = (
+            round(entry["replan_improved"] / entry["replan_attempts"], 4)
+            if entry["replan_attempts"] else 0.0
+        )
         entry.pop("qa_score_total", None)
         _apply_quality_learning(entry, "template")
     for entry in model_stats.values():
@@ -7267,6 +10693,12 @@ def statistics() -> dict:
                     "qa_avg_score": item["qa_avg_score"],
                     "feedback_issue_counts": item.get("feedback_issue_counts", {}),
                     "feedback_topic_counts": item.get("feedback_topic_counts", {}),
+                    "feedback_phrase_counts": item.get("feedback_phrase_counts", {}),
+                    "replan_attempts": item.get("replan_attempts", 0),
+                    "replan_improved": item.get("replan_improved", 0),
+                    "replan_worsened": item.get("replan_worsened", 0),
+                    "replan_success_rate": item.get("replan_success_rate", 0.0),
+                    "replan_issue_counts": item.get("replan_issue_counts", {}),
                 }
                 for item in template_stats.values()
             },
@@ -7714,6 +11146,8 @@ def _project_summary(session, project: ImageEcomProject, include_slots: bool) ->
         base_status = batch_status
     elif failed_slots:
         base_status = "partial" if completed_slots else "failed"
+    elif completed_slots:
+        base_status = "partial"
     else:
         base_status = "creating"
     params = _json(project.params_json, {})
@@ -7751,6 +11185,9 @@ def _project_summary(session, project: ImageEcomProject, include_slots: bool) ->
             current_job = session.get(ImageJob, workflow.get("current_job_id"))
             if current_job and not current_job.deleted_at and current_job.status == "needs_review":
                 status = "needs_review"
+    public_params = dict(params)
+    if not include_slots:
+        public_params.pop("chat_history", None)
     return {
         "id": project.id,
         "owner_id": project.owner_id,
@@ -7762,7 +11199,7 @@ def _project_summary(session, project: ImageEcomProject, include_slots: bool) ->
         "style_lock": _json(project.style_lock_json, {}),
         "style_lock_hash": project.style_lock_hash,
         "package_key": project.package_key,
-        "params": params,
+        "params": public_params,
         "workflow": workflow,
         "status": status,
         "batch_id": project.batch_id,
@@ -7789,6 +11226,35 @@ def get_project(project_id: str, owner_id: int, include_prompts: bool = False) -
         return _project_summary(session, project, True)
 
 
+def save_project_conversation(project_id: str, owner_id: int, messages: object) -> dict:
+    history = _normalize_chat_history(messages)
+    with SessionLocal.begin() as session:
+        project = session.scalar(select(ImageEcomProject).where(
+            ImageEcomProject.id == project_id,
+            ImageEcomProject.owner_id == int(owner_id),
+            ImageEcomProject.deleted_at.is_(None),
+        ).with_for_update())
+        if project is None:
+            raise image_studio.ImageStudioError("电商套图项目不存在。", "IMAGE_ECOM_PROJECT_NOT_FOUND")
+        params = _json(project.params_json, {})
+        params = dict(params) if isinstance(params, dict) else {}
+        params["chat_history"] = history
+        if not params.get("chat_summary"):
+            summary_key = f"{ECOM_CHAT_SUMMARY_KEY}:{int(owner_id)}"
+            summary_row = session.get(AppSetting, (SYSTEM_COMPANY_ID, summary_key))
+            summary_state = _normalize_chat_summary_state(
+                _json(summary_row.value, {}) if summary_row else {}
+            )
+            if summary_state["summary"]:
+                params["chat_summary"] = summary_state
+        project.params_json = json.dumps(params, ensure_ascii=False)
+        project.updated_at = image_studio.now()
+    result = get_project(project_id, owner_id)
+    if result is None:
+        raise image_studio.ImageStudioError("电商套图项目不存在。", "IMAGE_ECOM_PROJECT_NOT_FOUND")
+    return result
+
+
 def list_projects(owner_id: int, limit: int = 30) -> list[dict]:
     with SessionLocal() as session:
         projects = session.scalars(select(ImageEcomProject).where(
@@ -7798,8 +11264,7 @@ def list_projects(owner_id: int, limit: int = 30) -> list[dict]:
         return [_project_summary(session, project, False) for project in projects]
 
 
-def create_project(owner_id: int, payload: dict, request_key: str = "") -> dict:
-    prepared = _prepare_payload(payload, owner_id=owner_id)
+def _persist_project_records(owner_id: int, prepared: dict, request_key: str = "") -> tuple[str, str]:
     project_id = uuid.uuid4().hex
     now = image_studio.now()
     existing_id = ""
@@ -7855,6 +11320,15 @@ def create_project(owner_id: int, payload: dict, request_key: str = "") -> dict:
                     created_at=now,
                     updated_at=now,
                 ))
+    return project_id, existing_id
+
+
+def create_project(owner_id: int, payload: dict, request_key: str = "") -> dict:
+    prepared = _prepare_payload(payload, owner_id=owner_id)
+    chat_history = _normalize_chat_history(payload.get("chat_history"))
+    if chat_history:
+        prepared["params"]["chat_history"] = chat_history
+    project_id, existing_id = _persist_project_records(owner_id, prepared, request_key)
     if existing_id:
         existing_project = get_project(existing_id, owner_id)
         if existing_project is None:
@@ -7896,6 +11370,443 @@ def create_project(owner_id: int, payload: dict, request_key: str = "") -> dict:
         project = session.get(ImageEcomProject, project_id)
         if project:
             project.batch_id, project.status, project.updated_at = batch["id"], batch["status"], image_studio.now()
+    result = get_project(project_id, owner_id)
+    if result is None:
+        raise image_studio.ImageStudioError("电商套图项目不存在。", "IMAGE_ECOM_PROJECT_NOT_FOUND")
+    return result
+
+
+def _sync_project_plan(project_id: str, owner_id: int, prepared: dict) -> None:
+    with SessionLocal.begin() as session:
+        project = session.scalar(select(ImageEcomProject).where(
+            ImageEcomProject.id == project_id,
+            ImageEcomProject.owner_id == int(owner_id),
+            ImageEcomProject.deleted_at.is_(None),
+        ).with_for_update())
+        if project is None:
+            raise image_studio.ImageStudioError("电商套图项目不存在。", "IMAGE_ECOM_PROJECT_NOT_FOUND")
+        existing_slots = session.scalars(select(ImageEcomSlot).where(
+            ImageEcomSlot.project_id == project_id,
+            ImageEcomSlot.owner_id == int(owner_id),
+        )).all()
+        if project.batch_id:
+            batch = session.get(ImageJobBatch, project.batch_id)
+            if batch and batch.status == "active":
+                raise image_studio.ImageStudioError(
+                    "当前套图批次仍在生成，请等待完成或暂停后再从对话生成。",
+                    "IMAGE_ECOM_SLOT_RUNNING",
+                )
+        for existing in existing_slots:
+            if existing.job_id:
+                job = session.get(ImageJob, existing.job_id)
+                if job and job.status in {"queued", "running"}:
+                    raise image_studio.ImageStudioError(
+                        "当前套图仍有图片在生成，请等待完成。",
+                        "IMAGE_ECOM_SLOT_RUNNING",
+                    )
+        project.title = prepared["title"]
+        project.platform = prepared["platform"]
+        project.category = prepared["category"]
+        project.product_name = prepared["product_name"]
+        project.product_json = json.dumps(prepared["product"], ensure_ascii=False)
+        project.style_lock_json = json.dumps(prepared["style_lock"], ensure_ascii=False)
+        project.style_lock_hash = prepared["style_lock_hash"]
+        project.package_key = prepared["package_key"]
+        old_params, old_workflow = _project_workflow(project)
+        next_params = dict(prepared["params"])
+        chat_history = _normalize_chat_history(
+            prepared["params"].get("chat_history")
+            if isinstance(prepared["params"].get("chat_history"), list)
+            else old_params.get("chat_history")
+        )
+        if chat_history:
+            next_params["chat_history"] = chat_history
+        if old_workflow["mode"] != "batch":
+            next_params["workflow_mode"] = old_workflow["mode"]
+            next_params["workflow"] = old_workflow
+        project.params_json = json.dumps(next_params, ensure_ascii=False)
+        project.updated_at = image_studio.now()
+        existing_by_key = {slot.slot_key: slot for slot in existing_slots}
+        retained: set[str] = set()
+        for index, slot_data in enumerate(prepared["slots"]):
+            slot_key = slot_data["slot_key"]
+            retained.add(slot_key)
+            render_state = dict(slot_data.get("render_spec") or {})
+            render_state["visual_plan"] = slot_data["visual_plan"]
+            existing = existing_by_key.get(slot_key)
+            if existing is None:
+                session.add(ImageEcomSlot(
+                    id=uuid.uuid4().hex,
+                    project_id=project_id,
+                    owner_id=int(owner_id),
+                    slot_key=slot_key,
+                    section=slot_data["section"],
+                    order_index=index,
+                    title=slot_data["title"],
+                    template_id=slot_data["template_id"],
+                    template_name=slot_data["template_name"],
+                    template_version=slot_data["template_version"],
+                    variant=slot_data["variant"],
+                    size=slot_data["size"],
+                    candidate_count=slot_data["candidate_count"],
+                    use_reference=slot_data["use_reference"],
+                    compiled_prompt=slot_data["compiled_prompt"],
+                    negative_prompt=slot_data["negative_prompt"],
+                    render_json=json.dumps(render_state, ensure_ascii=False),
+                    created_at=image_studio.now(),
+                    updated_at=image_studio.now(),
+                ))
+                continue
+            unchanged = (
+                existing.compiled_prompt == slot_data["compiled_prompt"]
+                and existing.negative_prompt == slot_data["negative_prompt"]
+                and existing.template_id == slot_data["template_id"]
+                and existing.template_version == slot_data["template_version"]
+                and existing.size == slot_data["size"]
+                and existing.candidate_count == slot_data["candidate_count"]
+                and existing.use_reference == slot_data["use_reference"]
+            )
+            previous_render = _json(existing.render_json, {})
+            if unchanged and isinstance(previous_render, dict):
+                for key in ("replan", "replan_history"):
+                    if previous_render.get(key):
+                        render_state[key] = previous_render[key]
+            existing.section = slot_data["section"]
+            existing.order_index = index
+            existing.title = slot_data["title"]
+            existing.template_id = slot_data["template_id"]
+            existing.template_name = slot_data["template_name"]
+            existing.template_version = slot_data["template_version"]
+            existing.variant = slot_data["variant"]
+            existing.size = slot_data["size"]
+            existing.candidate_count = slot_data["candidate_count"]
+            existing.use_reference = slot_data["use_reference"]
+            existing.compiled_prompt = slot_data["compiled_prompt"]
+            existing.negative_prompt = slot_data["negative_prompt"]
+            existing.render_json = json.dumps(render_state, ensure_ascii=False)
+            existing.updated_at = image_studio.now()
+            if not unchanged:
+                existing.job_id = None
+                existing.selected_asset_id = None
+        for existing in existing_slots:
+            if existing.slot_key not in retained:
+                session.delete(existing)
+
+
+def generate_chat_slot(
+    owner_id: int,
+    payload: dict,
+    slot_key: str,
+    *,
+    project_id: str = "",
+    instruction: str = "",
+) -> dict:
+    slot_key = _text(slot_key, 120)
+    if not slot_key:
+        raise image_studio.ImageStudioError("请先指定要生成的槽位。", "IMAGE_ECOM_CHAT_SLOT_REQUIRED")
+    prepared = _prepare_payload(payload, owner_id=owner_id)
+    chat_history = _normalize_chat_history(payload.get("chat_history"))
+    if chat_history:
+        prepared["params"]["chat_history"] = chat_history
+    prepared_slot = next(
+        (item for item in prepared["slots"] if item.get("slot_key") == slot_key),
+        None,
+    )
+    if prepared_slot is None:
+        raise image_studio.ImageStudioError("指定的槽位不存在。", "IMAGE_ECOM_SLOT_NOT_FOUND")
+    if project_id:
+        _sync_project_plan(project_id, owner_id, prepared)
+    else:
+        project_id, existing_id = _persist_project_records(
+            owner_id,
+            prepared,
+            f"ecom-chat:{uuid.uuid4().hex}",
+        )
+        if existing_id:
+            project_id = existing_id
+    with SessionLocal() as session:
+        project = session.scalar(select(ImageEcomProject).where(
+            ImageEcomProject.id == project_id,
+            ImageEcomProject.owner_id == int(owner_id),
+            ImageEcomProject.deleted_at.is_(None),
+        ))
+        slot = session.scalar(select(ImageEcomSlot).where(
+            ImageEcomSlot.project_id == project_id,
+            ImageEcomSlot.owner_id == int(owner_id),
+            ImageEcomSlot.slot_key == slot_key,
+        ))
+        if not project or not slot:
+            raise image_studio.ImageStudioError("电商套图槽位不存在。", "IMAGE_ECOM_SLOT_NOT_FOUND")
+        if slot.job_id:
+            job = session.get(ImageJob, slot.job_id)
+            if job and job.status in {"queued", "running"}:
+                raise image_studio.ImageStudioError(
+                    "该槽位仍在生成，请等待完成。",
+                    "IMAGE_ECOM_SLOT_RUNNING",
+                )
+        common = _json(project.params_json, {})
+        _, workflow = _project_workflow(project)
+        if workflow["mode"] != "batch":
+            current_job = session.get(ImageJob, workflow.get("current_job_id")) if workflow.get("current_job_id") else None
+            if current_job and current_job.status in {"queued", "running"}:
+                raise image_studio.ImageStudioError(
+                    "当前流程仍在生成，请等待完成。",
+                    "IMAGE_ECOM_SLOT_RUNNING",
+                )
+        compiled = _compile_existing_slot(project, slot)
+        job_payload = {
+            "prompt": compiled["compiled_prompt"],
+            "negative_prompt": compiled["negative_prompt"],
+            "model": common.get("model", ""),
+            "size": compiled["size"],
+            "quality": common.get("quality", "auto"),
+            "output_format": common.get("output_format", "png"),
+            "count": compiled["candidate_count"],
+            "references": compiled.get("reference_ids", []) if compiled["use_reference"] else [],
+        }
+        metadata = {
+            "ecom_project_id": project.id,
+            "ecom_slot_id": slot.id,
+            "ecom_slot_key": compiled["slot_key"],
+            "ecom_template_id": compiled["template_id"],
+            "ecom_template_version": compiled["template_version"],
+            "ecom_workflow_mode": workflow["mode"],
+            "ecom_overlay": compiled.get("render_spec") or {},
+        }
+    created = image_studio.create_job(
+        owner_id,
+        job_payload,
+        request_key=f"ecom-chat:{project_id}:{slot.id}:{uuid.uuid4().hex}",
+        metadata=metadata,
+    )
+    with SessionLocal.begin() as session:
+        project = session.get(ImageEcomProject, project_id)
+        slot = session.get(ImageEcomSlot, slot.id)
+        if not project or not slot:
+            raise image_studio.ImageStudioError("电商套图槽位不存在。", "IMAGE_ECOM_SLOT_NOT_FOUND")
+        slot.job_id = created["id"]
+        slot.selected_asset_id = None
+        _persist_compiled_slot(slot, compiled)
+        render_state = _json(slot.render_json, {})
+        render_state = render_state if isinstance(render_state, dict) else {}
+        render_state["chat_generation"] = {
+            "instruction": _text(instruction, 500),
+            "job_id": created["id"],
+            "at": image_studio.now().isoformat(),
+        }
+        render_state["chat_agent_auto"] = True
+        render_state["chat_agent_max_iterations"] = ECOM_CHAT_AGENT_MAX_ITERATIONS
+        slot.render_json = json.dumps(render_state, ensure_ascii=False)
+        slot.updated_at = image_studio.now()
+        params, workflow = _project_workflow(project)
+        if workflow["mode"] == "batch":
+            project.status = "running"
+            project.updated_at = image_studio.now()
+        else:
+            workflow.update({
+                "state": "generating",
+                "current_order_index": slot.order_index,
+                "current_slot_key": slot.slot_key,
+                "current_job_id": created["id"],
+                "last_job_id": created["id"],
+                "review": None,
+                "pending_action": None,
+                "pause_requested": False,
+            })
+            _append_workflow_history(workflow, {
+                "event": "chat_generation_scheduled",
+                "slot_key": slot.slot_key,
+                "job_id": created["id"],
+                "instruction": _text(instruction, 500),
+            })
+            _persist_project_workflow(project, params, workflow, status="running", error="")
+    result = get_project(project_id, owner_id)
+    if result is None:
+        raise image_studio.ImageStudioError("电商套图项目不存在。", "IMAGE_ECOM_PROJECT_NOT_FOUND")
+    return result
+
+
+def auto_replan_chat_slot(
+    project_id: str,
+    slot_key: str,
+    owner_id: int,
+    *,
+    note: str = "",
+) -> dict:
+    slot_key = _text(slot_key, 120)
+    if not slot_key:
+        raise image_studio.ImageStudioError("请先指定要重做的槽位。", "IMAGE_ECOM_CHAT_SLOT_REQUIRED")
+    with SessionLocal() as session:
+        project = session.scalar(select(ImageEcomProject).where(
+            ImageEcomProject.id == project_id,
+            ImageEcomProject.owner_id == int(owner_id),
+            ImageEcomProject.deleted_at.is_(None),
+        ))
+        slot = session.scalar(select(ImageEcomSlot).where(
+            ImageEcomSlot.project_id == project_id,
+            ImageEcomSlot.owner_id == int(owner_id),
+            ImageEcomSlot.slot_key == slot_key,
+        ))
+        if not project or not slot:
+            raise image_studio.ImageStudioError("电商套图槽位不存在。", "IMAGE_ECOM_SLOT_NOT_FOUND")
+        _, workflow = _project_workflow(project)
+        if workflow.get("mode") != "batch":
+            raise image_studio.ImageStudioError(
+                "当前工作流已有自动审片，无需重复触发对话重规划。",
+                "IMAGE_ECOM_WORKFLOW_STATE",
+            )
+        job = session.get(ImageJob, slot.job_id) if slot.job_id else None
+        if not job or job.status not in {"succeeded", "failed", "timed_out"}:
+            raise image_studio.ImageStudioError(
+                "当前槽位还没有可检查的生成结果。",
+                "IMAGE_ECOM_SLOT_PENDING",
+            )
+        if job.status in {"failed", "timed_out"} and not _text(note, 500):
+            note = (
+                _text(job.error_message, 500)
+                or "上一轮图片生成失败，请调整方案后重新生成。"
+            )
+        render_spec = _json(slot.render_json, {})
+        render_spec = render_spec if isinstance(render_spec, dict) else {}
+        max_iterations = int(
+            render_spec.get("chat_agent_max_iterations")
+            or ECOM_CHAT_AGENT_MAX_ITERATIONS
+        )
+        if int(render_spec.get("chat_agent_iterations") or 0) >= max_iterations:
+            raise image_studio.ImageStudioError(
+                "该对话槽位已达到自动重规划次数上限。",
+                "IMAGE_ECOM_CHAT_AGENT_LIMIT",
+            )
+        settings = _read_ecom_settings(session)
+        assistant, channel = _assistant_state(session, settings)
+        if not assistant.get("configured"):
+            raise image_studio.ImageStudioError(
+                assistant.get("reason") or "请先配置电商策划模型。",
+                "IMAGE_ECOM_AI_NOT_CONFIGURED",
+            )
+        channel_payload = _adaptive_channel_payload(channel) if channel else None
+        if channel_payload is None:
+            raise image_studio.ImageStudioError(
+                "当前渠道不支持 AI 槽位重规划。",
+                "IMAGE_ECOM_REPLAN_UNAVAILABLE",
+            )
+        snapshot = _build_slot_replan_snapshot(
+            project,
+            slot,
+            {"mode": "chat_agent", "current_job_id": job.id, "review": {}},
+            settings,
+            note,
+            "chat_agent",
+        )
+    response = _request_slot_replan(snapshot, channel_payload, settings)
+    candidate = _normalize_replanned_slot(snapshot, response["slot"])
+    with SessionLocal.begin() as session:
+        project = _lock_adaptive_project(session, project_id, int(owner_id))
+        if project is None:
+            raise image_studio.ImageStudioError("电商套图项目不存在。", "IMAGE_ECOM_PROJECT_NOT_FOUND")
+        slot = session.scalar(select(ImageEcomSlot).where(
+            ImageEcomSlot.project_id == project_id,
+            ImageEcomSlot.owner_id == int(owner_id),
+            ImageEcomSlot.slot_key == slot_key,
+        ).with_for_update())
+        if slot is None or slot.job_id != snapshot.get("job_id"):
+            raise image_studio.ImageStudioError("槽位结果已变化，请刷新后重试。", "IMAGE_ECOM_SLOT_CHANGED")
+        render_spec = _json(slot.render_json, {})
+        render_spec = render_spec if isinstance(render_spec, dict) else {}
+        attempt = int(render_spec.get("chat_agent_iterations") or 0) + 1
+        max_iterations = int(
+            render_spec.get("chat_agent_max_iterations")
+            or ECOM_CHAT_AGENT_MAX_ITERATIONS
+        )
+        if attempt > max_iterations:
+            raise image_studio.ImageStudioError(
+                "该对话槽位已达到自动重规划次数上限。",
+                "IMAGE_ECOM_CHAT_AGENT_LIMIT",
+            )
+        params = _json(project.params_json, {})
+        params = dict(params) if isinstance(params, dict) else {}
+        _apply_replanned_slot(
+            project,
+            slot,
+            candidate,
+            params,
+            note=note,
+            reason=response.get("reason") or "",
+            source="chat_agent",
+            attempt=attempt,
+        )
+        project.params_json = json.dumps(params, ensure_ascii=False)
+        render_spec = _json(slot.render_json, {})
+        render_spec = render_spec if isinstance(render_spec, dict) else {}
+        history = list(render_spec.get("chat_agent_history") or [])[-5:]
+        history.append({
+            "iteration": attempt,
+            "reason": _text(response.get("reason"), 500),
+            "note": _text(note, 500),
+            "previous_job_id": slot.job_id,
+            "created_at": image_studio.now().isoformat(),
+        })
+        render_spec["chat_agent_iterations"] = attempt
+        render_spec["chat_agent_max_iterations"] = max_iterations
+        render_spec["chat_agent_history"] = history
+        render_spec["chat_agent_last"] = {
+            "iteration": attempt,
+            "reason": _text(response.get("reason"), 500),
+            "note": _text(note, 500),
+            "status": "replanned",
+            "updated_at": image_studio.now().isoformat(),
+        }
+        slot.render_json = json.dumps(render_spec, ensure_ascii=False)
+        compiled = _compile_existing_slot(project, slot)
+        common = _json(project.params_json, {})
+        job_payload = {
+            "prompt": compiled["compiled_prompt"],
+            "negative_prompt": compiled["negative_prompt"],
+            "model": common.get("model", ""),
+            "size": compiled["size"],
+            "quality": common.get("quality", "auto"),
+            "output_format": common.get("output_format", "png"),
+            "count": compiled["candidate_count"],
+            "references": compiled.get("reference_ids", []) if compiled["use_reference"] else [],
+        }
+        metadata = {
+            "ecom_project_id": project.id,
+            "ecom_slot_id": slot.id,
+            "ecom_slot_key": compiled["slot_key"],
+            "ecom_template_id": compiled["template_id"],
+            "ecom_template_version": compiled["template_version"],
+            "ecom_workflow_mode": "batch",
+            "ecom_overlay": compiled.get("render_spec") or {},
+        }
+    created = image_studio.create_job(
+        owner_id,
+        job_payload,
+        request_key=f"ecom-chat-agent:{project_id}:{slot.id}:{uuid.uuid4().hex}",
+        metadata=metadata,
+    )
+    with SessionLocal.begin() as session:
+        project = session.get(ImageEcomProject, project_id)
+        slot = session.get(ImageEcomSlot, slot.id)
+        if not project or not slot:
+            raise image_studio.ImageStudioError("电商套图槽位不存在。", "IMAGE_ECOM_SLOT_NOT_FOUND")
+        slot.job_id = created["id"]
+        slot.selected_asset_id = None
+        _persist_compiled_slot(slot, compiled)
+        render_spec = _json(slot.render_json, {})
+        render_spec = render_spec if isinstance(render_spec, dict) else {}
+        render_spec["chat_generation"] = {
+            "instruction": _text(note, 500),
+            "job_id": created["id"],
+            "at": image_studio.now().isoformat(),
+            "source": "chat_agent",
+        }
+        last = dict(render_spec.get("chat_agent_last") or {})
+        last["job_id"] = created["id"]
+        render_spec["chat_agent_last"] = last
+        slot.render_json = json.dumps(render_spec, ensure_ascii=False)
+        slot.updated_at = image_studio.now()
+        project.status = "running"
+        project.updated_at = image_studio.now()
     result = get_project(project_id, owner_id)
     if result is None:
         raise image_studio.ImageStudioError("电商套图项目不存在。", "IMAGE_ECOM_PROJECT_NOT_FOUND")
@@ -7989,7 +11900,15 @@ def _persist_compiled_slot(slot: ImageEcomSlot, prepared_slot: dict) -> None:
     slot.negative_prompt = prepared_slot["negative_prompt"]
     render_state = dict(prepared_slot.get("render_spec") or {})
     render_state["visual_plan"] = prepared_slot["visual_plan"]
-    for metadata_key in ("replan", "replan_history"):
+    for metadata_key in (
+        "replan",
+        "replan_history",
+        "chat_agent_iterations",
+        "chat_agent_history",
+        "chat_agent_last",
+        "chat_agent_auto",
+        "chat_agent_max_iterations",
+    ):
         previous_value = previous_render.get(metadata_key)
         if previous_value:
             render_state[metadata_key] = previous_value
@@ -8149,6 +12068,7 @@ def _slot_review_snapshot(slot: ImageEcomSlot) -> dict:
         ),
         "visual_plan": render_spec.get("visual_plan") if isinstance(render_spec.get("visual_plan"), dict) else {},
         "copy": render_spec.get("slot_copy") if isinstance(render_spec.get("slot_copy"), dict) else {},
+        "replan": render_spec.get("replan") if isinstance(render_spec.get("replan"), dict) else {},
     }
 
 
@@ -8322,6 +12242,7 @@ def _local_adaptive_review(snapshot: dict) -> dict:
         "next_instruction": "",
         "retry_plan": {},
         "next_plan": {},
+        "style_lock_update": {},
         "next_slot_key": _text((snapshot.get("next_slot") or {}).get("slot_key"), 80),
         "source": "rules",
         "reviewed_at": image_studio.now().isoformat(),
@@ -8366,7 +12287,7 @@ def _request_adaptive_review(
         return fallback
     schema = (
         '{"decision":"accept|retry|replan","summary":"","issues":[""],'
-        '"retry_instruction":"","next_instruction":"","retry_plan":{},"next_plan":{}}'
+        '"retry_instruction":"","next_instruction":"","retry_plan":{},"next_plan":{},"style_lock_update":{}}'
     )
     review_payload = {
         key: snapshot.get(key)
@@ -8400,11 +12321,16 @@ def _request_adaptive_review(
         "replan 可以根据商品和质检问题更换模板、槽位结构、镜头、构图和文案，但必须保留槽位 key、分组、商品身份、Campaign Style Lock、目标语言和禁止项。"
         "不要为了单纯换风格而重做。retry_instruction 用简洁英文指令说明当前图必须修正什么；"
         "next_instruction 用简洁英文指令说明下一张图需要主动规避或调整什么，没有下一张时留空。"
-        "两条指令都不得超过 50 个英文词。不得修改 Campaign Style Lock、商品身份、目标语言或禁止项，"
+        "两条指令都不得超过 50 个英文词。不得修改商品身份、目标语言或禁止项，"
         "不得要求生成 CTA、Shop Now、虚构认证、价格或数据。"
+        "只有整套视觉规范确实导致当前或后续图片不一致时，才填写 style_lock_update 调整整套规范；"
+        "可更新 visual_direction、palette、color_temperature、lighting、background、typography、"
+        "layout_system、icon_system、product_presentation 或 camera。未提及的字段必须留空，保持原值。"
+        "style_lock_update 会应用到后续所有槽位，不能用来放宽身份、语言、真实性和禁止 CTA 规则。"
         "retry_plan 和 next_plan 是可选的局部 visual_plan 更新，只填确实需要修改的字段。"
+        "如果 retry_plan 或 next_plan 修改了任何视觉字段，必须同时返回与修改一致的新 final_prompt，不能沿用旧画面提示。"
         "允许字段：scene、pose、camera_angle、framing、composition、background、background_hex、"
-        "lighting、props、focus、copy_space、creative_direction、category_direction、creative_prompt、"
+        "lighting、props、focus、copy_space、creative_direction、category_direction、creative_prompt、final_prompt、"
         "subject_ratio_pct、whitespace_pct、headline_pt、label_pt。"
         "subject_ratio_pct 取 20–65，whitespace_pct 取 20–60，headline_pt 取 24–48，label_pt 取 10–18。"
         "retry_plan 修改当前槽位，next_plan 只修改下一个待生成槽位，不得修改模板、文案、商品形态或参考图序号。"
@@ -8462,6 +12388,7 @@ def _request_adaptive_review(
         next_instruction = ""
     retry_plan = _normalize_director_plan_update(raw.get("retry_plan"))
     next_plan = _normalize_director_plan_update(raw.get("next_plan")) if next_slot else {}
+    style_lock_update = _normalize_director_style_update(raw.get("style_lock_update"))
     return {
         "decision": decision,
         "summary": summary,
@@ -8470,6 +12397,7 @@ def _request_adaptive_review(
         "next_instruction": next_instruction,
         "retry_plan": retry_plan,
         "next_plan": next_plan,
+        "style_lock_update": style_lock_update,
         "next_slot_key": _text((next_slot or {}).get("slot_key"), 80),
         "source": "ai",
         "reviewed_at": image_studio.now().isoformat(),
@@ -8560,7 +12488,10 @@ def _request_slot_replan(
         "information_elements、layout、composition、allowed_camera_angles、default_framing、presentation、"
         "quality_rubric 和 identity_mode。"
         "visual_plan 必须写具体 scene、pose、composition、focus、camera_angle、framing、lighting、copy_space、"
-        "creative_direction 和 creative_prompt，creative_prompt 用 60–120 个英文词写完整可执行的画面方案。"
+        "creative_direction、creative_prompt 和 final_prompt；creative_prompt 用 60–120 个英文词写完整画面方案，"
+        "prompt_mode 使用 direct；final_prompt 用 220–350 个英文词写成自包含完整执行提示，必须包含新的 Campaign Style Lock、"
+        "商品身份与参考图约束、模板结构、场景、镜头、构图、光线、精确文案、平台安全边距和否定约束。"
+        "copy 保持移动端可读：中文主标题不超过 15 字，英文主标题 2–6 个词，核心卖点或标签通常 2–3 条。"
         "不得改变 Campaign Style Lock、商品身份和目标语言，不得编造规格、认证、价格或功效。"
         "所有槽位禁止 CTA、Shop Now、立即购买和购买按钮。"
         "若当前商品有参考图，保持 product identity；若没有参考图，不要凭空添加不存在的商品组件。"
@@ -8671,6 +12602,15 @@ def _apply_replanned_slot(
     previous_title = slot.title
     render_spec = _json(slot.render_json, {})
     render_spec = render_spec if isinstance(render_spec, dict) else {}
+    previous_qa = render_spec.get("qa") if isinstance(render_spec.get("qa"), dict) else {}
+    previous_score = previous_qa.get("score")
+    if not isinstance(previous_score, (int, float)):
+        previous_score = None
+    previous_issue_codes = list(dict.fromkeys(
+        _text(item.get("code"), 80).upper()
+        for item in (previous_qa.get("issues") or [])
+        if isinstance(item, dict) and _text(item.get("code"), 80)
+    ))[:12]
     replan_record = {
         "revision": int(attempt),
         "source": source,
@@ -8680,6 +12620,8 @@ def _apply_replanned_slot(
         "previous_title": previous_title,
         "new_template_id": candidate.get("template_id") or "",
         "new_title": candidate.get("title") or "",
+        "previous_quality_score": previous_score,
+        "previous_issue_codes": previous_issue_codes,
         "replanned_at": image_studio.now().isoformat(),
     }
     replan_history = list(render_spec.get("replan_history") or [])[-9:]
@@ -8724,6 +12666,8 @@ def _apply_replanned_slot(
         "title": slot.title,
         "reason": _text(reason, 500),
         "note": _text(note, 500),
+        "previous_quality_score": previous_score,
+        "previous_issue_codes": previous_issue_codes,
     }
 
 
@@ -8820,6 +12764,8 @@ def replan_slot(
             "summary": applied.get("reason") or applied.get("note"),
             "previous_template_id": applied.get("previous_template_id"),
             "template_id": applied.get("template_id"),
+            "previous_quality_score": applied.get("previous_quality_score"),
+            "replan_issue_codes": applied.get("previous_issue_codes") or [],
             "attempt": replan_counts[slot.slot_key],
         })
         _persist_project_workflow(project, params, workflow)
@@ -8830,16 +12776,102 @@ def replan_slot(
     return result
 
 
+_STYLE_LOCK_FEEDBACK_FIELDS = (
+    "visual_direction",
+    "palette",
+    "color_temperature",
+    "lighting",
+    "background",
+    "typography",
+    "layout_system",
+    "icon_system",
+    "product_presentation",
+    "camera",
+)
+
+
+def _normalize_director_style_update(value: object) -> dict:
+    if not isinstance(value, dict):
+        return {}
+    candidate: dict = {}
+    for field in _STYLE_LOCK_FEEDBACK_FIELDS:
+        raw_value = value.get(field)
+        if raw_value in (None, "", []):
+            continue
+        if field == "palette":
+            raw_items = raw_value if isinstance(raw_value, list) else re.split(r"[\s,，]+", str(raw_value))
+            colors = [
+                color
+                for item in raw_items[:8]
+                if (color := _normalize_hex(str(item)))
+            ]
+            if colors:
+                candidate[field] = list(dict.fromkeys(colors))
+            continue
+        text_value = _text(raw_value, 500)
+        if text_value:
+            candidate[field] = text_value
+    if not candidate:
+        return {}
+    normalized = _normalize_style_lock(candidate, candidate.get("palette") or [])
+    return {
+        field: normalized[field]
+        for field in _STYLE_LOCK_FEEDBACK_FIELDS
+        if field in candidate
+    }
+
+
+def _apply_style_lock_feedback(project: ImageEcomProject, value: object) -> bool:
+    update = _normalize_director_style_update(value)
+    if not update:
+        return False
+    current = _normalize_style_lock(_json(project.style_lock_json, {}), [])
+    merged = {**current, **update}
+    normalized = _normalize_style_lock(merged, merged.get("palette") or [])
+    project.style_lock_json = json.dumps(normalized, ensure_ascii=False)
+    project.updated_at = image_studio.now()
+    return True
+
+
+def _commit_style_lock_feedback(
+    project_id: str,
+    owner_id: int,
+    value: object,
+) -> bool:
+    if not _normalize_director_style_update(value):
+        return False
+    with SessionLocal.begin() as session:
+        project = session.scalar(select(ImageEcomProject).where(
+            ImageEcomProject.id == project_id,
+            ImageEcomProject.owner_id == int(owner_id),
+            ImageEcomProject.deleted_at.is_(None),
+        ).with_for_update())
+        if project is None:
+            return False
+        return _apply_style_lock_feedback(project, value)
+
+
 def _normalize_director_plan_update(value: object) -> dict:
     if not isinstance(value, dict):
         return {}
     result: dict = {}
+    prompt_mode = _text(value.get("prompt_mode"), 16).lower()
+    if prompt_mode in _VISUAL_PLAN_PROMPT_MODES:
+        result["prompt_mode"] = prompt_mode
     for field, limit in _DIRECTOR_VISUAL_TEXT_FIELDS.items():
-        text_value = (
-            _sanitize_creative_prompt(value.get(field))
-            if field == "creative_prompt"
-            else _text(value.get(field), limit)
-        )
+        if field == "creative_prompt":
+            text_value = _sanitize_creative_prompt(value.get(field))
+        elif field == "final_prompt":
+            text_value = (
+                _sanitize_creative_prompt(
+                    value.get(field),
+                    max_length=ECOM_FINAL_PROMPT_TEXT_MAX,
+                )
+                if prompt_mode == "direct"
+                else _sanitize_final_prompt(value.get(field))
+            )
+        else:
+            text_value = _text(value.get(field), limit)
         if text_value:
             result[field] = text_value
     for field, (low, high) in _VISUAL_PLAN_NUMERIC_LIMITS.items():
@@ -9094,24 +13126,57 @@ def _apply_director_direction(
     direction: object,
     plan_update: Optional[dict] = None,
 ) -> bool:
-    note = _text(direction, 520)
-    update = _normalize_director_plan_update(plan_update)
-    if not note and not update:
-        return False
     render_spec = _json(slot.render_json, {})
     render_spec = dict(render_spec) if isinstance(render_spec, dict) else {}
-    visual_plan = render_spec.get("visual_plan")
-    visual_plan = dict(visual_plan) if isinstance(visual_plan, dict) else {}
-    if update:
-        visual_plan.update(update)
-        visual_plan["origin"] = "ai"
-    if note:
-        visual_plan["director_note"] = note
+    visual_plan = _apply_visual_plan_direction(
+        render_spec.get("visual_plan"),
+        direction,
+        plan_update,
+    )
+    if visual_plan is None:
+        return False
     render_spec["visual_plan"] = visual_plan
     slot.render_json = json.dumps(render_spec, ensure_ascii=False)
     prepared = _compile_existing_slot(project, slot)
     _persist_compiled_slot(slot, prepared)
     return True
+
+
+def _apply_visual_plan_direction(
+    value: object,
+    direction: object,
+    plan_update: Optional[dict] = None,
+) -> Optional[dict]:
+    note = _text(direction, 520)
+    update = _normalize_director_plan_update(plan_update)
+    if not note and not update:
+        return None
+    visual_plan = dict(value) if isinstance(value, dict) else {}
+    if (
+        update
+        and visual_plan.get("prompt_mode") == "direct"
+        and isinstance(plan_update, dict)
+        and plan_update.get("final_prompt")
+    ):
+        direct_prompt = _sanitize_creative_prompt(
+            plan_update.get("final_prompt"),
+            max_length=ECOM_FINAL_PROMPT_TEXT_MAX,
+        )
+        if direct_prompt:
+            update["final_prompt"] = direct_prompt
+    if update:
+        if "final_prompt" not in update:
+            visual_plan.pop("final_prompt", None)
+            if "prompt_mode" not in update:
+                visual_plan.pop("prompt_mode", None)
+        visual_plan.update(update)
+        visual_plan["origin"] = "ai"
+    if note:
+        visual_plan["director_note"] = note
+        if "final_prompt" not in update:
+            visual_plan.pop("final_prompt", None)
+            visual_plan.pop("prompt_mode", None)
+    return visual_plan
 
 
 def _lock_adaptive_project(session, project_id: str, owner_id: int) -> Optional[ImageEcomProject]:
@@ -9123,17 +13188,201 @@ def _lock_adaptive_project(session, project_id: str, owner_id: int) -> Optional[
     ).with_for_update())
 
 
+def _maybe_auto_replan_chat_job(job_id: str, reason: str = "") -> bool:
+    """对话生成完成后在服务端继续质检、规划和重做，不依赖浏览器在线。"""
+    owner_id = 0
+    slot_key = ""
+    note = ""
+    with SessionLocal() as session:
+        job = session.get(ImageJob, job_id)
+        if job is None or job.deleted_at:
+            return False
+        params = _json(job.params_json, {})
+        if not isinstance(params, dict):
+            return False
+        if params.get("ecom_workflow_mode") in {"step", "auto"}:
+            return False
+        project_id = _text(params.get("ecom_project_id"), 64)
+        slot_id = _text(params.get("ecom_slot_id"), 64)
+        if not project_id or not slot_id:
+            return False
+        project = session.get(ImageEcomProject, project_id)
+        slot = session.get(ImageEcomSlot, slot_id)
+        if (
+            project is None
+            or project.deleted_at
+            or slot is None
+            or slot.project_id != project_id
+            or slot.job_id != job_id
+        ):
+            return False
+        _, workflow = _project_workflow(project)
+        if workflow.get("mode") != "batch":
+            return False
+        render_spec = _json(slot.render_json, {})
+        if not isinstance(render_spec, dict) or render_spec.get("chat_agent_auto") is not True:
+            return False
+        max_iterations = int(
+            render_spec.get("chat_agent_max_iterations")
+            or ECOM_CHAT_AGENT_MAX_ITERATIONS
+        )
+        if int(render_spec.get("chat_agent_iterations") or 0) >= max_iterations:
+            return False
+        if job.status in {"failed", "timed_out"}:
+            note = (
+                _text(reason, 500) or _text(job.error_message, 500)
+                or "上一轮图片生成失败，请调整方案后重新生成。"
+            )
+        elif job.status == "succeeded":
+            qa = render_spec.get("qa") if isinstance(render_spec.get("qa"), dict) else {}
+            if _text(qa.get("status"), 24) not in {"passed", "warning", "failed", "skipped"}:
+                return False
+            if not _adaptive_qa_requires_retry({"qa": qa}):
+                return False
+            issues = [
+                _text(item.get("message"), 240)
+                for item in (qa.get("issues") if isinstance(qa.get("issues"), list) else [])
+                if isinstance(item, dict) and _text(item.get("message"), 240)
+            ][:4]
+            note = "；".join(part for part in [
+                _text(qa.get("summary"), 500),
+                *issues,
+            ] if part)
+        else:
+            return False
+        owner_id = int(job.owner_id)
+        slot_key = slot.slot_key
+    try:
+        auto_replan_chat_slot(
+            project_id,
+            slot_key,
+            owner_id,
+            note=note,
+        )
+        return True
+    except image_studio.ImageStudioError as exc:
+        if exc.code in {"IMAGE_ECOM_SLOT_CHANGED", "IMAGE_ECOM_CHAT_AGENT_LIMIT"}:
+            return False
+        logger.warning("对话生成服务端自动重规划失败：%s (%s)", job_id, exc.code)
+        with SessionLocal.begin() as session:
+            job = session.get(ImageJob, job_id)
+            params = _json(job.params_json, {}) if job else {}
+            slot = session.get(ImageEcomSlot, params.get("ecom_slot_id")) if isinstance(params, dict) else None
+            if slot is not None and slot.job_id == job_id:
+                render_spec = _json(slot.render_json, {})
+                render_spec = render_spec if isinstance(render_spec, dict) else {}
+                render_spec["chat_agent_auto_error"] = {
+                    "code": exc.code,
+                    "message": _text(str(exc), 500),
+                    "at": image_studio.now().isoformat(),
+                }
+                slot.render_json = json.dumps(render_spec, ensure_ascii=False)
+                slot.updated_at = image_studio.now()
+        return False
+
+
+def get_slot_generation_snapshot(
+    project_id: str,
+    slot_id: str,
+    owner_id: int,
+) -> Optional[dict]:
+    with SessionLocal() as session:
+        project = session.scalar(select(ImageEcomProject).where(
+            ImageEcomProject.id == project_id,
+            ImageEcomProject.owner_id == int(owner_id),
+            ImageEcomProject.deleted_at.is_(None),
+        ))
+        slot = session.scalar(select(ImageEcomSlot).where(
+            ImageEcomSlot.id == slot_id,
+            ImageEcomSlot.project_id == project_id,
+            ImageEcomSlot.owner_id == int(owner_id),
+        ))
+        if project is None or slot is None:
+            return None
+        job = session.get(ImageJob, slot.job_id) if slot.job_id else None
+        render_spec = _json(slot.render_json, {})
+        render_spec = render_spec if isinstance(render_spec, dict) else {}
+        qa = render_spec.get("qa") if isinstance(render_spec.get("qa"), dict) else {}
+        qa_status = _text(qa.get("status"), 24)
+        qa_done = qa_status in {"passed", "warning", "failed", "skipped"}
+        iterations = int(render_spec.get("chat_agent_iterations") or 0)
+        max_iterations = int(
+            render_spec.get("chat_agent_max_iterations")
+            or ECOM_CHAT_AGENT_MAX_ITERATIONS
+        )
+        auto_error = render_spec.get("chat_agent_auto_error")
+        auto_error = auto_error if isinstance(auto_error, dict) else None
+        auto_enabled = render_spec.get("chat_agent_auto") is True and auto_error is None
+        needs_replan = qa_done and _adaptive_qa_requires_retry({"qa": qa})
+        job_status = _text(job.status, 24) if job else ""
+        auto_pending = False
+        if job is None:
+            terminal = True
+        elif job_status in {"queued", "running"}:
+            terminal = False
+        elif job_status in {"failed", "timed_out"}:
+            auto_pending = auto_enabled and iterations < max_iterations
+            terminal = not auto_pending
+        elif job_status == "cancelled":
+            terminal = True
+        elif job_status == "succeeded":
+            if not qa_done:
+                terminal = False
+            else:
+                auto_pending = auto_enabled and iterations < max_iterations and needs_replan
+                terminal = not auto_pending
+        else:
+            terminal = False
+        job_data = image_studio._job_dict(session, job) if job else {}
+        history = render_spec.get("chat_agent_history")
+        history = history if isinstance(history, list) else []
+        return {
+            "project_id": project_id,
+            "slot_id": slot.id,
+            "slot_key": slot.slot_key,
+            "title": slot.title,
+            "job_id": job.id if job else "",
+            "status": job_status,
+            "progress": int(job.progress or 0) if job else 0,
+            "assets": job_data.get("assets") or [],
+            "previews": job_data.get("previews") or [],
+            "error_message": _text(job.error_message, 500) if job else "",
+            "quality": {
+                "status": qa_status,
+                "score": qa.get("score"),
+                "summary": _text(qa.get("summary"), 500),
+                "identity_status": _text(qa.get("identity_status"), 24),
+                "issues": qa.get("issues") if isinstance(qa.get("issues"), list) else [],
+            } if qa else None,
+            "iteration": iterations,
+            "max_iterations": max_iterations,
+            "history_length": len(history),
+            "needs_replan": needs_replan,
+            "auto_pending": auto_pending,
+            "auto_error": auto_error,
+            "terminal": terminal,
+        }
+
+
 def handle_adaptive_job_review(job_id: str) -> None:
     """质检完成后推进逐张确认或自动迭代，不占用质检线程之外的调度线程。"""
+    chat_agent_job = False
     with SessionLocal() as session:
         probe = session.get(ImageJob, job_id)
         if probe is None:
             return
         owner_id = probe.owner_id
         probe_params = _json(probe.params_json, {})
-        if not isinstance(probe_params, dict) or probe_params.get("ecom_workflow_mode") not in {"step", "auto"}:
+        if not isinstance(probe_params, dict):
             return
-        project_id = _text(probe_params.get("ecom_project_id"), 64)
+        if probe_params.get("ecom_workflow_mode") not in {"step", "auto"}:
+            chat_agent_job = True
+            project_id = ""
+        else:
+            project_id = _text(probe_params.get("ecom_project_id"), 64)
+    if chat_agent_job:
+        _maybe_auto_replan_chat_job(job_id)
+        return
     if owner_id is None or not project_id:
         return
     snapshot = None
@@ -9209,6 +13458,11 @@ def handle_adaptive_job_review(job_id: str) -> None:
     if replan_allowed:
         replan_note = review.get("retry_instruction") or review.get("summary") or ""
         try:
+            _commit_style_lock_feedback(
+                project_id,
+                int(owner_id),
+                review.get("style_lock_update"),
+            )
             replan_slot(
                 project_id,
                 slot_id,
@@ -9262,6 +13516,7 @@ def handle_adaptive_job_review(job_id: str) -> None:
             if slot is None:
                 return
             retry_plan = _prepare_retry_plan(slot, workflow, review.get("retry_plan"))
+            _apply_style_lock_feedback(project, review.get("style_lock_update"))
             _apply_director_direction(
                 project,
                 slot,
@@ -9347,6 +13602,7 @@ def handle_adaptive_job_review(job_id: str) -> None:
         ).order_by(ImageEcomSlot.order_index).limit(1))
         next_instruction = review.get("next_instruction") if next_slot else ""
         next_plan = review.get("next_plan") if next_slot and isinstance(review.get("next_plan"), dict) else {}
+        _apply_style_lock_feedback(project, review.get("style_lock_update"))
         baseline_note = _director_baseline_note(workflow) if next_slot else ""
         combined_instruction = " ".join(
             part for part in (baseline_note, _text(next_instruction, 360)) if part
@@ -9418,13 +13674,21 @@ def handle_adaptive_job_review(job_id: str) -> None:
 
 
 def handle_adaptive_job_failed(job_id: str, reason: str = "") -> None:
+    chat_agent_job = False
     with SessionLocal() as session:
         owner_id = session.scalar(select(ImageJob.owner_id).where(ImageJob.id == job_id))
         job = session.get(ImageJob, job_id)
         params = _json(job.params_json, {}) if job else {}
-        if not isinstance(params, dict) or params.get("ecom_workflow_mode") not in {"step", "auto"}:
+        if not isinstance(params, dict):
             return
-        project_id = params.get("ecom_project_id") if isinstance(params, dict) else None
+        if params.get("ecom_workflow_mode") not in {"step", "auto"}:
+            chat_agent_job = True
+            project_id = None
+        else:
+            project_id = params.get("ecom_project_id")
+    if chat_agent_job:
+        _maybe_auto_replan_chat_job(job_id, reason)
+        return
     if owner_id is None or not project_id:
         return
     with SessionLocal.begin() as session:
@@ -9506,6 +13770,52 @@ def recover_adaptive_workflows() -> None:
                     enqueue_jobs.append((job.id, params))
             elif job.status in {"failed", "timed_out"}:
                 failed_job_ids.append(job.id)
+        chat_slots = session.scalars(select(ImageEcomSlot).where(
+            ImageEcomSlot.job_id.is_not(None),
+            ImageEcomSlot.render_json.like('%"chat_agent_auto"%'),
+        )).all()
+        for slot in chat_slots:
+            project = session.get(ImageEcomProject, slot.project_id)
+            render_spec = _json(slot.render_json, {})
+            if (
+                project is None
+                or project.deleted_at
+                or not isinstance(render_spec, dict)
+                or render_spec.get("chat_agent_auto") is not True
+            ):
+                continue
+            job = session.get(ImageJob, slot.job_id)
+            if job is None or job.deleted_at:
+                continue
+            iterations = int(render_spec.get("chat_agent_iterations") or 0)
+            max_iterations = int(
+                render_spec.get("chat_agent_max_iterations")
+                or ECOM_CHAT_AGENT_MAX_ITERATIONS
+            )
+            if job.status in {"failed", "timed_out"} and iterations < max_iterations:
+                failed_job_ids.append(job.id)
+                continue
+            if job.status != "succeeded":
+                continue
+            qa = render_spec.get("qa") if isinstance(render_spec.get("qa"), dict) else {}
+            qa_status = _text(qa.get("status"), 24)
+            if qa_status not in {"passed", "warning", "failed", "skipped"}:
+                enqueue_jobs.append((job.id, _json(job.params_json, {})))
+            elif (
+                iterations < max_iterations
+                and _adaptive_qa_requires_retry({"qa": qa})
+            ):
+                review_job_ids.append(job.id)
+    review_job_ids = list(dict.fromkeys(review_job_ids))
+    failed_job_ids = list(dict.fromkeys(failed_job_ids))
+    unique_enqueue_jobs: list[tuple[str, dict]] = []
+    seen_enqueue_ids: set[str] = set()
+    for job_id, params in enqueue_jobs:
+        if job_id in seen_enqueue_ids:
+            continue
+        seen_enqueue_ids.add(job_id)
+        unique_enqueue_jobs.append((job_id, params))
+    enqueue_jobs = unique_enqueue_jobs
     for job_id in review_job_ids:
         threading.Thread(
             target=_run_recovered_adaptive_review,
@@ -9598,6 +13908,8 @@ def workflow_decision(
             ).order_by(ImageEcomSlot.order_index).limit(1))
             direction = note_text
             next_plan: dict = {}
+            if not note_text:
+                _apply_style_lock_feedback(project, review.get("style_lock_update"))
             baseline_note = _director_baseline_note(workflow)
             plan_to_remember: dict = {}
             if not direction:
@@ -9661,6 +13973,7 @@ def workflow_decision(
                 direction = note_text
                 retry_plan: dict = {}
             else:
+                _apply_style_lock_feedback(project, review.get("style_lock_update"))
                 direction = _text(review.get("retry_instruction"), 360)
                 retry_plan = review.get("retry_plan") if isinstance(review.get("retry_plan"), dict) else {}
                 retry_plan = _prepare_retry_plan(slot, workflow, retry_plan)

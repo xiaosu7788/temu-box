@@ -40,7 +40,7 @@ async function query() {
 
   <section v-if="results.length" class="section-band">
     <div class="section-heading"><div><h2>查询结果</h2><p>共 {{ results.length }} 个 SKU</p></div></div>
-    <el-table :data="results" stripe>
+    <el-table :data="results" stripe scrollbar-always-on>
       <el-table-column prop="sku" label="SKU" min-width="160" />
       <el-table-column label="状态" width="90">
         <template #default="scope"><el-tag :type="scope.row.found ? 'success' : 'danger'">{{ scope.row.found ? '已找到' : '未找到' }}</el-tag></template>

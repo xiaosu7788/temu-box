@@ -17,6 +17,11 @@ if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 
+& (Join-Path $PSScriptRoot 'dev-pi-agent-local.ps1') -Background
+if ($LASTEXITCODE -ne 0) {
+    exit $LASTEXITCODE
+}
+
 $frontendRunning = netstat -ano | Select-String ':5173\s.*LISTENING'
 if ($frontendRunning) {
     Write-Host "前端已在运行：http://127.0.0.1:5173"

@@ -602,3 +602,127 @@ def test_complex_scene_skips_pixel_subject_area_warnings():
     assert "pixel_subject_ratio_pct" not in report["metrics"]
     assert "COMPOSITION_SUBJECT_RATIO" not in codes
     assert "SUBJECT_CLIPPED" not in codes
+
+
+def test_vision_report_preserves_transcribed_text_for_copy_verification():
+    report = image_ecom_quality._sanitize_vision_report({
+        "passed": True,
+        "score": 93,
+        "summary": "文字清晰",
+        "observed_text": ["三段折叠", "三段折叠", " 一键收车 ", ""],
+        "metrics": {"subject_ratio_pct": 40, "whitespace_pct": 45},
+        "issues": [],
+    })
+    assert report is not None
+    assert report["observed_text"] == ["三段折叠", "一键收车"]
+
+
+def test_observed_text_verification_flags_missing_copy_and_unexpected_text():
+    slot = {
+        "copy": {
+            "headline": "三段折叠",
+            "selling_points": ["一键收车", "轻量车架"],
+        },
+    }
+    report = {"issues": []}
+    image_ecom_quality._apply_observed_text(
+        report,
+        slot,
+        copy_language="zh",
+    )
+    assert report["issues"] == []
+
+    report = {
+        "issues": [],
+        "observed_text": ["三段折叠", "一键收车"],
+    }
+    image_ecom_quality._apply_observed_text(
+        report,
+        slot,
+        copy_language="zh",
+    )
+    issue = next(item for item in report["issues"] if item["code"] == "TEXT_COPY_MISMATCH")
+    assert "轻量车架" in issue["message"]
+
+    unexpected = {
+        "issues": [],
+        "observed_text": ["Shop Now"],
+    }
+    image_ecom_quality._apply_observed_text(
+        unexpected,
+        {"copy": {}},
+        copy_language="en",
+    )
+    assert any(item["code"] == "TEXT_COPY_MISMATCH" for item in unexpected["issues"])
+
+
+def test_observed_text_copy_density_reports_overload_without_blocking():
+    report = {
+        "issues": [],
+        "observed_text": ["超长标题"],
+    }
+    image_ecom_quality._apply_observed_text(
+        report,
+        {
+            "copy": {
+                "headline": "这是一个明显超过十五个字并且难以快速阅读的中文主标题",
+                "selling_points": ["卖点一", "卖点二", "卖点三", "卖点四"],
+            },
+        },
+        copy_language="zh",
+    )
+    overload = next(item for item in report["issues"] if item["code"] == "TEXT_OVERLOAD")
+    assert overload["severity"] == "warning"
+    assert "主标题" in overload["message"]
+    assert "卖点 4 条" in overload["message"]
+
+
+def test_standalone_report_can_defer_unknown_text_expectations():
+    report = {
+        "issues": [],
+        "observed_text": ["FREE SHIPPING"],
+    }
+    image_ecom_quality._apply_observed_text(
+        report,
+        {"copy": {}},
+        copy_language="en",
+        assert_no_extra_text=False,
+    )
+    assert not any(item["code"] == "TEXT_COPY_MISMATCH" for item in report["issues"])
+
+
+def test_standalone_quality_reuses_local_asset_checks():
+    job_id, storage_key = _create_quality_job(_png((255, 255, 255)))
+    with SessionLocal() as session:
+        job = session.get(ImageJob, job_id)
+        assert job is not None
+        owner_id = job.owner_id
+    try:
+        report = image_ecom_quality.evaluate_standalone_job(
+            job_id,
+            slot={
+                "slot_key": "standalone",
+                "title": "独立图片",
+                "section": "hero",
+                "template_id": "hero-image",
+                "template_name": "白底主图",
+                "size": "1:1",
+                "compiled_prompt": "Pure white packshot with a centered product.",
+                "visual_plan": {},
+            },
+            project={
+                "product": {"name": "白色测试商品"},
+                "style_lock": {},
+                "copy_language": "zh",
+                "text_render_mode": "ai",
+                "platform_rule": {},
+                "visible_text_known": False,
+            },
+        )
+        assert report is not None
+        assert report["assets"]
+        assert report["assets"][0]["asset_id"]
+        assert report["status"] in {"passed", "warning"}
+    finally:
+        image_ecom_quality._RUNNING.discard(job_id)
+        _cleanup_quality_job(job_id, storage_key)

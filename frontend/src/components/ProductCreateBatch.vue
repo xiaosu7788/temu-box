@@ -909,7 +909,7 @@ onUnmounted(stopPolling)
           成功 {{ batch.succeeded || 0 }} · 失败 {{ batch.failed || 0 }} · 共 {{ batch.total || 0 }}
         </p>
 
-        <el-table v-if="batch.items?.length" :data="batch.items" size="small" max-height="240">
+        <el-table v-if="batch.items?.length" :data="batch.items" size="small" max-height="240" scrollbar-always-on>
           <el-table-column prop="index" label="#" width="52" />
           <el-table-column prop="name" label="商品" min-width="160" show-overflow-tooltip />
           <el-table-column label="状态" width="86">
@@ -1214,32 +1214,32 @@ onUnmounted(stopPolling)
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: #909399;
+  background: var(--tb-color-text-placeholder, #98a2b3);
   flex: none;
 }
 
 .batch__dot--live {
-  background: #409eff;
+  background: var(--tb-color-primary, #2563eb);
   animation: batch-pulse 1.4s ease-out infinite;
 }
 
 .batch__dot--ok {
-  background: #67c23a;
+  background: var(--tb-color-success, #16855b);
 }
 
 .batch__dot--fail {
-  background: #f56c6c;
+  background: var(--tb-color-danger, #d92d20);
 }
 
 @keyframes batch-pulse {
   0% {
-    box-shadow: 0 0 0 0 rgba(64, 158, 255, 0.55);
+    box-shadow: 0 0 0 0 rgba(37, 99, 235, 0.5);
   }
   70% {
-    box-shadow: 0 0 0 7px rgba(64, 158, 255, 0);
+    box-shadow: 0 0 0 7px rgba(37, 99, 235, 0);
   }
   100% {
-    box-shadow: 0 0 0 0 rgba(64, 158, 255, 0);
+    box-shadow: 0 0 0 0 rgba(37, 99, 235, 0);
   }
 }
 
@@ -1283,7 +1283,7 @@ onUnmounted(stopPolling)
   margin: 0;
   max-width: 80%;
   font-size: 12px;
-  color: #909399;
+  color: var(--tb-color-text-muted, #667085);
   text-align: center;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1298,17 +1298,17 @@ onUnmounted(stopPolling)
 }
 
 .batch__mask-ok {
-  color: #67c23a;
+  color: var(--tb-color-success, #16855b);
 }
 
 .batch__mask-fail {
-  color: #f56c6c;
+  color: var(--tb-color-danger, #d92d20);
 }
 
 /* 遮罩进出场 */
 .batch-mask-enter-active,
 .batch-mask-leave-active {
-  transition: opacity 0.28s ease;
+  transition: opacity var(--tb-motion-slow, 240ms) ease;
 }
 
 .batch-mask-enter-from,
@@ -1320,8 +1320,8 @@ onUnmounted(stopPolling)
 .batch-fade-enter-active,
 .batch-fade-leave-active {
   transition:
-    opacity 0.3s ease,
-    transform 0.3s ease;
+    opacity var(--tb-motion-slow, 240ms) ease,
+    transform var(--tb-motion-slow, 240ms) var(--tb-ease-out, ease);
 }
 
 .batch-fade-enter-from,
@@ -1331,14 +1331,14 @@ onUnmounted(stopPolling)
 }
 
 .batch__error {
-  color: #f56c6c;
+  color: var(--tb-color-danger, #d92d20);
   font-size: 12px;
   line-height: 1.5;
   word-break: break-all;
 }
 
 .batch__muted {
-  color: #c0c4cc;
+  color: var(--tb-color-text-placeholder, #98a2b3);
 }
 
 /* 尊重系统的减少动效偏好 */
@@ -1385,12 +1385,13 @@ onUnmounted(stopPolling)
 }
 
 .batch__card {
-  border-radius: 12px;
-  transition: box-shadow .15s, transform .15s;
+  border-radius: var(--tb-radius-lg, 12px);
+  transition: border-color var(--tb-motion-fast, 120ms) ease, box-shadow var(--tb-motion-base, 180ms) ease, transform var(--tb-motion-base, 180ms) var(--tb-ease-out, ease);
 }
 
 .batch__card:hover {
-  box-shadow: 0 4px 16px rgba(0, 0, 0, .08);
+  border-color: rgba(37, 99, 235, .18);
+  box-shadow: var(--tb-shadow-md, 0 8px 24px rgba(16, 24, 40, .08));
 }
 
 .batch__editor {
@@ -1491,7 +1492,7 @@ onUnmounted(stopPolling)
   width: 52px;
   height: 69px;
   overflow: hidden;
-  border-radius: 4px;
+  border-radius: 6px;
   background: var(--surface-subtle, #f8fafc);
 }
 

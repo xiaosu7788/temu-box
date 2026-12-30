@@ -1,19 +1,18 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { Delete, Edit, Plus, Refresh, Search, Upload } from '@element-plus/icons-vue'
-import { canAdminModule, isAdminUser } from '../permissions'
+import { canAdminModule } from '../permissions'
 import type { UploadFile } from 'element-plus'
-import { applyPendingInventory, createInventoryItem, deleteInventoryItem, discardPendingInventory, getAdminInventory, getAdminInventoryItems, getInventoryFilterOptions, getPendingInventory, previewInventory, rebuildInventory, saveAdminFeishuColumnWidths, saveAdminFeishuColumns, updateInventoryItem } from '../api'
-import type { InventoryFilterOptions, InventoryItemFilters } from '../api'
+import { applyPendingInventory, createInventoryItem, deleteInventoryItem, discardPendingInventory, getAdminInventory, getAdminInventoryItems, getFeishuTables, getPendingInventory, previewInventory, rebuildInventory, updateInventoryItem } from '../api'
+import type { InventoryItemFilters } from '../api'
 import { confirmAction, notifyError, notifySuccess } from '../feedback'
-import type { InventoryDiffItem, InventoryPreview, InventoryStatus, SkuResult } from '../types'
+import type { FeishuTableSource, InventoryDiffItem, InventoryPreview, InventoryStatus, SkuResult } from '../types'
 import AdminHalfHeadcost from './AdminHalfHeadcost.vue'
 import AdminWeightHeadcost from './AdminWeightHeadcost.vue'
-import InventoryTopbar from '../components/InventoryTopbar.vue'
 import CopyableText from '../components/CopyableText.vue'
-import FeishuInventoryTable from '../components/FeishuInventoryTable.vue'
-import FeishuInventoryDetailDrawer from '../components/FeishuInventoryDetailDrawer.vue'
+import FeishuTableWorkspace from '../components/FeishuTableWorkspace.vue'
 import InventoryFilterBar from '../components/InventoryFilterBar.vue'
+import TablePaginationBar from '../components/ui/TablePaginationBar.vue'
 type InventoryTab = 'inventory' | 'half-headcost' | 'weight-headcost'
 
 const activeTab = ref<InventoryTab>('inventory')
@@ -22,6 +21,7 @@ const status = ref<InventoryStatus | null>(null)
 const canHeadcost = computed(() => status.value?.headcost_enabled === true)
 const canHalf = computed(() => canHeadcost.value && canAdminModule('half_headcost'))
 const canWeight = computed(() => canHeadcost.value && canAdminModule('weight_headcost'))
+const showTabHeader = computed(() => 1 + (canHalf.value ? 1 : 0) + (canWeight.value ? 1 : 0) > 1)
 const halfHeadcostRef = ref<{ reload: () => Promise<void> } | null>(null)
 const weightHeadcostRef = ref<{ reload: () => Promise<void> } | null>(null)
 const inventorySummary = computed(() => [
@@ -34,7 +34,7 @@ const inventorySummary = computed(() => [
 const items = ref<SkuResult[]>([])
 const total = ref(0)
 const page = ref(1)
-const pageSize = ref(30)
+const pageSize = ref(10)
 const loading = ref(false)
 const itemsLoading = ref(false)
 const deleting = ref<string | null>(null)
@@ -46,30 +46,29 @@ const itemFormMode = ref<'create' | 'edit'>('create')
 
 const inventoryEnabled = computed(() => status.value?.inventory_enabled !== false)
 const isFeishuSource = computed(() => status.value?.source_type === 'feishu')
-const feishuColumnOverride = ref<string[] | null>(null)
-const feishuColumnWidths = ref<Record<string, number>>({})
-const feishuColumns = computed(() => {
-  const base = status.value?.columns ?? []
-  const override = feishuColumnOverride.value
-  if (!override?.length) return base
-  const available = new Set(base)
-  const ordered = override.filter((column) => available.has(column))
-  const seen = new Set(ordered)
-  return ordered.concat(base.filter((column) => !seen.has(column)))
-})
-const inventoryTabLabel = computed(() => isFeishuSource.value ? (status.value?.source_name || 'SKU基础信息表') : '库存数据')
-const detailVisible = ref(false)
-const detailItem = ref<SkuResult | null>(null)
+const feishuTables = ref<FeishuTableSource[]>([])
+const selectedTableId = ref<number | null>(null)
+const tablesLoaded = ref(false)
+const workspaceRef = ref<InstanceType<typeof FeishuTableWorkspace> | null>(null)
+const selectedTable = computed(() => feishuTables.value.find((table) => table.id === selectedTableId.value) ?? null)
+const isPrimaryTable = computed(() => !selectedTable.value || selectedTable.value.is_primary)
 
 // query 为唯一搜索框：同时匹配 SKU 与类型
 const filters = ref<InventoryItemFilters>({ query: '' })
-const filterOptions = ref<InventoryFilterOptions>({
-  suppliers: [],
-  shipFrom: [],
-  productStatuses: [],
-  sourceSheets: [],
-})
 
+
+async function refreshFeishuWorkspace() {
+  loading.value = true
+  try {
+    await refreshStatus()
+    await loadFeishuTables()
+    await workspaceRef.value?.reload()
+  } catch (error) {
+    notifyError(error)
+  } finally {
+    loading.value = false
+  }
+}
 
 /** 顶栏刷新按钮：按当前标签刷新对应内容 */
 function refreshActiveTab() {
@@ -79,6 +78,10 @@ function refreshActiveTab() {
   }
   if (activeTab.value === 'weight-headcost' && canWeight.value) {
     void weightHeadcostRef.value?.reload()
+    return
+  }
+  if (activeTab.value === 'inventory' && isFeishuSource.value) {
+    void refreshFeishuWorkspace()
     return
   }
   // 当前标签没权限（权限被收回）时落回库存数据
@@ -93,29 +96,6 @@ function openCreateDialog() {
   itemForm.value = { sku: '', price: null, set_type: '单品', manual_combo: false }
   itemDialogVisible.value = true
 }
-
-function openDetail(item: SkuResult) {
-  detailItem.value = item
-  detailVisible.value = true
-}
-
-function onFeishuReorder(columns: string[]) {
-  feishuColumnOverride.value = [...columns]
-  void saveAdminFeishuColumns(columns).catch(() => {})
-}
-
-function onFeishuResize(payload: { column: string; width: number }) {
-  const next = {
-    ...feishuColumnWidths.value,
-    [payload.column]: payload.width,
-  }
-  feishuColumnWidths.value = next
-  void saveAdminFeishuColumnWidths(next).catch(() => {})
-}
-
-watch(() => status.value?.source_name, () => {
-  feishuColumnOverride.value = null
-})
 
 function openEditDialog(item: SkuResult) {
   itemFormMode.value = 'edit'
@@ -162,25 +142,35 @@ function formatSize(size: number | null) {
 
 async function refreshStatus() {
   status.value = await getAdminInventory()
-  feishuColumnWidths.value = { ...(status.value.column_widths || {}) }
 }
 
-async function loadFilterOptions() {
+async function loadFeishuTables() {
+  if (!isFeishuSource.value || !inventoryEnabled.value) {
+    feishuTables.value = []
+    selectedTableId.value = null
+    tablesLoaded.value = true
+    return
+  }
   try {
-    filterOptions.value = await getInventoryFilterOptions()
+    const tables = await getFeishuTables()
+    feishuTables.value = tables
+    const current = tables.find((table) => table.id === selectedTableId.value)
+    const primary = tables.find((table) => table.is_primary) || tables[0] || null
+    selectedTableId.value = current?.id ?? primary?.id ?? null
   } catch (error) {
     notifyError(error)
+  } finally {
+    tablesLoaded.value = true
   }
 }
 
 async function loadItems() {
-  if (!inventoryEnabled.value || (!status.value?.exists && !(isFeishuSource.value && status.value?.configured))) return
+  if (!inventoryEnabled.value || !status.value?.exists) return
   itemsLoading.value = true
   try {
     const data = await getAdminInventoryItems(filters.value, page.value, pageSize.value)
     items.value = data.items
     total.value = data.total
-    if (isFeishuSource.value && status.value && !status.value.exists) await refreshStatus()
   } catch (error) {
     notifyError(error)
   } finally {
@@ -191,12 +181,17 @@ async function loadItems() {
 async function load() {
   try {
     await refreshStatus()
-    if (inventoryEnabled.value && (status.value?.exists || (isFeishuSource.value && status.value?.configured))) {
-      await Promise.all([loadItems(), loadFilterOptions()])
+    await loadFeishuTables()
+    if (isFeishuSource.value) {
+      items.value = []
+      total.value = 0
+      return
+    }
+    if (inventoryEnabled.value && status.value?.exists) {
+      await loadItems()
     } else {
       items.value = []
       total.value = 0
-      filterOptions.value = { suppliers: [], shipFrom: [], productStatuses: [], sourceSheets: [] }
     }
   } catch (error) {
     notifyError(error)
@@ -370,6 +365,7 @@ async function rebuild() {
       notifySuccess('飞书库存已同步')
       page.value = 1
       await load()
+      await workspaceRef.value?.reload()
     } catch (error) {
       notifyError(error)
     } finally {
@@ -414,11 +410,6 @@ onMounted(() => {
 
 <template>
   <div class="admin-page admin-inventory-page admin-inventory-page--fixed">
-    <!-- 页面标题行现在在内容区顶部，全局顶栏恢复成面包屑/搜索/版本/用户，与其他后台页面一致 -->
-    <InventoryTopbar :admin="isAdminUser">
-      <el-button :icon="Refresh" :loading="loading" @click="refreshActiveTab">刷新</el-button>
-    </InventoryTopbar>
-
     <el-alert
       v-if="activeTab === 'inventory' && !inventoryEnabled"
       class="inventory-scope-alert"
@@ -429,7 +420,7 @@ onMounted(() => {
       description="该公司尚未接入库存逻辑；启用前需先确定库存数据来源与解析规则。"
     />
     <el-alert
-      v-else-if="activeTab === 'inventory' && isFeishuSource && !status?.exists"
+      v-else-if="activeTab === 'inventory' && isPrimaryTable && isFeishuSource && !status?.exists"
       class="inventory-scope-alert"
       :type="status?.configured ? 'info' : 'error'"
       :closable="false"
@@ -438,81 +429,91 @@ onMounted(() => {
       :description="status?.configured ? '正在读取飞书数据；如未显示，请点击“同步飞书”。' : (status?.message || '请配置飞书 Wiki 链接和用户访问凭证。')"
     />
 
-    <el-tabs v-model="activeTab" class="inventory-tabs inventory-tabs--fixed admin-inventory-tabs">
-      <el-tab-pane name="inventory" :label="inventoryTabLabel">
-      <InventoryFilterBar
-        v-if="inventoryEnabled"
-        v-model="filters"
-        :is-feishu-source="isFeishuSource"
-        :options="filterOptions"
-        :items-loading="itemsLoading"
-        :show-refresh="false"
-        @search="searchItems"
-      >
-        <template #actions>
-          <el-upload v-if="!isFeishuSource" :show-file-list="false" :auto-upload="false" accept=".xlsx,.xlsm" @change="handleInventoryFile">
-            <el-button type="primary" :icon="Upload" :loading="previewLoading">更新库存表</el-button>
-          </el-upload>
-          <el-button v-if="!isFeishuSource" type="success" :icon="Plus" @click="openCreateDialog">添加库存</el-button>
-          <el-button :icon="Refresh" @click="rebuild">{{ isFeishuSource ? '同步飞书' : '重建缓存' }}</el-button>
+    <el-tabs
+      v-model="activeTab"
+      class="inventory-tabs inventory-tabs--fixed admin-inventory-tabs"
+      :class="{ 'inventory-tabs--single': !showTabHeader }"
+    >
+      <el-tab-pane name="inventory">
+        <template #label>
+          <span>库存数据</span>
         </template>
-      </InventoryFilterBar>
+        <FeishuTableWorkspace
+          v-if="isFeishuSource && inventoryEnabled && tablesLoaded"
+          ref="workspaceRef"
+          v-model:selected-table-id="selectedTableId"
+          :tables="feishuTables"
+          :primary-status="status"
+          mode="admin"
+        >
+          <template #actions>
+            <el-button :icon="Refresh" :loading="loading" @click="refreshActiveTab">刷新</el-button>
+            <el-button v-if="isPrimaryTable" type="primary" :icon="Refresh" @click="rebuild">同步飞书</el-button>
+          </template>
+        </FeishuTableWorkspace>
+        <template v-else>
+          <InventoryFilterBar
+            v-if="!isFeishuSource && inventoryEnabled"
+            v-model="filters"
+            :is-feishu-source="false"
+            :items-loading="itemsLoading"
+            :show-refresh="false"
+            @search="searchItems"
+          >
+            <template #actions>
+              <el-button :icon="Refresh" :loading="loading" @click="refreshActiveTab">刷新</el-button>
+              <el-upload :show-file-list="false" :auto-upload="false" accept=".xlsx,.xlsm" @change="handleInventoryFile">
+                <el-button type="primary" :icon="Upload" :loading="previewLoading">更新库存表</el-button>
+              </el-upload>
+              <el-button type="success" :icon="Plus" @click="openCreateDialog">添加库存</el-button>
+              <el-button :icon="Refresh" @click="rebuild">重建缓存</el-button>
+            </template>
+          </InventoryFilterBar>
 
-      <section v-if="inventoryEnabled" class="section-band admin-inventory-data-panel">
-      <div class="inventory-table-scroll">
-        <FeishuInventoryTable
-          v-if="isFeishuSource"
-          :items="items"
-          :columns="feishuColumns"
-          :loading="itemsLoading"
-          :storage-key="status?.source_name || 'SKU基础信息表'"
-          :column-widths="feishuColumnWidths"
-          :column-sortable="true"
-          :column-resizable="true"
-          @detail="openDetail"
-          @reorder="onFeishuReorder"
-          @resize="onFeishuResize"
-        />
-        <el-table v-else v-loading="itemsLoading" :data="items" height="100%" scrollbar-always-on stripe>
-          <el-table-column label="SKU" min-width="200">
-            <template #default="scope">
-              <CopyableText :text="scope.row.sku" />
-            </template>
-          </el-table-column>
-          <el-table-column label="价格" width="120" align="right" header-align="right">
-            <template #default="scope">
-              <span class="tabular-num">{{ scope.row.price != null ? `¥${scope.row.price.toFixed(2)}` : '-' }}</span>
-            </template>
-          </el-table-column>
-          <el-table-column prop="set_type" label="类型" width="120" />
-          <el-table-column label="标记" width="110">
-            <template #default="scope">
-              <el-tag v-if="scope.row.manual_combo" type="warning" size="small">手动组合</el-tag>
-              <span v-else class="muted">-</span>
-            </template>
-          </el-table-column>
-          <el-table-column prop="source_sheet" label="来源工作表" min-width="150" />
-          <el-table-column prop="source_row" label="行号" width="80" />
-          <el-table-column prop="source_column" label="价格列" width="90" />
-          <el-table-column label="操作" width="150" fixed="right"><template #default="scope"><el-button link type="primary" :icon="Edit" @click="openEditDialog(scope.row)">编辑</el-button><el-button link type="danger" :icon="Delete" :loading="deleting === scope.row.sku" @click="remove(scope.row)">删除</el-button></template></el-table-column>
-        </el-table>
-      </div>
-      <div class="inventory-pagination-bar">
-        <span class="inventory-total">共 {{ total }} 条</span>
-        <el-tag v-if="status && !status.cache_valid" type="warning" size="small" effect="plain">
-          {{ isFeishuSource ? '缓存待同步' : '缓存待重建' }}
-        </el-tag>
-        <el-pagination
-          v-model:current-page="page"
-          v-model:page-size="pageSize"
-          :page-sizes="[10, 20, 30, 50, 100]"
-          layout="sizes, prev, pager, next, jumper"
-          :total="total"
-          @size-change="handlePageSizeChange"
-          @current-change="loadItems"
-        />
-      </div>
-    </section>
+          <section v-if="!isFeishuSource && inventoryEnabled" class="section-band admin-inventory-data-panel">
+            <div class="inventory-table-scroll">
+              <el-table v-loading="itemsLoading" :data="items" height="100%" scrollbar-always-on stripe>
+                <el-table-column label="SKU" min-width="200">
+                  <template #default="scope">
+                    <CopyableText :text="scope.row.sku" />
+                  </template>
+                </el-table-column>
+                <el-table-column label="价格" width="120" align="right" header-align="right">
+                  <template #default="scope">
+                    <span class="tabular-num">{{ scope.row.price != null ? `¥${scope.row.price.toFixed(2)}` : '-' }}</span>
+                  </template>
+                </el-table-column>
+                <el-table-column prop="set_type" label="类型" width="120" />
+                <el-table-column label="标记" width="110">
+                  <template #default="scope">
+                    <el-tag v-if="scope.row.manual_combo" type="warning" size="small">手动组合</el-tag>
+                    <span v-else class="muted">-</span>
+                  </template>
+                </el-table-column>
+                <el-table-column prop="source_sheet" label="来源工作表" min-width="150" />
+                <el-table-column prop="source_row" label="行号" width="80" />
+                <el-table-column prop="source_column" label="价格列" width="90" />
+                <el-table-column label="操作" width="150" fixed="right">
+                  <template #default="scope">
+                    <el-button link type="primary" :icon="Edit" @click="openEditDialog(scope.row)">编辑</el-button>
+                    <el-button link type="danger" :icon="Delete" :loading="deleting === scope.row.sku" @click="remove(scope.row)">删除</el-button>
+                  </template>
+                </el-table-column>
+              </el-table>
+            </div>
+            <TablePaginationBar
+              v-model:page="page"
+              v-model:page-size="pageSize"
+              :total="total"
+              @size-change="handlePageSizeChange"
+              @current-change="loadItems"
+            >
+              <el-tag v-if="status && !status.cache_valid" type="warning" size="small" effect="plain">
+                缓存待重建
+              </el-tag>
+            </TablePaginationBar>
+          </section>
+        </template>
       </el-tab-pane>
       <el-tab-pane v-if="canHalf" name="half-headcost" label="头程减半名单">
         <AdminHalfHeadcost ref="halfHeadcostRef" />
@@ -521,12 +522,6 @@ onMounted(() => {
         <AdminWeightHeadcost ref="weightHeadcostRef" />
       </el-tab-pane>
     </el-tabs>
-    <FeishuInventoryDetailDrawer
-      v-model="detailVisible"
-      :item="detailItem"
-      :columns="feishuColumns"
-    />
-
     <el-dialog v-model="itemDialogVisible" :title="itemFormMode === 'create' ? '添加库存明细' : '编辑库存明细'" width="min(520px, 92vw)">
       <el-form label-position="top" @submit.prevent="saveItem">
         <el-form-item label="SKU" required><el-input v-model="itemForm.sku" maxlength="255" placeholder="请输入 SKU" /></el-form-item>
@@ -563,7 +558,7 @@ onMounted(() => {
               <el-button size="small" :disabled="!visibleSkus('changed').length" @click="setTabSelection('changed', true)">全选保留旧值</el-button>
               <el-button size="small" :disabled="!selectedCount('changed')" @click="setTabSelection('changed', false)">取消全选</el-button>
             </div>
-            <el-table :data="filteredChanged" max-height="380">
+            <el-table :data="filteredChanged" max-height="380" scrollbar-always-on>
               <el-table-column prop="sku" label="SKU" min-width="150" />
               <el-table-column label="当前值" min-width="120"><template #default="scope">{{ formatPreview(scope.row.old) }}</template></el-table-column>
               <el-table-column label="新值" min-width="120"><template #default="scope">{{ formatPreview(scope.row.new) }}</template></el-table-column>
@@ -580,7 +575,7 @@ onMounted(() => {
               <el-button size="small" :disabled="!visibleSkus('added').length" @click="setTabSelection('added', true)">全选跳过</el-button>
               <el-button size="small" :disabled="!selectedCount('added')" @click="setTabSelection('added', false)">取消全选</el-button>
             </div>
-            <el-table :data="filteredAdded" max-height="380">
+            <el-table :data="filteredAdded" max-height="380" scrollbar-always-on>
               <el-table-column prop="sku" label="SKU" min-width="150" />
               <el-table-column label="新值" min-width="120"><template #default="scope">{{ formatPreview(scope.row.new) }}</template></el-table-column>
               <el-table-column label="跳过" width="110" fixed="right">
@@ -596,7 +591,7 @@ onMounted(() => {
               <el-button size="small" :disabled="!visibleSkus('removed').length" @click="setTabSelection('removed', true)">全选保留</el-button>
               <el-button size="small" :disabled="!selectedCount('removed')" @click="setTabSelection('removed', false)">取消全选</el-button>
             </div>
-            <el-table :data="filteredRemoved" max-height="380">
+            <el-table :data="filteredRemoved" max-height="380" scrollbar-always-on>
               <el-table-column prop="sku" label="SKU" min-width="150" />
               <el-table-column label="当前值" min-width="120"><template #default="scope">{{ formatPreview(scope.row.old) }}</template></el-table-column>
               <el-table-column label="保留" width="110" fixed="right">
@@ -702,20 +697,6 @@ onMounted(() => {
   padding-top: 2px;
 }
 
-.inventory-pagination-bar {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 12px;
-  padding-top: 4px;
-}
-
-.inventory-total {
-  color: #667085;
-  font-size: 13px;
-  white-space: nowrap;
-}
 </style>
 
 .field-hint {

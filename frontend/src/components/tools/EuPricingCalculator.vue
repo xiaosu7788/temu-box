@@ -807,9 +807,9 @@ onMounted(load)
 .eu-legend { display: flex; gap: 16px; flex-wrap: wrap; font-size: 12px; color: var(--text-muted); }
 .eu-legend span { display: inline-flex; align-items: center; gap: 5px; }
 .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; }
-.dot.green { background: #00b050; }
-.dot.yellow { background: #e6a23c; }
-.dot.red { background: #f56c6c; }
+.dot.green { background: var(--tb-color-success, #16855b); }
+.dot.yellow { background: var(--tb-color-warning, #d97706); }
+.dot.red { background: var(--tb-color-danger, #d92d20); }
 
 .eu-notes { padding: 12px 14px; background: #fafbfd; border: 1px solid var(--border); border-radius: 10px; }
 .eu-notes h4 { margin: 0 0 6px; font-size: 13px; color: var(--text-strong); }

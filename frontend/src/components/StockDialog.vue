@@ -142,7 +142,7 @@ function confirmStock() {
           <el-button size="small" :disabled="!warehouseIds.length" @click="applyBatch">批量填写</el-button>
         </div>
 
-        <el-table :data="rows" size="small" class="stockdlg__table" empty-text="请先选择发货仓">
+        <el-table :data="rows" size="small" class="stockdlg__table" empty-text="请先选择发货仓" scrollbar-always-on>
           <el-table-column label="颜色" width="110">
             <template #default>{{ colorLabel || '—' }}</template>
           </el-table-column>
@@ -189,9 +189,9 @@ function confirmStock() {
 
 <style scoped>
 .stockdlg__tip {
-  background: #fdf6ec;
-  border: 1px solid #faecd8;
-  border-radius: 4px;
+  background: var(--tb-color-warning-soft, #fbf1e6);
+  border: 1px solid rgba(217, 119, 6, .22);
+  border-radius: var(--tb-radius-md, 10px);
   padding: 10px 12px;
   margin-bottom: 14px;
 }
@@ -200,7 +200,7 @@ function confirmStock() {
   margin: 0;
   font-size: 12px;
   line-height: 1.7;
-  color: #b88230;
+  color: #92400e;
 }
 
 .stockdlg__section {
@@ -214,15 +214,16 @@ function confirmStock() {
   flex: none;
   padding-top: 8px;
   font-size: 13px;
-  color: #606266;
+  color: var(--tb-color-text-muted, #667085);
   text-align: right;
 }
 
 .stockdlg__body {
   flex: 1;
   min-width: 0;
-  border: 1px solid #ebeef5;
-  border-radius: 4px;
+  background: var(--tb-color-surface, #fff);
+  border: 1px solid var(--tb-color-border, #e4e7ec);
+  border-radius: var(--tb-radius-md, 10px);
   padding: 10px 12px;
 }
 
@@ -241,7 +242,7 @@ function confirmStock() {
   width: 90px;
   flex: none;
   font-size: 13px;
-  color: #606266;
+  color: var(--tb-color-text, #344054);
 }
 
 .stockdlg__hint {
@@ -251,7 +252,7 @@ function confirmStock() {
 
 .stockdlg__muted {
   font-size: 12px;
-  color: #909399;
+  color: var(--tb-color-text-muted, #667085);
 }
 
 .stockdlg__save {
@@ -263,7 +264,7 @@ function confirmStock() {
 }
 
 .stockdlg__req {
-  color: #f56c6c;
+  color: var(--tb-color-danger, #d92d20);
   font-size: 13px;
 }
 
@@ -286,7 +287,7 @@ function confirmStock() {
 
 .stockdlg__colhint {
   font-size: 11px;
-  color: #c0c4cc;
+  color: var(--tb-color-text-placeholder, #98a2b3);
   font-weight: normal;
   line-height: 1.3;
 }
@@ -295,6 +296,6 @@ function confirmStock() {
   float: left;
   line-height: 32px;
   font-size: 12px;
-  color: #606266;
+  color: var(--tb-color-text-muted, #667085);
 }
 </style>

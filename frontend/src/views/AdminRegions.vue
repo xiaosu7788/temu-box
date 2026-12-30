@@ -129,13 +129,13 @@ onMounted(load)
 <template>
   <div class="admin-page admin-regions-page">
     <section class="section-band">
-      <AdminPageHeader title="区域设置" description="每个区域可独立启用订单计算和批量活动，并维护各自参数；首个区域自动成为主区域">
+      <AdminPageHeader>
         <template #actions>
           <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
           <el-button type="primary" :icon="Plus" @click="openCreate">新增区域</el-button>
         </template>
       </AdminPageHeader>
-      <el-table :data="regions" v-loading="loading" stripe>
+      <el-table :data="regions" v-loading="loading" stripe scrollbar-always-on>
         <el-table-column prop="name" label="区域" min-width="140" />
         <el-table-column prop="code" label="代码" width="100" />
         <el-table-column prop="currency" label="币种" width="90" />

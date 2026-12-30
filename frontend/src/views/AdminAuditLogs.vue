@@ -6,6 +6,7 @@ import { confirmAction, notifyError, notifySuccess } from '../feedback'
 import type { AuditLogItem } from '../types'
 import AdminPageHeader from '../components/AdminPageHeader.vue'
 import AdminFilterBar from '../components/AdminFilterBar.vue'
+import TablePaginationBar from '../components/ui/TablePaginationBar.vue'
 
 const loading = ref(false)
 const items = ref<AuditLogItem[]>([])
@@ -118,7 +119,7 @@ onMounted(load)
 <template>
   <div class="admin-page admin-audit-page">
     <section class="section-band">
-      <AdminPageHeader title="审计日志" description="登录、配置变更与关键操作记录">
+      <AdminPageHeader>
         <template #actions>
           <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
         </template>
@@ -157,6 +158,7 @@ onMounted(load)
         :data="items"
         row-key="id"
         stripe
+        scrollbar-always-on
         @selection-change="(v: Array<{ id: number }>) => (picked = v)"
       >
         <el-table-column type="selection" width="44" />
@@ -174,15 +176,15 @@ onMounted(load)
         <el-table-column prop="ip" label="IP" width="140">
           <template #default="scope"><span class="mono">{{ scope.row.ip || '-' }}</span></template>
         </el-table-column>
+        <template #empty>
+          <el-empty :image-size="68" description="暂无审计日志" />
+        </template>
       </el-table>
-      <el-empty v-if="!loading && !items.length" description="暂无审计日志" />
-      <el-pagination
-        v-model:current-page="page"
+      <TablePaginationBar
+        v-model:page="page"
         v-model:page-size="pageSize"
         :total="total"
         :page-sizes="[30, 50, 100]"
-        layout="total, sizes, prev, pager, next"
-        class="pagination"
         @current-change="load"
         @size-change="search"
       />
@@ -191,10 +193,6 @@ onMounted(load)
 </template>
 
 <style scoped>
-.pagination {
-  display: flex;
-  justify-content: flex-end;
-}
 /* Element Plus 自己的 .el-date-editor.el-input 优先级更高，这里要 !important 才生效 */
 .audit-action-filter { width: 180px !important; }
 .audit-time-filter { width: 270px !important; }

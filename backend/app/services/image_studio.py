@@ -58,6 +58,62 @@ IMAGE_RESULT_MAX_BYTES = 20 * 1024 * 1024
 IMAGE_THUMBNAIL_MAX_SIZE = 480
 IMAGE_THUMBNAIL_VERSION = 1
 IMAGE_THUMBNAIL_QUALITY = 78
+IMAGE_MODEL_CATEGORY_KEY = "image_model_categories"
+LEGACY_IMAGE_CHANNEL_CATEGORY_KEY = "image_channel_categories"
+IMAGE_MODEL_CATEGORIES = {"image", "text", "vision"}
+_IMAGE_MODEL_PATTERNS = (
+    "gpt-image",
+    "dall-e",
+    "stable-diffusion",
+    "sdxl",
+    "flux",
+    "midjourney",
+    "imagen",
+    "ideogram",
+    "seedream",
+    "seededit",
+    "kolors",
+    "wanx",
+    "cogview",
+    "hidream",
+    "recraft",
+    "qwen-image",
+    "image-gen",
+    "playground",
+    "nano-banana",
+)
+_TEXT_MODEL_PATTERNS = (
+    "gpt-",
+    "chatgpt",
+    "o1-",
+    "o3-",
+    "o4-",
+    "claude",
+    "gemini",
+    "deepseek",
+    "qwen",
+    "llama",
+    "mistral",
+    "mixtral",
+    "text-",
+    "embedding",
+    "rerank",
+    "tts",
+    "whisper",
+    "transcribe",
+    "speech",
+)
+_VISION_MODEL_PATTERNS = (
+    "vision",
+    "-vl",
+    "_vl",
+    "vl-",
+    "llava",
+    "pixtral",
+    "glm-4v",
+    "qwen-vl",
+    "omni",
+)
 IMAGE_PREVIEW_MAX_SIZE = 960
 IMAGE_PREVIEW_QUALITY = 76
 IMAGE_UPSTREAM_RESPONSE_MAX_BYTES = 100 * 1024 * 1024
@@ -299,7 +355,92 @@ def _read_png_size(data: bytes) -> tuple[int | None, int | None]:
     return None, None
 
 
-def _channel_dict(row: ImageChannel, include_secret: bool = False) -> dict:
+def _model_category_overrides(session) -> dict[str, str]:
+    row = session.get(AppSetting, (SYSTEM_COMPANY_ID, IMAGE_MODEL_CATEGORY_KEY))
+    if row is None:
+        legacy_row = session.get(AppSetting, (SYSTEM_COMPANY_ID, LEGACY_IMAGE_CHANNEL_CATEGORY_KEY))
+        legacy = _json(legacy_row.value, {}) if legacy_row else {}
+        if not isinstance(legacy, dict):
+            return {}
+        migrated: dict[str, str] = {}
+        for channel in session.scalars(select(ImageChannel)).all():
+            category = legacy.get(channel.id)
+            if category not in IMAGE_MODEL_CATEGORIES:
+                continue
+            for model in _channel_models(channel):
+                auto = _auto_model_category(model, channel.provider, channel.protocol or "")
+                if auto != category:
+                    migrated[model] = category
+        return migrated
+    stored = _json(row.value, {})
+    if not isinstance(stored, dict):
+        return {}
+    return {
+        str(model): category
+        for model, category in stored.items()
+        if category in IMAGE_MODEL_CATEGORIES
+    }
+
+
+def _save_model_category_overrides(session, value: dict[str, str]) -> None:
+    now_value = now()
+    row = session.get(AppSetting, (SYSTEM_COMPANY_ID, IMAGE_MODEL_CATEGORY_KEY))
+    encoded = json.dumps(value, ensure_ascii=False)
+    if row is None:
+        session.add(AppSetting(
+            company_id=SYSTEM_COMPANY_ID,
+            key=IMAGE_MODEL_CATEGORY_KEY,
+            value=encoded,
+            updated_at=now_value,
+        ))
+    else:
+        row.value = encoded
+        row.updated_at = now_value
+
+
+def _auto_model_category(model: str, provider: str = "", protocol: str = "") -> str:
+    normalized = _safe_text(model, 200).lower()
+    if provider == "fake" or protocol == "stable-diffusion":
+        return "image"
+    if any(pattern in normalized for pattern in _IMAGE_MODEL_PATTERNS):
+        return "image"
+    if any(pattern in normalized for pattern in _VISION_MODEL_PATTERNS):
+        return "vision"
+    if any(pattern in normalized for pattern in _TEXT_MODEL_PATTERNS):
+        return "text"
+    # 生图渠道中的自定义部署名通常不包含公开模型标识，默认按图片模型兼容。
+    return "image"
+
+
+def _channel_model_categories(
+    row: ImageChannel,
+    model_overrides: Optional[dict[str, str]] = None,
+) -> tuple[dict[str, dict], dict[str, str]]:
+    overrides = model_overrides or {}
+    resolved: dict[str, dict] = {}
+    manual: dict[str, str] = {}
+    for model in _channel_models(row):
+        override = overrides.get(model)
+        category = (
+            override
+            if override in IMAGE_MODEL_CATEGORIES
+            else _auto_model_category(model, row.provider, row.protocol or "")
+        )
+        resolved[model] = {
+            "category": category,
+            "source": "manual" if override else "auto",
+        }
+        if override:
+            manual[model] = override
+    return resolved, manual
+
+
+def _channel_dict(
+    row: ImageChannel,
+    include_secret: bool = False,
+    model_overrides: Optional[dict[str, str]] = None,
+) -> dict:
+    model_categories, manual_categories = _channel_model_categories(row, model_overrides)
     result = {
         "id": row.id,
         "name": row.name,
@@ -315,6 +456,8 @@ def _channel_dict(row: ImageChannel, include_secret: bool = False) -> dict:
         "base_url": row.base_url or "",
         "model": row.model,
         "models": _channel_models(row),
+        "model_categories": model_categories,
+        "model_category_overrides": manual_categories,
         "enabled": bool(row.enabled),
         "priority": row.priority,
         "health_status": row.health_status,
@@ -425,10 +568,14 @@ def _logical_model_dict(session, row: ImageLogicalModel) -> dict:
 
 def _sync_logical_models(session) -> list[ImageLogicalModel]:
     channels = session.scalars(select(ImageChannel).order_by(ImageChannel.priority, ImageChannel.created_at)).all()
+    overrides = _model_category_overrides(session)
     existing = {row.id: row for row in session.scalars(select(ImageLogicalModel)).all()}
     catalog: dict[str, list[ImageChannel]] = {}
     for channel in channels:
+        model_categories, _ = _channel_model_categories(channel, overrides)
         for model in _channel_models(channel):
+            if model_categories[model]["category"] != "image":
+                continue
             catalog.setdefault(model, []).append(channel)
 
     now_value = now()
@@ -461,13 +608,23 @@ def _sync_logical_models(session) -> list[ImageLogicalModel]:
 
     default_exists = any(row.is_default and row.enabled and row.id in catalog for row in existing.values())
     if not default_exists and catalog:
-        preferred = next((channel.model for channel in channels if channel.enabled and channel.model in catalog), next(iter(catalog)))
+        preferred = next(
+            (
+                model
+                for channel in channels
+                if channel.enabled
+                for model in _channel_models(channel)
+                if model in catalog
+            ),
+            next(iter(catalog)),
+        )
         default_row = existing[preferred]
         for row in existing.values():
             row.is_default = row.id == preferred
         default_row.is_default = True
     session.flush()
-    return sorted(existing.values(), key=lambda row: (not row.is_default, row.nickname.casefold(), row.id.casefold()))
+    active = [row for row in existing.values() if row.id in catalog]
+    return sorted(active, key=lambda row: (not row.is_default, row.nickname.casefold(), row.id.casefold()))
 
 
 def sync_logical_models() -> list[dict]:
@@ -480,18 +637,25 @@ def list_logical_models() -> list[dict]:
     with SessionLocal() as session:
         rows = session.scalars(select(ImageLogicalModel).order_by(ImageLogicalModel.is_default.desc(), ImageLogicalModel.nickname, ImageLogicalModel.id)).all()
         if rows:
-            return [_logical_model_dict(session, row) for row in rows]
+            active_rows = [row for row in rows if _logical_bindings(row)]
+            if active_rows:
+                return [_logical_model_dict(session, row) for row in active_rows]
         channels = session.scalars(select(ImageChannel).order_by(ImageChannel.priority, ImageChannel.created_at)).all()
+        overrides = _model_category_overrides(session)
         ephemeral: dict[str, list[ImageChannel]] = {}
         for channel in channels:
+            model_categories, _ = _channel_model_categories(channel, overrides)
             for model in _channel_models(channel):
+                if model_categories[model]["category"] != "image":
+                    continue
                 ephemeral.setdefault(model, []).append(channel)
+        first_image_model = next(iter(ephemeral), "")
         return [{
             "id": model,
             "model": model,
             "nickname": model,
             "enabled": True,
-            "is_default": bool(channels and model == channels[0].model),
+            "is_default": model == first_image_model,
             "capabilities": {},
             "fallback_chain": [],
             "base_points": 0,
@@ -518,6 +682,9 @@ def channel_capability_matrix() -> dict:
     for channel in channels:
         route_by_model = {item.get("model"): item for item in channel.get("model_routes") or []}
         for model in channel.get("models") or []:
+            model_meta = (channel.get("model_categories") or {}).get(model) or {}
+            if model_meta.get("category") != "image":
+                continue
             route = route_by_model.get(model)
             matching_logical = [
                 item for item in logical_models
@@ -866,7 +1033,32 @@ def list_channels() -> list[dict]:
     with SessionLocal.begin() as session:
         _refresh_expired_channel_cooldowns(session)
         rows = session.query(ImageChannel).order_by(ImageChannel.priority, ImageChannel.created_at).all()
-        return [_channel_dict(row) for row in rows]
+        overrides = _model_category_overrides(session)
+        return [
+            _channel_dict(row, model_overrides=overrides)
+            for row in rows
+        ]
+
+
+def _image_channel_view(channel: dict) -> Optional[dict]:
+    categories = channel.get("model_categories") or {}
+    image_models = [
+        model
+        for model in channel.get("models") or []
+        if (categories.get(model) or {}).get("category") == "image"
+    ]
+    if not image_models:
+        return None
+    result = dict(channel)
+    result["models"] = image_models
+    if result.get("model") not in image_models:
+        result["model"] = image_models[0]
+    result["model_routes"] = [
+        route
+        for route in channel.get("model_routes") or []
+        if route.get("model") in image_models
+    ]
+    return result
 
 
 def _read_image_studio_settings(session) -> dict:
@@ -992,16 +1184,21 @@ def save_image_studio_settings(payload: dict) -> dict:
 
 def availability() -> dict:
     channels = list_channels()
+    image_channels = [
+        image_channel
+        for row in channels
+        if (image_channel := _image_channel_view(row)) is not None
+    ]
     with SessionLocal() as session:
         points_rule = _image_points_rule(session)
         settings = _read_image_studio_settings(session)
-    configured_channels = [row for row in channels if row["enabled"] and row["models"]]
+    configured_channels = [row for row in image_channels if row["enabled"] and row["models"]]
     if not configured_channels:
         return {
             "configured": False,
             "available": False,
             "reason": "管理员尚未配置生图渠道。",
-            "channels": channels,
+            "channels": image_channels,
             "logical_models": [],
             "points": points_rule,
             "defaults": settings,
@@ -1039,7 +1236,7 @@ def availability() -> dict:
         "default_model_id": default_model_id,
         "defaults": defaults,
         "points": points_rule,
-        "channels": channels,
+        "channels": image_channels,
         "policy": {
             "daily_jobs": None,
             "max_active_jobs": IMAGE_ACTIVE_JOB_LIMIT,
@@ -1346,6 +1543,7 @@ def save_channel(payload: dict, channel_id: Optional[str] = None) -> dict:
     if query_path and query_path.count(":task_id") != 1:
         raise ImageStudioError("异步查询路径必须且只能包含一个 :task_id。", "IMAGE_CHANNEL_PATH_INVALID")
     with SessionLocal.begin() as session:
+        model_overrides = _model_category_overrides(session)
         row = session.get(ImageChannel, channel_id) if channel_id else None
         requested_model = _safe_text(payload.get("model"), 200)
         if "models" in payload:
@@ -1369,6 +1567,34 @@ def save_channel(payload: dict, channel_id: Optional[str] = None) -> dict:
         else:
             models.remove(model)
             models.insert(0, model)
+        raw_model_categories = payload.get("model_categories")
+        if raw_model_categories is not None:
+            if not isinstance(raw_model_categories, dict):
+                raise ImageStudioError("模型类型配置格式无效。", "IMAGE_MODEL_CATEGORY_INVALID")
+            for raw_model, raw_category in raw_model_categories.items():
+                model_name = _safe_text(raw_model, 200)
+                if model_name not in models:
+                    continue
+                category = _safe_text(raw_category, 24)
+                if category and category not in IMAGE_MODEL_CATEGORIES:
+                    raise ImageStudioError(
+                        f"模型「{model_name}」的类型无效。",
+                        "IMAGE_MODEL_CATEGORY_INVALID",
+                    )
+                if category:
+                    model_overrides[model_name] = category
+                else:
+                    model_overrides.pop(model_name, None)
+        for model_name in models:
+            category = model_overrides.get(model_name, "")
+            if (
+                category in {"text", "vision"}
+                and (provider == "fake" or protocol == "stable-diffusion")
+            ):
+                raise ImageStudioError(
+                    "本地模拟和 Stable Diffusion 渠道只能配置图片模型。",
+                    "IMAGE_MODEL_CATEGORY_PROTOCOL_INVALID",
+                )
         raw_model_routes = payload.get("model_routes") if "model_routes" in payload else [
             route for route in _channel_routes(row) if route.get("model") in models
         ]
@@ -1400,8 +1626,9 @@ def save_channel(payload: dict, channel_id: Optional[str] = None) -> dict:
             row.api_key_updated_at = now()
         row.updated_at = now()
         session.flush()
+        _save_model_category_overrides(session, model_overrides)
         _sync_logical_models(session)
-        return _channel_dict(row)
+        return _channel_dict(row, model_overrides=model_overrides)
 
 
 def _safe_channel_path(value: object) -> str:
@@ -1429,10 +1656,11 @@ def set_channel_enabled(channel_id: str, enabled: bool) -> dict:
         row = session.get(ImageChannel, channel_id)
         if not row:
             raise ImageStudioError("生图渠道不存在。", "IMAGE_CHANNEL_NOT_FOUND")
+        model_overrides = _model_category_overrides(session)
         row.enabled = bool(enabled)
         row.updated_at = now()
         _sync_logical_models(session)
-        return _channel_dict(row)
+        return _channel_dict(row, model_overrides=model_overrides)
 
 
 def _channel_auth_headers(api_key: str, auth_mode: str = "bearer", auth_header: str = "", auth_prefix: str = "") -> dict[str, str]:
@@ -1571,6 +1799,7 @@ def probe_channel_models(channel_id: str, sync_models: bool = False) -> dict:
         row = session.get(ImageChannel, channel_id)
         if row is None:
             raise ImageStudioError("生图渠道不存在。", "IMAGE_CHANNEL_NOT_FOUND")
+        model_overrides = _model_category_overrides(session)
         row.last_probe_at = now()
         row.last_probe_ok = probe_ok
         row.last_probe_message = message[:500]
@@ -1581,24 +1810,37 @@ def probe_channel_models(channel_id: str, sync_models: bool = False) -> dict:
             row.models_json = json.dumps(ordered_models, ensure_ascii=False)
         row.updated_at = now()
         _sync_logical_models(session)
-        channel = _channel_dict(row)
+        channel = _channel_dict(row, model_overrides=model_overrides)
     return {"ok": probe_ok, "message": message, "models": channel["models"], "channel": channel}
 
 
 def _choose_channel(session, model: str = "") -> ImageChannel:
     _refresh_expired_channel_cooldowns(session)
+    overrides = _model_category_overrides(session)
     rows = session.query(ImageChannel).filter(
         ImageChannel.enabled.is_(True),
         ImageChannel.health_status.in_(("healthy", "degraded")),
     ).order_by(ImageChannel.priority, ImageChannel.created_at).all()
-    if not rows:
+    eligible: list[tuple[ImageChannel, list[str]]] = []
+    for row in rows:
+        categories, _ = _channel_model_categories(row, overrides)
+        image_models = [
+            name for name, meta in categories.items()
+            if meta.get("category") == "image"
+        ]
+        if image_models:
+            eligible.append((row, image_models))
+    if not eligible:
         raise ImageStudioError("管理员尚未配置生图渠道。", "IMAGE_CHANNEL_UNAVAILABLE")
     if model:
-        for row in rows:
-            if model in _channel_models(row):
+        for row, image_models in eligible:
+            if model in image_models:
                 return row
         raise ImageStudioError("所选模型未绑定到已启用的渠道。", "IMAGE_MODEL_UNAVAILABLE")
-    return rows[0]
+    return next(
+        (row for row, image_models in eligible if row.model in image_models),
+        eligible[0][0],
+    )
 
 
 def _model_supports_request(model: ImageLogicalModel, params: dict) -> bool:
@@ -1624,7 +1866,19 @@ def _choose_logical_route(session, requested_model: str, params: dict) -> tuple[
     )
     if requested is None:
         channel = _choose_channel(session, requested_model)
-        return channel, requested_model or channel.model, None, None
+        if requested_model:
+            model_name = requested_model
+        else:
+            categories, _ = _channel_model_categories(
+                channel,
+                _model_category_overrides(session),
+            )
+            image_models = [
+                name for name, meta in categories.items()
+                if meta.get("category") == "image"
+            ]
+            model_name = channel.model if channel.model in image_models else image_models[0]
+        return channel, model_name, None, None
 
     pending = [requested.id]
     visited: set[str] = set()

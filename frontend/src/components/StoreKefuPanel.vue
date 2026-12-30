@@ -508,7 +508,7 @@ onUnmounted(stopPolling)
     </el-card>
 
     <!-- 商品列表 -->
-    <el-table v-if="rows.length" :data="rows" row-key="data_id" stripe class="rows-table">
+    <el-table v-if="rows.length" :data="rows" row-key="data_id" stripe scrollbar-always-on class="rows-table">
       <el-table-column label="图" width="64">
         <template #default="scope">
           <el-image
@@ -659,24 +659,36 @@ onUnmounted(stopPolling)
   min-height: 72px;
 }
 
+.tool-grid > .el-empty {
+  grid-column: 1 / -1;
+}
+
 .tool-card {
   text-align: left;
   padding: 12px 14px;
-  border: 1px solid var(--border, #e5e7eb);
-  border-radius: 12px;
-  background: #fff;
+  border: 1px solid var(--tb-color-border, #e4e7ec);
+  border-radius: var(--tb-radius-lg, 12px);
+  background: var(--tb-color-surface, #fff);
+  box-shadow: var(--tb-shadow-xs, 0 1px 2px rgba(16, 24, 40, .05));
   cursor: pointer;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease;
+  transition: border-color var(--tb-motion-fast, 120ms) ease, box-shadow var(--tb-motion-base, 180ms) ease, transform var(--tb-motion-base, 180ms) var(--tb-ease-out, ease);
 }
 
 .tool-card:hover {
-  border-color: var(--primary, #2563eb);
+  border-color: rgba(37, 99, 235, .3);
+  box-shadow: var(--tb-shadow-md, 0 8px 24px rgba(16, 24, 40, .08));
   transform: translateY(-1px);
 }
 
 .tool-card.active {
-  border-color: var(--primary, #2563eb);
+  border-color: var(--tb-color-primary, #2563eb);
+  background: var(--tb-color-primary-softer, #f5f8ff);
   box-shadow: 0 4px 14px rgba(37, 99, 235, 0.12);
+}
+
+.tool-card:focus-visible {
+  outline: 2px solid rgba(37, 99, 235, .32);
+  outline-offset: 2px;
 }
 
 .tool-card.muted {
@@ -696,17 +708,17 @@ onUnmounted(stopPolling)
   flex-wrap: wrap;
   gap: 8px;
   margin: 8px 0 0;
-  color: var(--text-muted, #6b7280);
+  color: var(--tb-color-text-muted, #667085);
   font-size: 12px;
 }
 
 .tool-card__off {
-  color: #b45309;
+  color: var(--tb-color-warning, #d97706);
 }
 
 .batch-card,
 .misc-card {
-  border-radius: 12px;
+  border-radius: var(--tb-radius-lg, 12px);
 }
 
 .card-header {
@@ -718,12 +730,13 @@ onUnmounted(stopPolling)
 }
 
 .card-title {
+  color: var(--tb-color-text-strong, #101828);
   font-size: 13px;
   font-weight: 600;
 }
 
 .card-hint {
-  color: var(--text-muted, #6b7280);
+  color: var(--tb-color-text-muted, #667085);
   font-size: 12px;
 }
 
@@ -765,15 +778,15 @@ onUnmounted(stopPolling)
 }
 
 .progress-meta .ok {
-  color: #16855b;
+  color: var(--tb-color-success, #16855b);
 }
 
 .progress-meta .bad {
-  color: #c2410c;
+  color: var(--tb-color-danger, #d92d20);
 }
 
 .progress-meta .awaiting {
-  color: #b45309;
+  color: var(--tb-color-warning, #d97706);
 }
 
 .rows-table {
@@ -789,20 +802,20 @@ onUnmounted(stopPolling)
 }
 
 .row-thumb--empty {
-  border: 1px dashed var(--border, #e5e7eb);
+  border: 1px dashed var(--tb-color-border-strong, #d0d5dd);
 }
 
 .mono {
-  font-family: Consolas, Menlo, monospace;
+  font-family: var(--tb-font-mono, Consolas, monospace);
   font-size: 12px;
 }
 
 .row-error {
-  color: #c2410c;
+  color: var(--tb-color-danger, #d92d20);
 }
 
 .misc-hint {
-  color: #b45309;
+  color: var(--tb-color-warning, #d97706);
   font-size: 12px;
   line-height: 1.6;
 }
@@ -811,9 +824,9 @@ onUnmounted(stopPolling)
   display: flex;
   flex-wrap: wrap;
   gap: 12px;
-  color: var(--text-muted, #6b7280);
+  color: var(--tb-color-text-muted, #667085);
   font-size: 12px;
-  font-family: Consolas, Menlo, monospace;
+  font-family: var(--tb-font-mono, Consolas, monospace);
 }
 
 .msg-list {
@@ -830,8 +843,9 @@ onUnmounted(stopPolling)
   gap: 8px;
   align-items: flex-start;
   padding: 6px 8px;
-  border-radius: 8px;
-  background: #f9fafb;
+  border-radius: var(--tb-radius-sm, 8px);
+  background: var(--tb-color-surface-subtle, #f8fafc);
+  border: 1px solid var(--tb-color-border-subtle, #edf0f4);
   font-size: 12px;
 }
 

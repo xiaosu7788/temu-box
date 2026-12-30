@@ -92,7 +92,6 @@ onMounted(() => { if (props.regionCode) void load() })
       <div class="section-heading">
         <div class="title-with-badge">
           <h2>{{ props.mode === 'order' ? '当前成本计算规则' : '当前活动价计算规则' }}</h2>
-          <span class="admin-param-hint">后台统一配置，仅供核对</span>
         </div>
         <div class="heading-actions">
           <el-button v-if="settings" text size="small" type="primary" :icon="ArrowUp" @click="toggleCollapse">
@@ -203,7 +202,7 @@ onMounted(() => { if (props.regionCode) void load() })
 
 <style scoped>
 .calculation-rules-band {
-  transition: all 0.25s ease;
+  transition: border-color var(--tb-motion-base, 180ms) ease, box-shadow var(--tb-motion-base, 180ms) ease;
 }
 
 .calculation-rules-band.is-collapsed {
@@ -214,11 +213,6 @@ onMounted(() => { if (props.regionCode) void load() })
   display: flex;
   align-items: baseline;
   gap: 10px;
-}
-
-.admin-param-hint {
-  font-size: 12px;
-  color: var(--text-muted, #667085);
 }
 
 .heading-actions {
@@ -248,12 +242,13 @@ onMounted(() => { if (props.regionCode) void load() })
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 8px;
-  background: #eff6ff;
-  color: #2563eb;
+  padding: 4px 8px;
+  background: var(--tb-color-primary-soft, #eef4ff);
+  color: var(--tb-color-primary, #2563eb);
   font-size: 12px;
   font-weight: 600;
-  border-radius: 4px;
+  border: 1px solid rgba(37, 99, 235, .1);
+  border-radius: 6px;
 }
 
 .collapsed-summary {
@@ -265,19 +260,19 @@ onMounted(() => { if (props.regionCode) void load() })
 }
 
 .formula-chip {
-  color: var(--text-muted, #667085);
-  background: var(--surface-subtle, #fafbfc);
-  padding: 2px 8px;
-  border: 1px solid var(--border, #dfe3e8);
-  border-radius: 4px;
+  color: var(--tb-color-text-muted, #667085);
+  background: var(--tb-color-surface-subtle, #f8fafc);
+  padding: 3px 8px;
+  border: 1px solid var(--tb-color-border, #e4e7ec);
+  border-radius: 6px;
 }
 
 .metric-chip {
-  color: var(--text-regular, #344054);
+  color: var(--tb-color-text, #344054);
 }
 
 .metric-chip strong {
-  color: var(--text-strong, #18212f);
+  color: var(--tb-color-text-strong, #101828);
   font-variant-numeric: tabular-nums;
 }
 
@@ -285,7 +280,7 @@ onMounted(() => { if (props.regionCode) void load() })
   display: flex;
   align-items: center;
   gap: 5px;
-  color: var(--primary, #2563eb);
+  color: var(--tb-color-primary, #2563eb);
   font-size: 12px;
   font-weight: 600;
 }

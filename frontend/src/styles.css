@@ -40,11 +40,15 @@
 }
 
 * { box-sizing: border-box; }
-/* 统一隐藏滚动条，保留滚轮、触摸和拖拽滚动能力。 */
-* { scrollbar-width: none; -ms-overflow-style: none; }
-*::-webkit-scrollbar { display: none; width: 0; height: 0; }
-html { scrollbar-gutter: auto; }
-.el-scrollbar__bar { display: none !important; }
+/* 统一轻量滚动条：容器保持可滚动提示，Element Plus 内部继续使用自己的悬浮滚动条。 */
+* { scrollbar-width: thin; scrollbar-color: #cbd5e1 transparent; }
+*::-webkit-scrollbar { width: 8px; height: 8px; }
+*::-webkit-scrollbar-track { background: transparent; }
+*::-webkit-scrollbar-thumb { background: #cbd5e1; border: 2px solid transparent; border-radius: 999px; background-clip: content-box; }
+*::-webkit-scrollbar-thumb:hover { background: #94a3b8; border: 2px solid transparent; background-clip: content-box; }
+html { scrollbar-gutter: stable; }
+.el-scrollbar__wrap { scrollbar-width: none; -ms-overflow-style: none; }
+.el-scrollbar__wrap::-webkit-scrollbar { width: 0; height: 0; }
 /* 库存表需要常驻横向滚动条，避免被全局隐藏规则吃掉。 */
 .inventory-table-scroll .el-scrollbar__bar { display: block !important; }
 .inventory-table-scroll .el-scrollbar__bar.is-horizontal { height: 10px; bottom: 2px; }
@@ -182,6 +186,7 @@ a:focus-visible {
 
 /* 后台内容区统一页头：标题 + 一句话说明 + 右侧操作 */
 .admin-page-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; margin-bottom: 20px; }
+.admin-page-header--actions-only { justify-content: flex-end; margin-bottom: 12px; }
 .admin-page-header-copy { min-width: 0; }
 .admin-page-header h2 { margin: 0; font-size: 17px; line-height: 1.4; color: var(--text-strong); }
 .admin-page-header p { margin: 5px 0 0; color: var(--text-muted); font-size: 13px; line-height: 1.5; }
@@ -258,6 +263,7 @@ a:focus-visible {
 .compact-band { padding-block: 16px; }
 
 .section-heading { margin-bottom: 20px; display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; }
+.section-heading--actions-only { justify-content: flex-end; }
 .section-heading h2 { margin: 0; font-size: 17px; line-height: 1.4; letter-spacing: 0; }
 .section-heading p { margin: 5px 0 0; color: var(--muted); font-size: 13px; }
 .upload-grid { min-width: 720px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
@@ -379,6 +385,7 @@ a:focus-visible {
 .inventory-module { width: 100%; }
 .inventory-tabs { width: 100%; }
 .inventory-tabs > .el-tabs__content { overflow: visible; }
+.inventory-tabs--single > .el-tabs__header { display: none; }
 .inventory-tabs .section-band:last-child { margin-bottom: 0; }
 .inventory-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .inventory-actions .el-upload { display: inline-flex; }
@@ -394,11 +401,11 @@ a:focus-visible {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-  padding: 8px 14px;
+  padding: 10px 14px;
   background: #fff;
   border: 1px solid var(--border);
-  border-radius: 8px;
-  box-shadow: 0 1px 3px rgba(16, 24, 40, .04), 0 1px 2px rgba(16, 24, 40, .02);
+  border-radius: 12px;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, .03), 0 6px 18px rgba(16, 24, 40, .04);
 }
 .inventory-toolbar .el-input { width: min(340px, 100%); }
 .inventory-toolbar__actions {
@@ -419,6 +426,8 @@ a:focus-visible {
 .inventory-tabs--fixed .inventory-search-row { flex: 0 0 auto; }
 .inventory-table-scroll { min-height: 0; flex: 1 1 auto; overflow: hidden; }
 .inventory-pagination { flex: 0 0 auto; margin-bottom: 0; padding-top: 2px; background: white; }
+.inventory-pagination-bar { flex: 0 0 auto; display: flex; align-items: center; justify-content: flex-end; gap: 12px; padding-top: 4px; }
+.inventory-total { color: #667085; font-size: 13px; white-space: nowrap; }
 .inventory-tabs--fixed > .el-tabs__header { flex: 0 0 auto; }
 .admin-inventory-page--fixed { height: 100%; min-height: 0; display: flex; flex-direction: column; gap: 8px; overflow: hidden; }
 .admin-inventory-page--fixed > .section-band { margin-bottom: 0; }
@@ -578,43 +587,6 @@ a:focus-visible {
 .activity-task-id { color: var(--text-placeholder); font-size: 12px; }
 .table-muted { color: var(--text-placeholder); font-size: 12px; }
 .auth-shell { position: fixed; inset: 0; z-index: 100; width: 100%; height: 100vh; height: 100dvh; display: grid; place-items: center; padding: 32px; overflow: hidden; background: #eef2f6; }
-.auth-panel { width: min(980px, 100%); height: min(680px, calc(100dvh - 64px)); min-height: 0; display: grid; grid-template-columns: minmax(280px, .92fr) minmax(360px, 1.08fr); overflow: hidden; background: white; border: 1px solid #d8dee7; border-radius: 8px; box-shadow: 0 22px 55px rgba(16, 24, 40, .12); }
-.auth-context { position: relative; min-width: 0; padding: 42px; display: flex; flex-direction: column; overflow: hidden; color: #f8fafc; background: var(--surface-sidebar); }
-
-.auth-brand { display: flex; align-items: center; gap: 12px; }
-.auth-brand .brand-mark, .auth-mobile-brand .brand-mark { width: 40px; height: 40px; display: grid; place-items: center; flex: 0 0 40px; color: white; background: var(--primary); border-radius: 7px; font-size: 19px; }
-.auth-brand strong, .auth-brand small, .auth-mobile-brand strong, .auth-mobile-brand small { display: block; }
-.auth-brand strong, .auth-mobile-brand strong { font-size: 16px; letter-spacing: 0; }
-.auth-brand small, .auth-mobile-brand small { margin-top: 3px; color: var(--text-placeholder); font-size: 12px; letter-spacing: 0; }
-.auth-context-copy { position: relative; z-index: 1; margin-top: 92px; max-width: 330px; }
-.auth-context-copy > span { color: #8eb4ff; font-size: 12px; font-weight: 600; }
-.auth-context-copy h1 { margin: 12px 0 14px; font-size: 31px; line-height: 1.3; letter-spacing: 0; }
-.auth-context-copy p { margin: 0; color: #b8c1ce; font-size: 14px; line-height: 1.7; }
-.auth-data-preview { position: relative; z-index: 1; width: min(310px, 100%); margin-top: 42px; border: 1px solid #354151; border-radius: 7px; overflow: hidden; }
-.auth-data-preview > div { min-height: 42px; display: grid; grid-template-columns: 1.3fr .8fr .7fr; align-items: center; gap: 18px; padding: 0 14px; border-bottom: 1px solid #303b4a; }
-.auth-data-preview > div:last-child { border-bottom: 0; }
-.auth-data-preview i { display: block; height: 6px; background: #3c4858; border-radius: 2px; }
-.auth-data-preview > div:first-child i { background: #537bc9; }
-.auth-context-footer { position: relative; z-index: 1; margin-top: auto; color: #788496; font-size: 12px; }
-.auth-form-panel { min-width: 0; padding: 48px clamp(38px, 5vw, 68px); display: flex; flex-direction: column; justify-content: center; }
-.auth-mobile-brand { display: none; align-items: center; gap: 11px; }
-.auth-mode-switch { width: 100%; height: 44px; padding: 3px; display: grid; grid-template-columns: 1fr 1fr; gap: 3px; background: #eef1f5; border: 1px solid #e1e6ed; border-radius: 7px; }
-.auth-mode-switch button { min-width: 0; padding: 0 12px; color: var(--text-muted); background: transparent; border: 0; border-radius: 5px; cursor: pointer; font-size: 13px; font-weight: 600; }
-.auth-mode-switch button.active { color: var(--text-strong); background: #fff; box-shadow: 0 1px 4px rgba(16, 24, 40, .1); }
-.auth-heading { margin: 32px 0 24px; }
-.auth-heading h1 { margin: 0; color: var(--text-strong); font-size: 27px; line-height: 1.25; letter-spacing: 0; }
-.auth-heading p { margin: 8px 0 0; color: var(--muted); font-size: 13px; line-height: 1.6; }
-.auth-form .el-form-item { margin-bottom: 20px; }
-.auth-form .el-form-item__label { height: auto; padding: 0 0 7px; color: var(--text-regular); font-size: 12px; font-weight: 600; line-height: 1.3; }
-.auth-form .el-input__wrapper { min-height: 46px; padding-inline: 13px; border-radius: 6px; box-shadow: 0 0 0 1px #d8dee7 inset; }
-.auth-form .el-input__wrapper:hover { box-shadow: 0 0 0 1px #aab4c2 inset; }
-.auth-form .el-input__wrapper.is-focus { box-shadow: 0 0 0 1px var(--primary) inset, 0 0 0 3px rgba(37, 99, 235, .1); }
-.auth-field-hint { width: 100%; margin-top: 6px; color: var(--text-placeholder); font-size: 12px; }
-.auth-feedback { margin: -2px 0 16px; border-radius: 6px; }
-.auth-feedback .el-alert__title { line-height: 1.5; }
-.auth-submit { width: 100%; min-height: 46px; margin-top: 2px; border-radius: 6px; font-weight: 600; }
-.auth-review-note { margin: 18px 0 0; display: flex; align-items: center; justify-content: center; gap: 6px; color: #7a8493; font-size: 12px; }
-.auth-review-note .el-icon { font-size: 13px; }
 .admin-page { width: 100%; }
 .admin-home { width: 100%; max-width: none; }
 .admin-module-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); gap: 16px; }
@@ -665,18 +637,6 @@ a:focus-visible {
 
 @media (min-width: 721px) and (max-height: 760px) {
   .auth-shell { padding: 20px; }
-  .auth-panel { height: calc(100dvh - 40px); }
-  .auth-context { padding: 30px 34px; }
-  .auth-context-copy { margin-top: 48px; }
-  .auth-context-copy h1 { font-size: 27px; }
-  .auth-data-preview { margin-top: 26px; }
-  .auth-data-preview > div { min-height: 36px; }
-  .auth-form-panel { padding-block: 28px; }
-  .auth-heading { margin: 22px 0 18px; }
-  .auth-form .el-form-item { margin-bottom: 15px; }
-  .auth-form .el-input__wrapper { min-height: 42px; }
-  .auth-submit { min-height: 42px; }
-  .auth-review-note { margin-top: 12px; }
 }
 @media (max-width: 1280px) and (min-width: 721px) {
   .inventory-topbar-actions { gap: 8px; }
@@ -741,17 +701,6 @@ a:focus-visible {
   .region-create-grid { grid-template-columns: 1fr; gap: 0; }
   .section-band > .el-table { min-width: 680px; }
   .auth-shell { padding: 0; background: white; }
-  .auth-panel { width: 100%; height: 100%; min-height: 0; grid-template-columns: 1fr; border: 0; border-radius: 0; box-shadow: none; }
-  .auth-context { display: none; }
-  .auth-form-panel { padding: 24px 20px; justify-content: flex-start; overflow: hidden; }
-  .auth-mobile-brand { margin-bottom: 24px; display: flex; }
-  .auth-mode-switch { margin-top: 2px; }
-  .auth-heading { margin: 20px 0 18px; }
-  .auth-heading h1 { font-size: 25px; }
-  .auth-form .el-form-item { margin-bottom: 14px; }
-  .auth-form .el-input__wrapper { min-height: 42px; }
-  .auth-submit { min-height: 42px; }
-  .auth-review-note { margin-top: 12px; }
   .settings-grid { grid-template-columns: 1fr; }
   .admin-module-grid, .settings-category-grid { grid-template-columns: 1fr; }
   .admin-activity-rule-grid { grid-template-columns: 1fr; }

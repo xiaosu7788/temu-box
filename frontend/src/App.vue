@@ -52,6 +52,7 @@ const paletteOpen = ref(false)
 const displayName = computed(() => user.value?.display_name || user.value?.username || '')
 const avatarText = computed(() => [...displayName.value][0]?.toUpperCase() || '用')
 const fixedDataPage = computed(() => route.path === '/inventory')
+const imageWorkbenchPage = computed(() => route.path === '/image' || route.path.startsWith('/image/'))
 const showRegionPicker = computed(() => route.path === '/orders' || route.path === '/activities')
 const regionModule = computed<'orders' | 'activities' | undefined>(() => route.path === '/orders' ? 'orders' : route.path === '/activities' ? 'activities' : undefined)
 watch(regionModule, (module, previous) => {
@@ -310,6 +311,7 @@ onBeforeUnmount(() => {
 
 <template>
   <el-config-provider :locale="zhCn">
+  <a v-if="user" class="skip-link" href="#main-content">跳到主要内容</a>
   <div v-if="!authLoading && !user && backendUnavailable" class="auth-shell backend-reconnect-shell">
     <section class="backend-reconnect-card">
       <div class="backend-reconnect-mark">API</div>
@@ -330,7 +332,7 @@ onBeforeUnmount(() => {
     <router-view />
   </AdminLayout>
   <div v-else-if="user" class="app-shell" :class="{ 'is-sidebar-collapsed': sidebarCollapsed }">
-    <aside class="sidebar" :class="{ open: mobileMenu, 'is-collapsed': sidebarCollapsed }">
+    <aside id="app-sidebar" class="sidebar" :class="{ open: mobileMenu, 'is-collapsed': sidebarCollapsed }">
       <div class="brand">
         <div class="brand-mark"><el-icon><Collection /></el-icon></div>
         <div class="brand-copy">
@@ -356,6 +358,7 @@ onBeforeUnmount(() => {
             :class="{ active: isActive(item) }"
             :title="item.label"
             type="button"
+            :aria-current="isActive(item) ? 'page' : undefined"
             @click="navigate(item.path)"
           >
             <el-icon><component :is="item.icon" /></el-icon>
@@ -382,6 +385,7 @@ onBeforeUnmount(() => {
                 class="nav-item nav-item--child"
                 :class="{ active: route.path === child.path }"
                 type="button"
+                :aria-current="route.path === child.path ? 'page' : undefined"
                 @click="navigate(child.path)"
               >
                 <span class="nav-item__label">{{ child.label }}</span>
@@ -391,7 +395,7 @@ onBeforeUnmount(() => {
         </template>
       </nav>
       <div class="sidebar-footer">
-        <button v-if="hasAnyAdminAccess()" class="nav-item sidebar-admin" :class="{ active: route.path.startsWith('/admin') }" title="后台管理" type="button" @click="navigate(firstAllowedAdminPath() || '/admin')">
+        <button v-if="hasAnyAdminAccess()" class="nav-item sidebar-admin" :class="{ active: route.path.startsWith('/admin') }" title="后台管理" type="button" :aria-current="route.path.startsWith('/admin') ? 'page' : undefined" @click="navigate(firstAllowedAdminPath() || '/admin')">
           <el-icon><Setting /></el-icon><span class="nav-item__label">后台管理</span>
         </button>
         <div class="sidebar-status">
@@ -403,7 +407,7 @@ onBeforeUnmount(() => {
 
     <div class="workspace">
       <header class="topbar">
-        <el-button class="menu-button" :icon="MenuIcon" circle @click="mobileMenu = !mobileMenu" />
+        <el-button class="menu-button" :icon="MenuIcon" circle aria-label="打开导航菜单" aria-controls="app-sidebar" :aria-expanded="mobileMenu" @click="mobileMenu = !mobileMenu" />
         <nav class="admin-breadcrumb" aria-label="当前位置">
           <span class="breadcrumb-root">Temu-Box</span>
           <el-icon class="breadcrumb-sep"><ArrowRight /></el-icon>
@@ -441,7 +445,7 @@ onBeforeUnmount(() => {
           </el-dropdown>
         </div>
       </header>
-      <main class="page-content" :class="{ 'page-content--fixed': fixedDataPage, 'page-content--inventory': inventoryPage, 'page-content--image': route.path === '/image' || route.path === '/image/ecom' }">
+      <main id="main-content" class="page-content" :class="{ 'page-content--fixed': fixedDataPage, 'page-content--inventory': inventoryPage, 'page-content--image': imageWorkbenchPage }">
         <!-- 页面本身按权限渲染，不再整页替换（无权限的地址由路由守卫处理） -->
         <router-view />
       </main>
@@ -525,31 +529,41 @@ onBeforeUnmount(() => {
 
 .nav-caret {
   font-size: 13px !important;
-  opacity: 0.7;
-  transition: transform 0.18s ease;
+  opacity: 0.6;
+  transition: transform 0.18s cubic-bezier(.22, 1, .36, 1), opacity 0.12s ease;
 }
 
 .nav-caret.is-open {
   transform: rotate(90deg);
+  opacity: 0.95;
 }
 
 .nav-children {
   display: grid;
-  gap: 3px;
-  margin: 2px 0 4px 22px;
-  padding-left: 8px;
-  border-left: 1px solid #2b3543;
+  gap: 2px;
+  margin: 2px 0 6px 18px;
+  padding-left: 10px;
+  border-left: 1px solid rgba(148, 163, 184, 0.18);
 }
 
 .nav-item--child {
-  height: 34px;
+  height: 32px;
   padding: 0 10px;
-  font-size: 13px;
+  font-size: 12.5px;
   color: #98a2b3;
+  border-radius: 7px;
+  transition: color 0.12s ease, background-color 0.12s ease;
 }
 
 .nav-item--child:hover {
   color: #fff;
+  background: rgba(148, 163, 184, 0.08);
+}
+
+.nav-item--child.active {
+  color: #fff;
+  background: rgba(59, 130, 246, 0.16);
+  font-weight: 600;
 }
 
 

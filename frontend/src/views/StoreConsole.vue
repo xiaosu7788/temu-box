@@ -461,7 +461,7 @@ onUnmounted(() => {
   </div>
     <el-dialog v-model="switchVisible" title="店铺账号库" width="min(560px, calc(100vw - 32px))">
       <div v-loading="accountsLoading">
-        <el-table :data="accounts" size="small" empty-text="还没有保存的店铺账号">
+        <el-table :data="accounts" size="small" empty-text="还没有保存的店铺账号" scrollbar-always-on>
           <el-table-column label="店铺" min-width="180">
             <template #default="scope">
               <div class="acct-main">
@@ -511,7 +511,7 @@ onUnmounted(() => {
 .store-page {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
   width: 100%;
   max-width: none;
 }
@@ -523,12 +523,14 @@ onUnmounted(() => {
 .store-login {
   display: flex;
   justify-content: center;
-  padding: 24px 0;
+  padding: 20px 0;
 }
 
 .store-login__card {
   width: min(460px, 100%);
-  border-radius: 16px;
+  border: 1px solid var(--tb-color-border, #e4e7ec);
+  border-radius: 18px;
+  box-shadow: var(--tb-shadow-md, 0 8px 24px rgba(16, 24, 40, .08));
 }
 
 .store-login__head {
@@ -540,18 +542,20 @@ onUnmounted(() => {
 
 .store-login__icon {
   font-size: 28px;
-  color: #2563eb;
+  color: var(--tb-color-primary, #2563eb);
   margin-top: 4px;
 }
 
 .store-login__head h2 {
   margin: 0 0 6px;
+  color: var(--tb-color-text-strong, #101828);
   font-size: 18px;
+  letter-spacing: -.01em;
 }
 
 .store-login__head p {
   margin: 0;
-  color: #6b7280;
+  color: var(--tb-color-text-muted, #667085);
   font-size: 13px;
   line-height: 1.5;
 }
@@ -571,19 +575,19 @@ onUnmounted(() => {
   align-items: center;
   gap: 8px;
   font-size: 13px;
-  color: #374151;
+  color: var(--tb-color-text, #344054);
   margin-top: 4px;
 }
 
 .store-login__hint {
   margin: 6px 0 0;
-  color: #b45309;
+  color: var(--tb-color-warning, #d97706);
   font-size: 12px;
 }
 
 .store-login__tip {
   margin: 14px 0 0;
-  color: #9ca3af;
+  color: var(--tb-color-text-placeholder, #98a2b3);
   font-size: 12px;
   line-height: 1.6;
 }
@@ -595,7 +599,7 @@ onUnmounted(() => {
 }
 
 .acct-sub {
-  color: var(--muted, #6b7280);
+  color: var(--tb-color-text-muted, #667085);
   font-size: 12px;
 }
 
@@ -608,7 +612,7 @@ onUnmounted(() => {
 }
 
 .store-login__accounts-title {
-  color: var(--muted, #6b7280);
+  color: var(--tb-color-text-muted, #667085);
   font-size: 12px;
 }
 
@@ -617,15 +621,22 @@ onUnmounted(() => {
   align-items: center;
   gap: 10px;
   width: 100%;
-  padding: 6px 12px;
-  background: var(--surface-subtle, #f8fafc);
-  border: 1px solid var(--border, #e5e7eb);
-  border-radius: 8px;
+  padding: 9px 12px;
+  background: var(--tb-color-surface, #fff);
+  border: 1px solid var(--tb-color-border, #e4e7ec);
+  border-radius: var(--tb-radius-md, 10px);
+  transition: border-color var(--tb-motion-fast, 120ms) ease, background-color var(--tb-motion-fast, 120ms) ease, box-shadow var(--tb-motion-fast, 120ms) ease;
+}
+
+.store-account:hover {
+  border-color: rgba(37, 99, 235, .26);
+  background: var(--tb-color-primary-softer, #f5f8ff);
+  box-shadow: var(--tb-shadow-xs, 0 1px 2px rgba(16, 24, 40, .05));
 }
 
 .store-account__icon {
   font-size: 16px;
-  color: #2563eb;
+  color: var(--tb-color-primary, #2563eb);
 }
 
 .store-account__body {
@@ -637,14 +648,15 @@ onUnmounted(() => {
 
 .store-account__name {
   font-size: 13px;
-  color: var(--text, #111827);
+  color: var(--tb-color-text-strong, #101828);
+  font-weight: 500;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .store-account__sub {
-  color: var(--muted, #6b7280);
+  color: var(--tb-color-text-muted, #667085);
   font-size: 12px;
 }
 
@@ -659,7 +671,7 @@ onUnmounted(() => {
   gap: 10px;
   height: 28px;
   font-size: 12px;
-  color: var(--muted, #6b7280);
+  color: var(--tb-color-text-muted, #667085);
 }
 
 .store-bar__main {
@@ -671,17 +683,17 @@ onUnmounted(() => {
 
 .store-bar__icon {
   font-size: 15px;
-  color: #2563eb;
+  color: var(--tb-color-primary, #2563eb);
 }
 
 .store-bar__account {
   margin-left: 8px;
-  color: #6b7280;
+  color: var(--tb-color-text, #344054);
   font-size: 13px;
 }
 
 .store-bar__expire {
-  color: #9ca3af;
+  color: var(--tb-color-text-placeholder, #98a2b3);
   font-size: 12px;
 }
 

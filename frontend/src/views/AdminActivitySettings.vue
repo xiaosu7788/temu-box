@@ -106,10 +106,7 @@ onMounted(bootstrap)
 <template>
   <div class="admin-page admin-activity-settings-page">
     <section class="section-band">
-      <div class="section-heading">
-        <div class="subpage-title">
-          <div><h2>批量报活动设置</h2><p>配置用户未启用自定义格式时使用的默认SKC识别规则</p></div>
-        </div>
+      <div class="section-heading section-heading--actions-only">
         <div class="admin-settings-actions">
           <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
           <el-button type="primary" :icon="Select" :loading="saving" :disabled="!loaded || !rulesValid" @click="save">保存默认格式</el-button>
