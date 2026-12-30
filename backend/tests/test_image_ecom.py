@@ -3890,6 +3890,162 @@ def test_ecom_assistant_parses_fenced_json_and_ignores_unknown_slots(monkeypatch
         image_studio.delete_channel(channel["id"])
 
 
+def test_extract_json_object_handles_wrappers_comments_and_literal_newlines():
+    raw = """策划结果如下：
+```json
+{
+  "title": "测试方案", // 模型自行添加的注释
+  "slots": [
+    {
+      "slot_key": "hero-01",
+      "note": "第一行
+第二行",
+    },
+  ],
+}
+```
+已完成。"""
+    parsed = image_ecom._extract_json_object(raw)
+    assert parsed["title"] == "测试方案"
+    assert parsed["slots"][0]["slot_key"] == "hero-01"
+    assert parsed["slots"][0]["note"] == "第一行\n第二行"
+
+    multiple = '示例 {"ok": false}\n最终结果：{"slots":[{"slot_key":"detail-01"}]}\n结束'
+    assert image_ecom._extract_json_object(multiple) == {
+        "slots": [{"slot_key": "detail-01"}],
+    }
+
+
+def test_extract_json_object_rejects_truncated_response():
+    with pytest.raises(image_studio.ImageStudioError) as exc_info:
+        image_ecom._extract_json_object('{"slots":[{"slot_key":"hero-01"}')
+    assert exc_info.value.code == "IMAGE_ECOM_AI_INVALID_RESPONSE"
+
+
+def test_assistant_json_object_retries_once_after_invalid_json(monkeypatch):
+    responses = iter(["无法解析的结果", '{"ok": true}'])
+    calls: list[list[dict]] = []
+
+    def fake_chat(_channel, _settings, messages, **_kwargs):
+        calls.append(list(messages))
+        return next(responses)
+
+    monkeypatch.setattr(image_ecom, "_assistant_chat", fake_chat)
+    result = image_ecom._assistant_json_object(
+        {"base_url": "https://planner.example.test/v1"},
+        {"analysis_path": "chat/completions", "analysis_model": "planner-model"},
+        [
+            {"role": "system", "content": "只返回 JSON"},
+            {"role": "user", "content": "生成方案"},
+        ],
+    )
+    assert result == {"ok": True}
+    assert len(calls) == 2
+    assert "JSON 无法解析" in calls[1][-1]["content"]
+
+
+def test_ecom_full_plan_generates_detail_prompts_in_batches(monkeypatch):
+    _clear_ecom_settings()
+    user = create_user(
+        "ecom_full_plan_batches",
+        hash_password("{{SECRET_batchPlan2026}}"),
+        status="approved",
+    )
+    channel = image_studio.save_channel({
+        "name": "完整套图分批策划测试",
+        "provider": "openai-compatible",
+        "protocol": "openai",
+        "base_url": "https://planner.example.test/v1",
+        "auth_mode": "none",
+        "model": "planner-model",
+        "priority": 2,
+    })
+    calls: list[list[dict]] = []
+    try:
+        image_ecom.save_admin_settings({
+            "default_package_key": "full",
+            "analysis_channel_id": channel["id"],
+            "analysis_model": "planner-model",
+        })
+        settings = image_ecom._current_ecom_settings()
+        enabled_ids = set(image_ecom._templates()) - set(settings["disabled_template_ids"])
+        packages = image_ecom._effective_packages(settings)
+        full_slots = image_ecom._package_slots("full", enabled_ids, packages)
+        blueprint_slots = [
+            {
+                **slot,
+                "title": slot.get("title") or slot["slot_key"],
+                "size": slot.get("size") or ("1:1" if slot["section"] == "hero" else "3:4"),
+                "variant": slot.get("variant") or "",
+                "candidate_count": 1,
+                "enabled": True,
+                "use_reference": True,
+                "purpose": f"展示 {slot['slot_key']}",
+            }
+            for slot in full_slots
+        ]
+
+        def fake_chat(_channel, _settings, messages, **_kwargs):
+            calls.append(messages)
+            if len(calls) == 1:
+                return "```json\n" + json.dumps({
+                    "package_key": "full",
+                    "title": "黑色婴儿推车 · 完整套图",
+                    "slots": blueprint_slots,
+                    "reason": "生成完整套图",
+                }, ensure_ascii=False) + "\n```"
+            content = messages[1]["content"]
+            batch_line = next(
+                line for line in content.splitlines()
+                if line.startswith("本批需要返回的 slot_key：")
+            )
+            batch_keys = json.loads(batch_line.split("：", 1)[1])
+            return json.dumps({
+                "slots": [
+                    {
+                        "slot_key": slot_key,
+                        "copy": {"headline": f"文案 {slot_key}"},
+                        "visual_plan": {
+                            "scene": f"scene for {slot_key}",
+                            "camera_angle": "front",
+                            "framing": "full",
+                            "composition": f"composition for {slot_key}",
+                            "focus": f"focus for {slot_key}",
+                            "final_prompt": f"Final prompt for {slot_key}.",
+                            "prompt_mode": "direct",
+                            "reference_indexes": [],
+                        },
+                    }
+                    for slot_key in batch_keys
+                ],
+            }, ensure_ascii=False)
+
+        monkeypatch.setattr(image_ecom, "_assistant_chat", fake_chat)
+        payload = _payload("full")
+        payload["mode"] = "plan"
+        suggestion = image_ecom.assist_project(user["id"], payload)
+        expected_batches = (
+            len(blueprint_slots) + image_ecom.ECOM_AI_PLAN_SLOTS_PER_BATCH - 1
+        ) // image_ecom.ECOM_AI_PLAN_SLOTS_PER_BATCH
+        assert len(calls) == 1 + expected_batches
+        assert len(suggestion["slots"]) == len(blueprint_slots)
+        assert all(
+            slot["visual_plan"]["final_prompt"].startswith("Final prompt for ")
+            for slot in suggestion["slots"]
+        )
+        for detail_call in calls[1:]:
+            content = detail_call[1]["content"]
+            batch_line = next(
+                line for line in content.splitlines()
+                if line.startswith("本批需要返回的 slot_key：")
+            )
+            batch_keys = json.loads(batch_line.split("：", 1)[1])
+            assert 0 < len(batch_keys) <= image_ecom.ECOM_AI_PLAN_SLOTS_PER_BATCH
+    finally:
+        _clear_ecom_settings()
+        image_studio.delete_channel(channel["id"])
+
+
 def test_ecom_assistant_chat_uses_channel_auth_and_chat_endpoint(monkeypatch):
     captured = {}
     api_key = "unit" + "-token"

@@ -1,6 +1,7 @@
 """电商套图规划、提示词编译与项目编排。"""
 from __future__ import annotations
 
+import ast
 import hashlib
 import http.client
 import io
@@ -108,6 +109,7 @@ ECOM_AI_DEFAULT_MAX_TOKENS = 1600
 ECOM_AI_ANALYZE_MAX_TOKENS = 2400
 ECOM_AI_BLUEPRINT_MAX_TOKENS = 4096
 ECOM_AI_PLAN_MAX_TOKENS = 4096
+ECOM_AI_PLAN_SLOTS_PER_BATCH = 3
 ECOM_PROMPT_TARGET_MAX = 6000
 ECOM_FINAL_PROMPT_TARGET_MAX = 4200
 ECOM_FINAL_PROMPT_TEXT_MAX = 4800
@@ -6233,31 +6235,154 @@ def _assistant_package_directory(
     return "\n".join(lines)
 
 
+def _strip_json_comments_and_trailing_commas(text: str) -> str:
+    result: list[str] = []
+    in_string = False
+    escaped = False
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if in_string:
+            result.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+            result.append(char)
+            index += 1
+            continue
+        if char == "/" and index + 1 < length:
+            next_char = text[index + 1]
+            if next_char == "/":
+                index += 2
+                while index < length and text[index] not in "\r\n":
+                    index += 1
+                continue
+            if next_char == "*":
+                index += 2
+                while index + 1 < length and not (
+                    text[index] == "*" and text[index + 1] == "/"
+                ):
+                    index += 1
+                index += 2
+                continue
+        if char == ",":
+            lookahead = index + 1
+            while lookahead < length and text[lookahead].isspace():
+                lookahead += 1
+            if lookahead < length and text[lookahead] in "}]":
+                index += 1
+                continue
+        result.append(char)
+        index += 1
+    return "".join(result)
+
+
+def _decode_json_object_candidate(candidate: str) -> Optional[dict]:
+    variants = (candidate, _strip_json_comments_and_trailing_commas(candidate))
+    for variant in variants:
+        if not variant.strip():
+            continue
+        try:
+            parsed = json.loads(variant, strict=False)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    for variant in variants:
+        if not variant.strip():
+            continue
+        try:
+            parsed = ast.literal_eval(variant)
+        except (SyntaxError, ValueError):
+            continue
+        if isinstance(parsed, dict):
+            try:
+                normalized = json.loads(json.dumps(parsed, ensure_ascii=False, default=str))
+            except (TypeError, ValueError):
+                continue
+            if isinstance(normalized, dict):
+                return normalized
+    return None
+
+
+def _decode_trailing_json_objects(text: str) -> Optional[dict]:
+    decoder = json.JSONDecoder(strict=False)
+    parsed_objects: list[dict] = []
+    starts: list[int] = []
+    depth = 0
+    in_string = False
+    escaped = False
+    for index, char in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char in "{[":
+            if depth == 0 and char == "{":
+                starts.append(index)
+            depth += 1
+        elif char in "}]" and depth > 0:
+            depth -= 1
+    for start in starts:
+        try:
+            parsed, end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            parsed_objects.append(parsed)
+    return parsed_objects[-1] if parsed_objects else None
+
+
 def _extract_json_object(text: str) -> dict:
-    raw = _text(text, 200_000)
-    if raw.startswith("```"):
-        raw = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.IGNORECASE)
-        raw = re.sub(r"\s*```$", "", raw)
-    start = raw.find("{")
-    end = raw.rfind("}")
-    if start < 0 or end < start:
+    raw = re.sub(r"[\ufeff\u200b\u200c\u200d\u2060]", "", _text(text, 200_000)).strip()
+    if not raw:
         raise image_studio.ImageStudioError(
             "策划模型没有返回有效 JSON。",
             "IMAGE_ECOM_AI_INVALID_RESPONSE",
         )
-    try:
-        parsed = json.loads(raw[start:end + 1])
-    except json.JSONDecodeError as exc:
-        raise image_studio.ImageStudioError(
-            "策划模型返回的 JSON 无法解析，请重试。",
-            "IMAGE_ECOM_AI_INVALID_RESPONSE",
-        ) from exc
-    if not isinstance(parsed, dict):
-        raise image_studio.ImageStudioError(
-            "策划模型返回的数据结构无效。",
-            "IMAGE_ECOM_AI_INVALID_RESPONSE",
+    candidates: list[str] = []
+    fenced_blocks = [
+        match.group(1).strip()
+        for match in re.finditer(
+            r"```(?:json)?\s*(.*?)```",
+            raw,
+            flags=re.IGNORECASE | re.DOTALL,
         )
-    return parsed
+        if match.group(1).strip()
+    ]
+    candidates.extend(reversed(fenced_blocks))
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start >= 0 and end >= start:
+        candidates.append(raw[start:end + 1])
+    candidates.append(raw)
+    for candidate in candidates:
+        parsed = _decode_json_object_candidate(candidate)
+        if parsed is not None:
+            return parsed
+    for candidate in (raw, _strip_json_comments_and_trailing_commas(raw)):
+        parsed = _decode_trailing_json_objects(candidate)
+        if parsed is not None:
+            return parsed
+    logger.warning("电商策划模型 JSON 解析失败：字符数=%s", len(raw))
+    raise image_studio.ImageStudioError(
+        "策划模型返回的 JSON 无法解析，请重试。",
+        "IMAGE_ECOM_AI_INVALID_RESPONSE",
+    )
 
 
 def _assistant_text_content(value) -> str:
@@ -6778,6 +6903,44 @@ def _assistant_chat(
             "IMAGE_ECOM_AI_INVALID_RESPONSE",
         )
     return content
+
+
+def _assistant_json_object(
+    channel_payload: dict,
+    settings: dict,
+    messages: list[dict],
+    *,
+    max_tokens: int = ECOM_AI_DEFAULT_MAX_TOKENS,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    model_override: Optional[str] = None,
+    retry_note: str = "",
+) -> dict:
+    def request(extra_note: str = "") -> dict:
+        request_messages = list(messages)
+        if extra_note:
+            request_messages.append({"role": "user", "content": extra_note})
+        response = _assistant_chat(
+            channel_payload,
+            settings,
+            request_messages,
+            max_tokens=max_tokens,
+            cancel_check=cancel_check,
+            model_override=model_override,
+        )
+        return _extract_json_object(response)
+
+    try:
+        return request()
+    except image_studio.ImageStudioError as exc:
+        if exc.code != "IMAGE_ECOM_AI_INVALID_RESPONSE":
+            raise
+        note = retry_note or (
+            "上一次输出的 JSON 无法解析。请重新返回完整、严格合法的单个 JSON 对象，"
+            "确保所有字符串、数组和对象都正确闭合，不要输出 Markdown 代码围栏、"
+            "解释文字、注释或尾随逗号。"
+        )
+        logger.warning("电商策划模型返回无效 JSON，自动重试一次")
+        return request(note)
 
 
 def _vision_content_urls(images: list[dict]) -> list[str]:
@@ -9655,13 +9818,19 @@ def assist_project(
     if channel_payload["provider"] == "fake":
         raw = _fake_assistant_result(mode, payload, settings)
     else:
-        blueprint_raw = _extract_json_object(_assistant_chat(
+        blueprint_raw = _assistant_json_object(
             vision_channel_payload,
             vision_settings,
             blueprint_messages,
             max_tokens=ECOM_AI_BLUEPRINT_MAX_TOKENS,
             model_override=vision_model,
-        ))
+            retry_note=(
+                "上一次输出的 JSON 无法解析或可能因过长被截断。"
+                "请重新返回完整、严格合法的单个 JSON 对象，压缩非关键描述，"
+                "槽位保持在 3–16 个内，并确保所有字符串、数组和对象完整闭合，"
+                "不要输出 Markdown 代码围栏或解释文字。"
+            ),
+        )
         blueprint_plan = _normalize_assistant_plan(
             payload,
             blueprint_raw,
@@ -9709,88 +9878,212 @@ def assist_project(
                 "required_structure": _required_template_structure(template, profile),
                 "composition_targets": targets,
             })
-        detail_messages = [
+        blueprint_globals = {
+            key: blueprint_plan.get(key)
+            for key in (
+                "package_key",
+                "title",
+                "product",
+                "style_lock",
+                "conversion_driver",
+                "reference_states",
+                "reason",
+            )
+        }
+        blueprint_directory = [
             {
-                "role": "system",
-                "content": (
-                    "你是资深电商视觉总监。只输出一个可解析的 JSON 对象，不要输出 Markdown 或解释文字。"
-                    "必须严格按照已确认的槽位蓝图和给定模板完整配置，为每张图编写最终视觉方案和文案。"
-                    "不得改变模板、槽位顺序和用途；不得编造商品规格、认证、价格或性能数据。"
-                ),
-            },
-            {
-                "role": "user",
-                "content": (
-                    "读取每个槽位对应的完整模板配置，为每个槽位生成最终 copy 和 visual_plan。返回结构："
-                    '{"title":"","product":{"name":"","description":"","material":"","selling_points":[""],'
-                    '"brand_colors":["#FFFFFF"],"dimensions":"","headline":"","subtitle":"","price":"","usage_steps":"",'
-                    '"target_audience":"","usage_scenario":"","brand_restrictions":"","before_state":"","after_state":""},'
-                    '"style_lock":{"palette":["#FFFFFF"],"visual_direction":"","color_temperature":"","lighting":"",'
-                    '"background":"","typography":"","layout_system":"","icon_system":"","product_presentation":"",'
-                    '"camera":"","negative":""},"conversion_driver":"visual|pain|emotion",'
-                    '"slots":[{"slot_key":"","copy":{"headline":"","subtitle":"","selling_points":[""],"usage_steps":"","labels":[""]},'
-                    '"visual_plan":{"subject_state":"primary","instances":1,"scene":"","pose":"",'
-                    '"camera_angle":"front|side|top|rear|low|macro|scene|model","framing":"full|mid|close|macro",'
-                    '"composition":"","background":"","background_hex":"#FFFFFF","lighting":"","props":"","focus":"",'
-                    '"copy_space":"","creative_direction":"","category_direction":"","creative_prompt":"","final_prompt":"","prompt_mode":"direct",'
-                    '"subject_ratio_pct":38,"whitespace_pct":42,"headline_pt":32,"label_pt":14,'
-                    '"reference_indexes":[1]}}],"reason":""}。'
-                    "slots 必须与蓝图逐项对应，slot_key、template_id、section、size 和顺序保持不变；只补充 copy、visual_plan 和文案。"
-                    "visual_plan 是给生图模型执行的逐图方案，必须用精炼英文填写："
-                    "scene 写具体新场景，pose 写产品状态与姿态，composition 写主体位置和构图，focus 写本图聚焦点，"
-                    "props 写允许的少量道具或 none，copy_space 写文字区域的干净位置；不要把同一套 scene/composition/focus 复制给多个槽位。"
-                    "visual_plan 除 creative_direction 外，每个字段用不超过 20 个英文词的短语，不要写长段落。"
-                    "creative_direction 用一句不超过 25 个英文词的具体创意方向，让本槽位围绕商品实际特点展开，不能只重复模板名称，且必须服从 required_structure、Campaign Style Lock 和商品身份。"
-                    "category_direction 只在模板配置 category_tip 为空时填写，用一句不超过 20 个英文词给出安全可执行的品类视觉规则；已有 category_tip 时留空，不得编造参数、认证、功效或数据。"
-                    "creative_prompt 用 70–130 个英文词写本槽位可直接执行的完整视觉提示，具体描述场景、产品呈现、镜头、构图、光线、材质和视觉叙事，保持商品真实且不改变商品身份。"
-                    "creative_prompt 不要写 CTA、Shop Now、价格、虚构认证或未确认功效，也不要重复负面清单，编译器会自动附加统一的身份、文字、平台和禁止项规则。"
-                    "final_prompt 用 220–350 个英文词写成一份自包含、可直接提交生图模型的完整最终提示，prompt_mode 固定为 direct。"
-                    "它必须完整写出 Campaign Style Lock、商品身份与参考图约束、模板关键结构、商品状态、场景、镜头、构图、光线、材质、道具、精确可见文案、平台留白与安全边距、负面约束和视觉重点，并与同套其他槽位形成明确差异。"
-                    "direct 模式会原样使用 final_prompt，不再由编译器补写画面规则，因此不得依赖编译器补全任何画面要求。"
-                    "subject_ratio_pct 取 20–65 的整数，whitespace_pct 取 20–60 的整数，headline_pt 取 24–48，label_pt 取 10–18；"
-                    "优先参考蓝图 composition_targets，并根据模板必需结构微调。required_structure 必须落实到 composition、focus 和 props。"
-                    "camera_angle 只能取该槽位 allowed_camera_angles 中的值；framing 只能取 full|mid|close|macro，默认参考 default_framing；相邻图不要重复同一组合，"
-                    "5 张主图至少 3 种镜头角度，详情页至少 4 种并包含 2 张特写/微距。"
-                    "background_hex 只能从已知品牌色板或安全的浅中性色中选择：白底槽位固定 #FFFFFF，深色活动槽位保持深色，"
-                    "浅色棚拍槽位需与相邻信息图形成节奏变化。"
-                    "若已有 reference_states，subject_state 优先从这些 key 中选择；reference_indexes 只能填合法参考图序号。"
-                    "必须应用选中模板的 prompt_template 结构、variants 覆盖、category_tips、examples 和 anti_ai_tips，"
-                    "但不能覆盖本次 visual_plan 明确决定的主体状态、场景、姿态、镜头和构图。"
-                    "每个槽位必须生成独立 copy，不能所有详情页共用同一主标题或同一组文案。"
-                    "图片文案保持移动端可读：中文主标题不超过 15 字，英文主标题 2–6 个词；"
-                    "核心卖点或标签通常 2–3 条，每条用短语，不把长句塞进图片。"
-                    "以下默认角色文案提示仅适用于蓝图保留对应默认角色时；当模板被替换或新增槽位时，按新目标重新编写。"
-                    "detail-01 首屏用独立开场标题和 2–3 条核心卖点；"
-                    "detail-02 痛点对比用独立痛点标题和 3 条痛点标签；"
-                    "detail-03 核心机制用独立机制标题和 2–3 条可见结构或功能标注；"
-                    "detail-04 核心利益用独立利益标题和 2–3 条利益点；"
-                    "detail-05 使用步骤用独立标题和 3–4 条具体操作步骤；"
-                    "detail-06 场景覆盖用独立标题和 2–3 个与商品用途匹配的场景 labels；"
-                    "detail-07 工艺与信任用独立标题和 2–3 条有依据的材质、做工或保障标签；"
-                    "detail-08 收尾展示用独立标题和 2–3 条短标签；"
-                    "hero-05 用促销标题和副标题；hero-01、hero-02、hero-03、hero-04 的 copy 可留空。"
-                    "所有槽位不要生成任何 CTA 或 Shop Now 按钮文案，cta 保持空字符串。"
-                    "title、reason、style_lock 和 product 使用简体中文供用户检查和修改；product 的卖点、尺寸、材质等不要按平台翻译。"
-                    "slots[].copy 使用目标图片语言。"
-                    "槽位文案要短适合移动端：中文 headline 不超过 15 字，英文 headline 2–6 个词；"
-                    "中文卖点和标签每条尽量不超过 12 字，英文每条尽量不超过 5 个英文词；"
-                    f"{language_instruction}\n"
-                    "标题和正文不要加书名号或引号。\n"
-                    f"已确认槽位蓝图：{json.dumps(detail_blueprints, ensure_ascii=False)}\n"
-                    f"完整商品资料：{json.dumps({'product_name': product_input['product_name'], 'product': raw_product, 'platform': platform, 'category': payload.get('category'), 'copy_language': copy_language, 'brief': payload.get('brief'), 'conversion_driver': planning_driver, 'reference_states': reference_states, 'reference_count': len(references)}, ensure_ascii=False)}\n"
-                    f"选中模板的完整配置（来自 get_template 等价的内部加载）：{json.dumps(template_bundle, ensure_ascii=False)}"
-                ),
-            },
+                "slot_key": slot.get("slot_key"),
+                "title": slot.get("title"),
+                "template_id": slot.get("template_id"),
+                "purpose": slot.get("purpose"),
+            }
+            for slot in detail_blueprints
         ]
-        detail_raw = _extract_json_object(_assistant_chat(
-            channel_payload,
-            settings,
-            detail_messages,
-            max_tokens=ECOM_AI_PLAN_MAX_TOKENS,
-        ))
+        detail_batches = [
+            detail_blueprints[index:index + ECOM_AI_PLAN_SLOTS_PER_BATCH]
+            for index in range(0, len(detail_blueprints), ECOM_AI_PLAN_SLOTS_PER_BATCH)
+        ]
+        combined_detail: dict = {"slots": []}
+        prior_detail_summary: list[dict] = []
+        for batch_index, batch_blueprints in enumerate(detail_batches, start=1):
+            batch_keys = [
+                _text(item.get("slot_key"), 80)
+                for item in batch_blueprints
+                if _text(item.get("slot_key"), 80)
+            ]
+            batch_key_set = set(batch_keys)
+            batch_template_keys: set[str] = set()
+            for item in batch_blueprints:
+                template_id = _text(item.get("template_id"), 80)
+                if not template_id:
+                    continue
+                batch_template_keys.add(template_id)
+                batch_template_keys.add(f"{template_id}:{_text(item.get('slot_key'), 80)}")
+            batch_template_bundle = [
+                item
+                for item in template_bundle
+                if _text(item.get("bundle_key"), 160) in batch_template_keys
+                or _text(item.get("id"), 80) in batch_template_keys
+            ]
+            if progress:
+                progress(
+                    "detail",
+                    f"生成逐图视觉方案 {batch_index}/{len(detail_batches)}",
+                    {
+                        "tool": "assistant_chat",
+                        "operation": "visual_director",
+                        "batch": batch_index,
+                        "batch_count": len(detail_batches),
+                        "slot_keys": batch_keys,
+                    },
+                )
+            detail_messages = [
+                {
+                    "role": "system",
+                    "content": (
+                        "你是资深电商视觉总监。只输出一个可解析的 JSON 对象，不要输出 Markdown 或解释文字。"
+                        "必须严格按照已确认的槽位蓝图和给定模板完整配置，为指定槽位编写最终视觉方案和文案。"
+                        "不得改变模板、槽位用途；不得编造商品规格、认证、价格或性能数据。"
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        "读取本批槽位对应的完整模板配置，为这些槽位生成最终 copy 和 visual_plan。返回结构："
+                        '{"title":"","product":{"name":"","description":"","material":"","selling_points":[""],'
+                        '"brand_colors":["#FFFFFF"],"dimensions":"","headline":"","subtitle":"","price":"","usage_steps":"",'
+                        '"target_audience":"","usage_scenario":"","brand_restrictions":"","before_state":"","after_state":""},'
+                        '"style_lock":{"palette":["#FFFFFF"],"visual_direction":"","color_temperature":"","lighting":"",'
+                        '"background":"","typography":"","layout_system":"","icon_system":"","product_presentation":"",'
+                        '"camera":"","negative":""},"conversion_driver":"visual|pain|emotion",'
+                        '"slots":[{"slot_key":"","copy":{"headline":"","subtitle":"","selling_points":[""],"usage_steps":"","labels":[""]},'
+                        '"visual_plan":{"subject_state":"primary","instances":1,"scene":"","pose":"",'
+                        '"camera_angle":"front|side|top|rear|low|macro|scene|model","framing":"full|mid|close|macro",'
+                        '"composition":"","background":"","background_hex":"#FFFFFF","lighting":"","props":"","focus":"",'
+                        '"copy_space":"","creative_direction":"","category_direction":"","creative_prompt":"","final_prompt":"","prompt_mode":"direct",'
+                        '"subject_ratio_pct":38,"whitespace_pct":42,"headline_pt":32,"label_pt":14,'
+                        '"reference_indexes":[1]}}],"reason":""}。'
+                        "slots 只返回本批需要返回的 slot_key，必须与本批槽位蓝图逐项对应，slot_key、template_id、section 和 size 保持不变；只补充 copy、visual_plan 和文案。"
+                        "visual_plan 是给生图模型执行的逐图方案，必须用精炼英文填写："
+                        "scene 写具体新场景，pose 写产品状态与姿态，composition 写主体位置和构图，focus 写本图聚焦点，"
+                        "props 写允许的少量道具或 none，copy_space 写文字区域的干净位置；不要把同一套 scene/composition/focus 复制给多个槽位。"
+                        "visual_plan 除 creative_direction 外，每个字段用不超过 20 个英文词的短语，不要写长段落。"
+                        "creative_direction 用一句不超过 25 个英文词的具体创意方向，让本槽位围绕商品实际特点展开，不能只重复模板名称，且必须服从 required_structure、Campaign Style Lock 和商品身份。"
+                        "category_direction 只在模板配置 category_tip 为空时填写，用一句不超过 20 个英文词给出安全可执行的品类视觉规则；已有 category_tip 时留空，不得编造参数、认证、功效或数据。"
+                        "creative_prompt 用 70–130 个英文词写本槽位可直接执行的完整视觉提示，具体描述场景、产品呈现、镜头、构图、光线、材质和视觉叙事，保持商品真实且不改变商品身份。"
+                        "creative_prompt 不要写 CTA、Shop Now、价格、虚构认证或未确认功效，也不要重复负面清单，编译器会自动附加统一的身份、文字、平台和禁止项规则。"
+                        "final_prompt 用 220–350 个英文词写成一份自包含、可直接提交生图模型的完整最终提示，prompt_mode 固定为 direct。"
+                        "它必须完整写出 Campaign Style Lock、商品身份与参考图约束、模板关键结构、商品状态、场景、镜头、构图、光线、材质、道具、精确可见文案、平台留白与安全边距、负面约束和视觉重点，并与整套其他槽位形成明确差异。"
+                        "direct 模式会原样使用 final_prompt，不再由编译器补写画面规则，因此不得依赖编译器补全任何画面要求。"
+                        "subject_ratio_pct 取 20–65 的整数，whitespace_pct 取 20–60 的整数，headline_pt 取 24–48，label_pt 取 10–18；"
+                        "优先参考蓝图 composition_targets，并根据模板必需结构微调。required_structure 必须落实到 composition、focus 和 props。"
+                        "camera_angle 只能取该槽位 allowed_camera_angles 中的值；framing 只能取 full|mid|close|macro，默认参考 default_framing；相邻图不要重复同一组合，"
+                        "5 张主图至少 3 种镜头角度，详情页至少 4 种并包含 2 张特写/微距。"
+                        "background_hex 只能从已知品牌色板或安全的浅中性色中选择：白底槽位固定 #FFFFFF，深色活动槽位保持深色，"
+                        "浅色棚拍槽位需与相邻信息图形成节奏变化。"
+                        "若已有 reference_states，subject_state 优先从这些 key 中选择；reference_indexes 只能填合法参考图序号。"
+                        "必须应用选中模板的 prompt_template 结构、variants 覆盖、category_tips、examples 和 anti_ai_tips，"
+                        "但不能覆盖本次 visual_plan 明确决定的主体状态、场景、姿态、镜头和构图。"
+                        "每个槽位必须生成独立 copy，不能所有详情页共用同一主标题或同一组文案。"
+                        "图片文案保持移动端可读：中文主标题不超过 15 字，英文主标题 2–6 个词；"
+                        "核心卖点或标签通常 2–3 条，每条用短语，不把长句塞进图片。"
+                        "以下默认角色文案提示仅适用于蓝图保留对应默认角色时；当模板被替换或新增槽位时，按新目标重新编写。"
+                        "detail-01 首屏用独立开场标题和 2–3 条核心卖点；"
+                        "detail-02 痛点对比用独立痛点标题和 3 条痛点标签；"
+                        "detail-03 核心机制用独立机制标题和 2–3 条可见结构或功能标注；"
+                        "detail-04 核心利益用独立利益标题和 2–3 条利益点；"
+                        "detail-05 使用步骤用独立标题和 3–4 条具体操作步骤；"
+                        "detail-06 场景覆盖用独立标题和 2–3 个与商品用途匹配的场景 labels；"
+                        "detail-07 工艺与信任用独立标题和 2–3 条有依据的材质、做工或保障标签；"
+                        "detail-08 收尾展示用独立标题和 2–3 条短标签；"
+                        "hero-05 用促销标题和副标题；hero-01、hero-02、hero-03、hero-04 的 copy 可留空。"
+                        "所有槽位不要生成任何 CTA 或 Shop Now 按钮文案，cta 保持空字符串。"
+                        "title、reason、style_lock 和 product 使用简体中文供用户检查和修改；product 的卖点、尺寸、材质等不要按平台翻译。"
+                        "slots[].copy 使用目标图片语言。"
+                        "槽位文案要短适合移动端：中文 headline 不超过 15 字，英文 headline 2–6 个词；"
+                        "中文卖点和标签每条尽量不超过 12 字，英文每条尽量不超过 5 个英文词；"
+                        f"{language_instruction}\n"
+                        "标题和正文不要加书名号或引号。\n"
+                        f"本批需要返回的 slot_key：{json.dumps(batch_keys, ensure_ascii=False)}\n"
+                        f"整套槽位简表：{json.dumps(blueprint_directory, ensure_ascii=False)}\n"
+                        f"整套蓝图全局信息：{json.dumps(blueprint_globals, ensure_ascii=False)}\n"
+                        f"本批槽位蓝图：{json.dumps(batch_blueprints, ensure_ascii=False)}\n"
+                        + (
+                            f"已生成槽位摘要（避免重复）：{json.dumps(prior_detail_summary, ensure_ascii=False)}\n"
+                            if prior_detail_summary else ""
+                        )
+                        + f"完整商品资料：{json.dumps({'product_name': product_input['product_name'], 'product': raw_product, 'platform': platform, 'category': payload.get('category'), 'copy_language': copy_language, 'brief': payload.get('brief'), 'conversion_driver': planning_driver, 'reference_states': reference_states, 'reference_count': len(references)}, ensure_ascii=False)}\n"
+                        + f"本批选中模板的完整配置（来自 get_template 等价的内部加载）：{json.dumps(batch_template_bundle, ensure_ascii=False)}"
+                    ),
+                },
+            ]
+            batch_detail: dict = {}
+            missing_keys = list(batch_keys)
+            for attempt in range(2):
+                attempt_messages = detail_messages
+                if attempt:
+                    attempt_messages = [
+                        *detail_messages,
+                        {
+                            "role": "user",
+                            "content": (
+                                f"上一次返回缺少槽位：{json.dumps(missing_keys, ensure_ascii=False)}。"
+                                "请重新完整返回本批全部槽位，保持合法 JSON 和规定结构。"
+                            ),
+                        },
+                    ]
+                batch_detail = _assistant_json_object(
+                    channel_payload,
+                    settings,
+                    attempt_messages,
+                    max_tokens=ECOM_AI_PLAN_MAX_TOKENS,
+                )
+                returned_slots = batch_detail.get("slots")
+                returned_slots = returned_slots if isinstance(returned_slots, list) else []
+                batch_detail["slots"] = [
+                    item
+                    for item in returned_slots
+                    if isinstance(item, dict)
+                    and _text(item.get("slot_key"), 80) in batch_key_set
+                ]
+                returned_keys = {
+                    _text(item.get("slot_key"), 80)
+                    for item in batch_detail["slots"]
+                }
+                missing_keys = [key for key in batch_keys if key not in returned_keys]
+                if not missing_keys:
+                    break
+            if missing_keys:
+                raise image_studio.ImageStudioError(
+                    "策划模型返回的槽位不完整，请重试。",
+                    "IMAGE_ECOM_AI_INVALID_RESPONSE",
+                )
+            combined_detail["slots"].extend(batch_detail["slots"])
+            for key in (
+                "package_key",
+                "title",
+                "product",
+                "style_lock",
+                "conversion_driver",
+                "reference_states",
+                "reason",
+            ):
+                value = batch_detail.get(key)
+                if combined_detail.get(key) in (None, "", [], {}) and value not in (None, "", [], {}):
+                    combined_detail[key] = value
+            for item in batch_detail["slots"]:
+                visual_plan = item.get("visual_plan") if isinstance(item.get("visual_plan"), dict) else {}
+                prior_detail_summary.append({
+                    "slot_key": item.get("slot_key"),
+                    "title": item.get("title") or "",
+                    "scene": visual_plan.get("scene") or "",
+                    "composition": visual_plan.get("composition") or "",
+                    "camera_angle": visual_plan.get("camera_angle") or "",
+                    "framing": visual_plan.get("framing") or "",
+                })
         raw = _merge_planning_stages(
             blueprint_raw,
-            detail_raw,
+            combined_detail,
             blueprint_plan["slots"],
         )
     if progress:
