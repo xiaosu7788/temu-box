@@ -1182,6 +1182,7 @@ export interface FeishuTableSource {
   table_role: 'inventory' | 'custom'
   is_primary: boolean
   enabled: boolean
+  use_view: boolean
   sort_order: number
   last_synced_at: string
   synced_at: string
@@ -1191,6 +1192,8 @@ export interface FeishuTableSource {
   last_error: string
   syncing?: boolean
   sync_started_at?: string
+  sync_pages?: number
+  sync_records?: number
   created_at: string
   updated_at: string
 }
@@ -1203,6 +1206,26 @@ export interface FeishuTableRecordsResponse {
   page_size: number
   total_pages: number
   items: SkuResult[]
+}
+
+export type TableFilterOperator =
+  | 'contains'
+  | 'not_contains'
+  | 'equals'
+  | 'not_equals'
+  | 'starts_with'
+  | 'ends_with'
+  | 'is_empty'
+  | 'not_empty'
+  | 'gt'
+  | 'gte'
+  | 'lt'
+  | 'lte'
+
+export interface TableFilterCondition {
+  column: string
+  operator: TableFilterOperator
+  value: string
 }
 
 export interface CleanupResult {

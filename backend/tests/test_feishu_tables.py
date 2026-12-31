@@ -42,6 +42,7 @@ def test_feishu_tables_crud_and_primary_protection():
         assert [table["name"] for table in tables] == ["SKU基础信息表", "供应商管理"]
         assert tables[0]["is_primary"] is True
         assert tables[1]["table_role"] == "custom"
+        assert tables[1]["use_view"] is True
 
         with pytest.raises(feishu_tables.FeishuTableError, match="已经接入"):
             feishu_tables.create_table(
@@ -118,9 +119,11 @@ def test_feishu_custom_table_sync_search_and_pagination(monkeypatch):
         assert synced["record_count"] == 2
         assert synced["last_error"] == ""
         assert captured_sync_options == {
-            "use_view": False,
-            "page_size": 20,
+            "use_view": True,
+            "page_size": 500,
             "page_timeout": 45,
+            "progress": None,
+            "format_fields": True,
         }
 
         result = feishu_tables.get_records(company_id, int(source["id"]), query="中山", page=1, page_size=10)
@@ -158,6 +161,70 @@ def test_feishu_custom_table_sync_failure_is_recorded(monkeypatch):
             if table["id"] == source["id"]
         )
         assert "飞书接口不可用" in stored["last_error"]
+    finally:
+        _cleanup_company(company_id)
+
+
+def test_feishu_custom_table_records_support_multi_condition_filters(monkeypatch):
+    company_id = 987708
+    _cleanup_company(company_id)
+    try:
+        source = feishu_tables.create_table(
+            company_id,
+            "筛选测试",
+            "https://example.feishu.cn/wiki/filter-token?table=tblFilter&view=vewFilter",
+        )
+
+        def fake_fetch(_url, **kwargs):
+            return (
+                [
+                    {
+                        "record_id": "rec-1",
+                        "fields": {"目的国": "德国", "创建日期": "2026/01/05", "供应商": "中山家力宝"},
+                    },
+                    {
+                        "record_id": "rec-2",
+                        "fields": {"目的国": "英国", "创建日期": "2025/12/20", "供应商": "宁波工厂"},
+                    },
+                    {
+                        "record_id": "rec-3",
+                        "fields": {"目的国": "德国", "创建日期": "2025/12/20", "供应商": "宁波工厂"},
+                    },
+                ],
+                "筛选测试",
+            )
+
+        monkeypatch.setattr(feishu_inventory, "fetch_raw_records", fake_fetch)
+        feishu_tables.sync_source(int(source["id"]), company_id=company_id)
+
+        column_values = feishu_tables.list_column_values(
+            company_id,
+            int(source["id"]),
+            "目的国",
+        )
+        assert column_values == {"column": "目的国", "values": ["德国", "英国"]}
+
+        all_match = feishu_tables.get_records(
+            company_id,
+            int(source["id"]),
+            filters=[
+                {"column": "目的国", "operator": "equals", "value": "德国"},
+                {"column": "创建日期", "operator": "gte", "value": "2026/01/01"},
+            ],
+            filter_match="all",
+        )
+        assert [item["sku"] for item in all_match["items"]] == ["rec-1"]
+
+        any_match = feishu_tables.get_records(
+            company_id,
+            int(source["id"]),
+            filters=[
+                {"column": "目的国", "operator": "equals", "value": "英国"},
+                {"column": "供应商", "operator": "contains", "value": "中山"},
+            ],
+            filter_match="any",
+        )
+        assert [item["sku"] for item in any_match["items"]] == ["rec-1", "rec-2"]
     finally:
         _cleanup_company(company_id)
 
@@ -231,9 +298,115 @@ def test_feishu_tables_admin_api_and_user_records(monkeypatch):
             assert records.json()["total"] == 1
             assert records.json()["items"][0]["fields"]["供应商"] == "中山家力宝"
 
+            filtered = client.get(
+                f"/api/feishu-tables/{source['id']}/records",
+                params={
+                    "filters": '[{"column":"供应商","operator":"contains","value":"中山"}]',
+                    "filter_match": "all",
+                },
+            )
+            assert filtered.status_code == 200, filtered.text
+            assert filtered.json()["total"] == 1
+
+            values = client.get(
+                f"/api/feishu-tables/{source['id']}/column-values",
+                params={"column": "供应商"},
+            )
+            assert values.status_code == 200, values.text
+            assert values.json() == {"column": "供应商", "values": ["中山家力宝"]}
+
+            invalid_filter = client.get(
+                f"/api/feishu-tables/{source['id']}/records",
+                params={"filters": "{bad"},
+            )
+            assert invalid_filter.status_code == 400
+
             deleted = client.delete(f"/api/admin/feishu-tables/{source['id']}")
             assert deleted.status_code == 200, deleted.text
             assert feishu_tables.list_tables(company_id, include_disabled=True) == []
+    finally:
+        _cleanup_company(company_id)
+
+
+def test_feishu_custom_table_can_disable_view_sync(monkeypatch):
+    company_id = 987706
+    _cleanup_company(company_id)
+    try:
+        source = feishu_tables.create_table(
+            company_id,
+            "整表同步",
+            "https://example.feishu.cn/wiki/full-token?table=tblFull&view=vewFull",
+            use_view=False,
+        )
+        captured: dict = {}
+
+        def fake_fetch(_url, **kwargs):
+            captured.update(kwargs)
+            return ([], "整表同步")
+
+        monkeypatch.setattr(feishu_inventory, "fetch_raw_records", fake_fetch)
+        feishu_tables.sync_source(int(source["id"]), company_id=company_id)
+        assert source["use_view"] is False
+        assert captured["use_view"] is False
+
+        updated = feishu_tables.update_table(
+            company_id,
+            int(source["id"]),
+            name=source["name"],
+            wiki_url=source["wiki_url"],
+            use_view=True,
+        )
+        assert updated["use_view"] is True
+        feishu_tables.sync_source(int(source["id"]), company_id=company_id)
+        assert captured["use_view"] is True
+    finally:
+        _cleanup_company(company_id)
+
+
+def test_feishu_custom_table_records_cache_and_invalidation(monkeypatch):
+    company_id = 987707
+    _cleanup_company(company_id)
+    try:
+        source = feishu_tables.create_table(
+            company_id,
+            "缓存测试",
+            "https://example.feishu.cn/wiki/cache-token?table=tblCache&view=vewCache",
+        )
+        dataset = [
+            {
+                "record_id": "rec1",
+                "fields": {"SKU": "K1", "名称": "第一款"},
+            }
+        ]
+
+        def fake_fetch(_url, **kwargs):
+            return (dataset, "缓存测试")
+
+        monkeypatch.setattr(feishu_inventory, "fetch_raw_records", fake_fetch)
+        feishu_tables.sync_source(int(source["id"]), company_id=company_id)
+        first = feishu_tables.get_records(company_id, int(source["id"]))
+        assert first["total"] == 1
+
+        real_load = feishu_tables.load_feishu_table_records
+
+        def fail_load(*_args, **_kwargs):
+            raise AssertionError("records should be served from cache")
+
+        monkeypatch.setattr(feishu_tables, "load_feishu_table_records", fail_load)
+        second = feishu_tables.get_records(company_id, int(source["id"]))
+        assert second["total"] == 1
+
+        monkeypatch.setattr(feishu_tables, "load_feishu_table_records", real_load)
+        dataset = [
+            {
+                "record_id": "rec2",
+                "fields": {"SKU": "K2", "名称": "第二款"},
+            }
+        ]
+        feishu_tables.sync_source(int(source["id"]), company_id=company_id)
+        third = feishu_tables.get_records(company_id, int(source["id"]))
+        assert third["total"] == 1
+        assert third["items"][0]["fields"]["SKU"] == "K2"
     finally:
         _cleanup_company(company_id)
 
@@ -249,8 +422,10 @@ def test_feishu_start_sync_runs_in_background(monkeypatch):
     started = threading.Event()
     release = threading.Event()
 
-    def fake_sync(_source_id, *, company_id=None, force=True):
+    def fake_sync(_source_id, *, company_id=None, force=True, progress=None):
         started.set()
+        if progress:
+            progress(2, 1000)
         release.wait(2)
         return {"record_count": 0}
 
@@ -260,6 +435,14 @@ def test_feishu_start_sync_runs_in_background(monkeypatch):
         assert result["started"] is True
         assert started.wait(1)
         assert feishu_tables.is_syncing(int(source["id"])) is True
+        running = next(
+            table
+            for table in feishu_tables.list_tables(company_id, include_disabled=True)
+            if int(table["id"]) == int(source["id"])
+        )
+        assert running["syncing"] is True
+        assert running["sync_pages"] == 2
+        assert running["sync_records"] == 1000
         release.set()
         deadline = time.time() + 2
         while feishu_tables.is_syncing(int(source["id"])) and time.time() < deadline:

@@ -100,6 +100,7 @@ from app.services.monitoring import snapshot as monitoring_snapshot
 from app.services.regions import create_region, delete_region, get_region_profile, list_regions, region_snapshot, update_region
 from app.services.inventory import all_pending_uploads, apply_pending_upload, build_inventory_filter_options, discard_pending_upload, filter_catalog_items, inventory_path_for, inventory_source_available, invalidate_cache, inventory_status, load_price_catalog, stage_pending_upload
 from app.services.feishu_inventory import FeishuInventoryError
+from app.services.table_filters import parse_table_filters
 from app.services.taskpool import QueueFullError
 from app.services.tasks import task_manager
 from app.version import info as version_info, version as app_version
@@ -1478,6 +1479,8 @@ def list_inventory_items(
     germany_cost_max: Optional[float] = Query(None, ge=0),
     uk_cost_min: Optional[float] = Query(None, ge=0),
     uk_cost_max: Optional[float] = Query(None, ge=0),
+    filters: str = Query("", max_length=8000),
+    filter_match: str = Query("all", max_length=16),
     page: int = Query(1, ge=1),
     page_size: int = Query(10, ge=10, le=200),
     user: dict = Depends(current_user),
@@ -1486,6 +1489,10 @@ def list_inventory_items(
     inventory_profile = company_inventory_profile(company)
     if not inventory_profile:
         raise HTTPException(status_code=409, detail="当前公司库存逻辑尚未启用")
+    try:
+        parsed_filters, normalized_match = parse_table_filters(filters, filter_match)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     try:
         catalog = load_price_catalog(category=inventory_profile, company_id=company)
     except FileNotFoundError as exc:
@@ -1508,6 +1515,8 @@ def list_inventory_items(
         germany_cost_max=germany_cost_max,
         uk_cost_min=uk_cost_min,
         uk_cost_max=uk_cost_max,
+        filters=parsed_filters,
+        filter_match=normalized_match,
     )
     start = (page - 1) * page_size
     return {"total": len(items), "items": items[start:start + page_size]}
@@ -1906,6 +1915,8 @@ def admin_inventory_items(
     germany_cost_max: Optional[float] = Query(None, ge=0),
     uk_cost_min: Optional[float] = Query(None, ge=0),
     uk_cost_max: Optional[float] = Query(None, ge=0),
+    filters: str = Query("", max_length=8000),
+    filter_match: str = Query("all", max_length=16),
     page: int = Query(1, ge=1),
     page_size: int = Query(10, ge=10, le=200),
     _admin: dict = Depends(admin_access),
@@ -1914,6 +1925,10 @@ def admin_inventory_items(
     inventory_profile = company_inventory_profile(company)
     if not inventory_profile:
         raise HTTPException(status_code=409, detail="当前公司库存逻辑尚未启用")
+    try:
+        parsed_filters, normalized_match = parse_table_filters(filters, filter_match)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     # 还没上传库存表时给 404 + 说明，别把 FileNotFoundError 抛成 500：
     # 被授予「库存管理」后台权限的用户第一次进来就会撞上这个空状态。
     try:
@@ -1938,6 +1953,8 @@ def admin_inventory_items(
         germany_cost_max=germany_cost_max,
         uk_cost_min=uk_cost_min,
         uk_cost_max=uk_cost_max,
+        filters=parsed_filters,
+        filter_match=normalized_match,
     )
     start = (page - 1) * page_size
     return {"total": len(items), "items": items[start:start + page_size]}
@@ -3126,6 +3143,8 @@ def list_my_feishu_tables(
 def get_my_feishu_table_records(
     source_id: int,
     query: str = Query("", max_length=200),
+    filters: str = Query("", max_length=8000),
+    filter_match: str = Query("all", max_length=16),
     page: int = Query(1, ge=1),
     page_size: int = Query(10, ge=10, le=200),
     _user: dict = Depends(current_user),
@@ -3134,13 +3153,36 @@ def get_my_feishu_table_records(
     if not company:
         raise HTTPException(status_code=400, detail="请先选择公司")
     try:
+        parsed_filters, normalized_match = parse_table_filters(filters, filter_match)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
         return feishu_tables.get_records(
             int(company),
             int(source_id),
             query=query,
+            filters=parsed_filters,
+            filter_match=normalized_match,
             page=page,
             page_size=page_size,
         )
+    except feishu_tables.FeishuTableError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FeishuInventoryError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.get("/api/feishu-tables/{source_id}/column-values")
+def get_my_feishu_table_column_values(
+    source_id: int,
+    column: str = Query(..., min_length=1, max_length=255),
+    _user: dict = Depends(current_user),
+    company: Optional[int] = Depends(company_scope),
+):
+    if not company:
+        raise HTTPException(status_code=400, detail="请先选择公司")
+    try:
+        return feishu_tables.list_column_values(int(company), int(source_id), column)
     except feishu_tables.FeishuTableError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except FeishuInventoryError as exc:
@@ -3196,6 +3238,7 @@ def admin_create_feishu_table(
             payload.name,
             payload.wiki_url,
             enabled=payload.enabled,
+            use_view=payload.use_view,
         )
     except feishu_tables.FeishuTableError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -3227,6 +3270,7 @@ def admin_update_feishu_table(
             name=payload.name,
             wiki_url=payload.wiki_url,
             enabled=payload.enabled,
+            use_view=payload.use_view,
         )
     except feishu_tables.FeishuTableError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

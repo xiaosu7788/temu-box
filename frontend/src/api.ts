@@ -1,6 +1,6 @@
 import axios, { type InternalAxiosRequestConfig } from 'axios'
 import { activeCompanyId } from './companyState'
-import type { ActivityIdProfitRule, ActivitySkuPreview, ActivitySkuPreviewItem, ActivitySkuRules, ActivityTaskItem, AdminStoreSession, AppSettings, AuditLogPage, BulkActivityResult, CleanupResult, FeishuColumnOrderInfo, FeishuColumnWidthsPayload, FeishuSettingsInfo, FeishuSettingsPayload, FeishuTableRecordsResponse, FeishuTableSource, HalfHeadcostItem, InventoryDiffItem, InventoryPreview, InventoryStatus, MonitoringSnapshot, ProductCategoryChildren, ProductCategoryPathInfo, ProductConstants, ProductRegions, ProductSizeSpecConfig, ProductSizeTemplate, ProductCategorySuggest, ProductBatchState, ProductCreateForm, ProductCreateResult, ProductDescribeResult, ProductMaterialImage, ProductPreviewResult, PermissionCatalog, ProductStoreEnv, ProductTemplateInfo, RegionProfile, RegionSummary, SkuResult, AdminUserStoreAccounts, AdminUserStoreBinding, StoreAccount, StoreGoodsDetail, StoreGoodsFilters, StoreGoodsLifecycle, StoreGoodsPage, StoreKefuAction, StoreKefuActionPayload, StoreKefuBatchPayload, StoreKefuBatchView, StoreKefuCard, StoreKefuMessage, StoreKefuQueryBatchResult, StoreKefuQueryResult, StoreKefuTool, StoreLoginLog, StoreSession, StoreSite, SystemSettings, SystemSettingsInfo, TaskItem, User, UpdateJobResponse, UpdateStartResponse, UpdateStatusResponse, VersionInfo, WeightHeadcostItem } from './types'
+import type { ActivityIdProfitRule, ActivitySkuPreview, ActivitySkuPreviewItem, ActivitySkuRules, ActivityTaskItem, AdminStoreSession, AppSettings, AuditLogPage, BulkActivityResult, CleanupResult, FeishuColumnOrderInfo, FeishuColumnWidthsPayload, FeishuSettingsInfo, FeishuSettingsPayload, FeishuTableRecordsResponse, FeishuTableSource, HalfHeadcostItem, InventoryDiffItem, InventoryPreview, InventoryStatus, MonitoringSnapshot, ProductCategoryChildren, ProductCategoryPathInfo, ProductConstants, ProductRegions, ProductSizeSpecConfig, ProductSizeTemplate, ProductCategorySuggest, ProductBatchState, ProductCreateForm, ProductCreateResult, ProductDescribeResult, ProductMaterialImage, ProductPreviewResult, PermissionCatalog, ProductStoreEnv, ProductTemplateInfo, RegionProfile, RegionSummary, SkuResult, AdminUserStoreAccounts, AdminUserStoreBinding, StoreAccount, StoreGoodsDetail, StoreGoodsFilters, StoreGoodsLifecycle, StoreGoodsPage, StoreKefuAction, StoreKefuActionPayload, StoreKefuBatchPayload, StoreKefuBatchView, StoreKefuCard, StoreKefuMessage, StoreKefuQueryBatchResult, StoreKefuQueryResult, StoreKefuTool, StoreLoginLog, StoreSession, StoreSite, SystemSettings, SystemSettingsInfo, TableFilterCondition, TaskItem, User, UpdateJobResponse, UpdateStartResponse, UpdateStatusResponse, VersionInfo, WeightHeadcostItem } from './types'
 
 const http = axios.create({
   baseURL: '/api',
@@ -2881,6 +2881,8 @@ export async function getInventory() {
 
 export interface InventoryItemFilters {
   query?: string
+  filters?: TableFilterCondition[]
+  filterMatch?: 'all' | 'any'
   setType?: string
   sourceSheet?: string
   priceMin?: number | null
@@ -2906,6 +2908,8 @@ export interface InventoryFilterOptions {
 function inventoryFilterParams(filters: InventoryItemFilters) {
   return {
     query: filters.query ?? '',
+    filters: filters.filters?.length ? JSON.stringify(filters.filters) : '',
+    filter_match: filters.filterMatch ?? 'all',
     set_type: filters.setType ?? '',
     source_sheet: filters.sourceSheet ?? '',
     price_min: filters.priceMin ?? undefined,
@@ -3434,10 +3438,12 @@ export async function getFeishuTables() {
   return data.tables
 }
 
-export async function getFeishuTableRecords(sourceId: number, params: { query?: string; page?: number; page_size?: number } = {}) {
+export async function getFeishuTableRecords(sourceId: number, params: { query?: string; filters?: TableFilterCondition[]; filterMatch?: 'all' | 'any'; page?: number; page_size?: number } = {}) {
   const { data } = await http.get<FeishuTableRecordsResponse>(`/feishu-tables/${sourceId}/records`, {
     params: {
       query: params.query || '',
+      filters: params.filters?.length ? JSON.stringify(params.filters) : '',
+      filter_match: params.filterMatch ?? 'all',
       page: params.page || 1,
       page_size: params.page_size || 10,
     },
@@ -3445,17 +3451,25 @@ export async function getFeishuTableRecords(sourceId: number, params: { query?: 
   return data
 }
 
+export async function getFeishuTableColumnValues(sourceId: number, column: string) {
+  const { data } = await http.get<{ column: string; values: string[] }>(
+    `/feishu-tables/${sourceId}/column-values`,
+    { params: { column } },
+  )
+  return data.values
+}
+
 export async function getAdminFeishuTables() {
   const { data } = await http.get<{ tables: FeishuTableSource[] }>('/admin/feishu-tables')
   return data.tables
 }
 
-export async function createAdminFeishuTable(payload: { name: string; wiki_url: string; enabled?: boolean }) {
+export async function createAdminFeishuTable(payload: { name: string; wiki_url: string; enabled?: boolean; use_view?: boolean }) {
   const { data } = await http.post<{ table: FeishuTableSource }>('/admin/feishu-tables', payload)
   return data.table
 }
 
-export async function updateAdminFeishuTable(sourceId: number, payload: { name: string; wiki_url: string; enabled?: boolean | null }) {
+export async function updateAdminFeishuTable(sourceId: number, payload: { name: string; wiki_url: string; enabled?: boolean | null; use_view?: boolean | null }) {
   const { data } = await http.put<{ table: FeishuTableSource }>(`/admin/feishu-tables/${sourceId}`, payload)
   return data.table
 }

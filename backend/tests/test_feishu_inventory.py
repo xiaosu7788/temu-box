@@ -336,6 +336,193 @@ def test_feishu_image_field_flattens_to_proxy_url():
     assert fields["白底图"] == "/api/feishu-media?token=img-token&extra=extra-value"
 
 
+def test_feishu_format_record_fields_matches_feishu_display():
+    schema = {
+        "创建时间": feishu_inventory._make_field_spec(
+            feishu_inventory.FIELD_TYPE_CREATED_TIME,
+            date_formatter="yyyy-MM-dd HH:mm",
+        ),
+        "创建日期": feishu_inventory._make_field_spec(
+            feishu_inventory.FIELD_TYPE_DATE,
+            date_formatter="yyyy/MM/dd",
+        ),
+        "目的国": feishu_inventory._make_field_spec(
+            feishu_inventory.FIELD_TYPE_SINGLE_SELECT,
+            options={"optUS": "美国", "optDE": "德国"},
+        ),
+        "派送日期": feishu_inventory._make_field_spec(
+            feishu_inventory.FIELD_TYPE_DATE,
+            date_formatter="yyyy/MM/dd",
+        ),
+        "产品开发人员": feishu_inventory._make_field_spec(
+            feishu_inventory.FIELD_TYPE_USER
+        ),
+        "子SKU编码": feishu_inventory._make_field_spec(feishu_inventory.FIELD_TYPE_TEXT),
+        "产品卖点": feishu_inventory._make_field_spec(feishu_inventory.FIELD_TYPE_TEXT),
+        "建议售价": feishu_inventory._make_field_spec(
+            feishu_inventory.FIELD_TYPE_NUMBER,
+            formatter="0.00",
+        ),
+        "Bonnevie Store": feishu_inventory._make_field_spec(
+            feishu_inventory.FIELD_TYPE_CHECKBOX
+        ),
+    }
+    formatted = feishu_inventory.format_record_fields(
+        {
+            "record_id": "rec-1",
+            "fields": {
+                "创建时间": 1796065285000,
+                "创建日期": 1766419200000,
+                "目的国": ["optUS"],
+                "派送日期": [1795017600000],
+                "产品开发人员": {"users": [{"name": "张三"}]},
+                "子SKU编码": [{"text": "\n"}, {"text": "K103-260613JFQ103"}],
+                "产品卖点": [{"text": "第一行\n"}, {"text": "第二行"}],
+                "建议售价": 42,
+                "Bonnevie Store": True,
+            },
+        },
+        schema,
+    )["fields"]
+
+    assert formatted["创建时间"] == "2026-12-01 03:01"
+    assert formatted["创建日期"] == "2025/12/23"
+    assert formatted["目的国"] == "美国"
+    assert formatted["派送日期"] == "2026/11/19"
+    assert formatted["产品开发人员"] == "张三"
+    assert formatted["子SKU编码"] == "K103-260613JFQ103"
+    assert formatted["产品卖点"] == "第一行\n第二行"
+    assert formatted["建议售价"] == "42.00"
+    assert formatted["Bonnevie Store"] == "是"
+
+
+def test_feishu_field_schema_resolves_lookup_and_formula_options(monkeypatch):
+    payloads = {
+        "tblMain": {
+            "items": [
+                {
+                    "field_id": "fldCountry",
+                    "field_name": "目的国",
+                    "type": 19,
+                    "ui_type": "Lookup",
+                    "property": {
+                        "filter_info": {"target_table": "tblCountry"},
+                        "target_field": "fldCountryName",
+                    },
+                },
+                {
+                    "field_id": "fldDate",
+                    "field_name": "派送日期",
+                    "type": 19,
+                    "ui_type": "Lookup",
+                    "property": {
+                        "filter_info": {"target_table": "tblDate"},
+                        "target_field": "fldDateValue",
+                    },
+                },
+                {
+                    "field_id": "fldUser",
+                    "field_name": "产品开发人员",
+                    "type": 19,
+                    "ui_type": "Lookup",
+                    "property": {
+                        "filter_info": {"target_table": "tblUser"},
+                        "target_field": "fldUserName",
+                    },
+                },
+                {
+                    "field_id": "fldStatus",
+                    "field_name": "产品状态",
+                    "type": 20,
+                    "ui_type": "Formula",
+                    "property": {
+                        "type": {
+                            "data_type": 3,
+                            "ui_type": "SingleSelect",
+                            "ui_property": None,
+                        },
+                        "formula_expression": (
+                            "bitable::$table[tblSku].FILTER(CurrentValue.$column[fldSku]="
+                            "bitable::$table[tblMain].$field[fldSku]).$column[fldStatusValue].LISTCOMBINE()"
+                        ),
+                    },
+                },
+            ],
+            "has_more": False,
+        },
+        "tblCountry": {
+            "items": [
+                {
+                    "field_id": "fldCountryName",
+                    "field_name": "目的国家",
+                    "type": 3,
+                    "ui_type": "SingleSelect",
+                    "property": {
+                        "options": [
+                            {"id": "optUS", "name": "美国"},
+                            {"id": "optDE", "name": "德国"},
+                        ]
+                    },
+                }
+            ],
+            "has_more": False,
+        },
+        "tblDate": {
+            "items": [
+                {
+                    "field_id": "fldDateValue",
+                    "field_name": "派送日期",
+                    "type": 5,
+                    "ui_type": "DateTime",
+                    "property": {"date_formatter": "yyyy/MM/dd"},
+                }
+            ],
+            "has_more": False,
+        },
+        "tblUser": {
+            "items": [
+                {
+                    "field_id": "fldUserName",
+                    "field_name": "开发人员",
+                    "type": 11,
+                    "ui_type": "User",
+                    "property": {},
+                }
+            ],
+            "has_more": False,
+        },
+        "tblSku": {
+            "items": [
+                {
+                    "field_id": "fldStatusValue",
+                    "field_name": "产品状态",
+                    "type": 3,
+                    "ui_type": "SingleSelect",
+                    "property": {"options": [{"id": "optLive", "name": "在售"}]},
+                }
+            ],
+            "has_more": False,
+        },
+    }
+
+    def fake_request(url, **_kwargs):
+        for table_id, payload in payloads.items():
+            if f"/tables/{table_id}/fields" in url:
+                return {"data": payload}
+        raise AssertionError(f"unexpected url: {url}")
+
+    monkeypatch.setattr(feishu_inventory, "_request_with_token", fake_request)
+
+    schema = feishu_inventory._load_table_field_schema("app-token", "tblMain")
+    assert schema["目的国"]["type"] == 3
+    assert schema["目的国"]["options"]["optDE"] == "德国"
+    assert schema["派送日期"]["type"] == 5
+    assert schema["派送日期"]["date_formatter"] == "yyyy/MM/dd"
+    assert schema["产品开发人员"]["type"] == 11
+    assert schema["产品状态"]["type"] == 3
+    assert schema["产品状态"]["options"]["optLive"] == "在售"
+
+
 def test_feishu_media_download_uses_disk_cache(monkeypatch):
     monkeypatch.setattr(
         feishu_inventory,

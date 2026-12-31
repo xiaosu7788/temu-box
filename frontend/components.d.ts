@@ -84,6 +84,7 @@ declare module 'vue' {
     ImageQuickMenu: typeof import('./src/components/ImageQuickMenu.vue')['default']
     ImageWorkbenchModes: typeof import('./src/components/ImageWorkbenchModes.vue')['default']
     InventoryFilterBar: typeof import('./src/components/InventoryFilterBar.vue')['default']
+    InventoryStartupSkeleton: typeof import('./src/components/InventoryStartupSkeleton.vue')['default']
     MaterialPicker: typeof import('./src/components/MaterialPicker.vue')['default']
     PdfTools: typeof import('./src/components/tools/PdfTools.vue')['default']
     PermissionEditor: typeof import('./src/components/PermissionEditor.vue')['default']

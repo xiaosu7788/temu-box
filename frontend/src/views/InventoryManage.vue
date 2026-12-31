@@ -11,6 +11,7 @@ import WeightHeadcost from './WeightHeadcost.vue'
 import CopyableText from '../components/CopyableText.vue'
 import FeishuTableWorkspace from '../components/FeishuTableWorkspace.vue'
 import InventoryFilterBar from '../components/InventoryFilterBar.vue'
+import InventoryStartupSkeleton from '../components/InventoryStartupSkeleton.vue'
 import TablePaginationBar from '../components/ui/TablePaginationBar.vue'
 
 const route = useRoute()
@@ -52,9 +53,16 @@ const isFeishuSource = computed(() => status.value?.source_type === 'feishu')
 const feishuTables = ref<FeishuTableSource[]>([])
 const selectedTableId = ref<number | null>(null)
 const tablesLoaded = ref(false)
+const statusLoaded = ref(false)
+const statusError = ref('')
+const startupData = ref<{ items: SkuResult[]; total: number } | null>(null)
 const selectedTable = computed(() => feishuTables.value.find((table) => table.id === selectedTableId.value) ?? null)
 const isPrimaryTable = computed(() => !selectedTable.value || selectedTable.value.is_primary)
 const showTabHeader = computed(() => allowedTabs().length > 1)
+const hasRequestedTable = computed(() => Number(route.query.table || 0) > 0)
+const showStartupSkeleton = computed(
+  () => !statusLoaded.value || (isFeishuSource.value && hasRequestedTable.value && !tablesLoaded.value),
+)
 
 // query 为唯一搜索框：同时匹配 SKU 与类型
 const filters = ref<InventoryItemFilters>({ query: '' })
@@ -62,7 +70,9 @@ const filters = ref<InventoryItemFilters>({ query: '' })
 async function refresh() {
   try {
     status.value = await getInventory()
+    statusError.value = ''
   } catch (error) {
+    statusError.value = error instanceof Error ? error.message : '库存状态加载失败'
     notifyError(error)
   }
 }
@@ -71,6 +81,7 @@ async function refreshAll() {
   loading.value = true
   try {
     await refresh()
+    statusLoaded.value = true
     await loadTables()
     if (isFeishuSource.value) return
     if (inventoryEnabled.value && status.value?.exists) {
@@ -79,6 +90,15 @@ async function refreshAll() {
   } finally {
     loading.value = false
   }
+}
+
+function applyFeishuTables(tables: FeishuTableSource[]) {
+  feishuTables.value = tables
+  const requested = Number(route.query.table || 0)
+  const requestedTable = requested ? tables.find((table) => table.id === requested) : null
+  const current = tables.find((table) => table.id === selectedTableId.value)
+  const primary = tables.find((table) => table.is_primary) || tables[0] || null
+  selectedTableId.value = requestedTable?.id ?? current?.id ?? primary?.id ?? null
 }
 
 async function loadTables() {
@@ -90,12 +110,7 @@ async function loadTables() {
   }
   try {
     const tables = await getFeishuTables()
-    feishuTables.value = tables
-    const requested = Number(route.query.table || 0)
-    const requestedTable = requested ? tables.find((table) => table.id === requested) : null
-    const current = tables.find((table) => table.id === selectedTableId.value)
-    const primary = tables.find((table) => table.is_primary) || tables[0] || null
-    selectedTableId.value = requestedTable?.id ?? current?.id ?? primary?.id ?? null
+    applyFeishuTables(tables)
   } catch (error) {
     notifyError(error)
   } finally {
@@ -165,19 +180,63 @@ watch(() => route.query.table, (value) => {
 })
 
 onMounted(async () => {
-  await Promise.all([
-    getMe()
-      .then((user) => {
-        isAdmin.value = user.role === 'admin'
-      })
-      .catch(notifyError),
-    refresh(),
-  ])
-  await loadTables()
+  void getMe()
+    .then((user) => {
+      isAdmin.value = user.role === 'admin'
+    })
+    .catch(notifyError)
+
+  const requestedTableId = Number(route.query.table || 0)
+  const tablesPromise = getFeishuTables()
+    .then((tables) => ({ tables, error: null as unknown }))
+    .catch((error: unknown) => ({ tables: null, error }))
+  const itemsPromise = requestedTableId
+    ? Promise.resolve(null)
+    : getInventoryItems(filters.value, page.value, pageSize.value)
+      .then((data) => ({ data, error: null as unknown }))
+      .catch((error: unknown) => ({ data: null, error }))
+
+  const [, itemsResult] = await Promise.all([refresh(), itemsPromise])
+  statusLoaded.value = true
   activeTab.value = normalizeTab(route.query.tab)
-  if (!isFeishuSource.value && inventoryEnabled.value && status.value?.exists) {
-    await loadItems()
+
+  if (!status.value) {
+    void tablesPromise
+    tablesLoaded.value = true
+    return
   }
+  if (!isFeishuSource.value) {
+    void tablesPromise
+    tablesLoaded.value = true
+    if (inventoryEnabled.value && status.value.exists) {
+      const prefetched = itemsResult && 'data' in itemsResult ? itemsResult.data : null
+      if (prefetched) {
+        items.value = prefetched.items
+        total.value = prefetched.total
+      } else {
+        await loadItems()
+      }
+    }
+    return
+  }
+
+  if (requestedTableId) {
+    const tableResult = await tablesPromise
+    if (tableResult.error) notifyError(tableResult.error)
+    else if (tableResult.tables) applyFeishuTables(tableResult.tables)
+    tablesLoaded.value = true
+    return
+  }
+
+  const prefetched = itemsResult && 'data' in itemsResult ? itemsResult.data : null
+  if (prefetched && typeof prefetched === 'object' && 'items' in prefetched) {
+    startupData.value = { items: prefetched.items, total: prefetched.total }
+  }
+  void tablesPromise.then((tableResult) => {
+    if (tableResult.error) notifyError(tableResult.error)
+    else if (tableResult.tables) applyFeishuTables(tableResult.tables)
+    tablesLoaded.value = true
+  })
 })
 </script>
 
@@ -205,11 +264,16 @@ onMounted(async () => {
             :description="isFeishuSource ? (status.configured ? '正在读取飞书数据；如未显示，请刷新页面或联系管理员同步。' : (status.message || '请联系管理员配置飞书 Wiki 链接和用户访问凭证。')) : '请联系管理员在后台上传库存统计表后再查看。'"
           />
         </div>
+        <InventoryStartupSkeleton v-if="showStartupSkeleton" />
+        <div v-else-if="!status" class="inventory-missing">
+          <el-alert type="error" :closable="false" show-icon title="库存状态加载失败" :description="statusError || '请稍后重试。'" />
+        </div>
         <FeishuTableWorkspace
-          v-if="isFeishuSource && tablesLoaded"
+          v-else-if="isFeishuSource"
           v-model:selected-table-id="selectedTableId"
           :tables="feishuTables"
           :primary-status="status"
+          :initial-primary-data="startupData"
           mode="user"
           @table-change="handleTableChange"
         />

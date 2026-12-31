@@ -108,6 +108,7 @@ class FeishuTableSource(Base):
     wiki_url: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
     table_role: Mapped[str] = mapped_column(String(32), nullable=False, default="custom", server_default="custom")
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=sa_true())
+    use_view: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=sa_false())
     sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=100, server_default="100")
     last_synced_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     last_error: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
@@ -1437,6 +1438,25 @@ def _ensure_all_columns() -> None:
             logger.info("本地补列完成：共 %s 列", added)
 
 
+def _ensure_feishu_table_view_schema() -> None:
+    with engine.begin() as connection:
+        inspector = sa_inspect(connection)
+        if "feishu_table_sources" not in inspector.get_table_names():
+            return
+        existing = {column["name"] for column in inspector.get_columns("feishu_table_sources")}
+        if "use_view" in existing:
+            return
+        ddl = _safe_add_column_sql("feishu_table_sources", FeishuTableSource.__table__.c.use_view)
+        if not ddl:
+            return
+        connection.execute(text(ddl))
+        connection.execute(
+            FeishuTableSource.__table__.update()
+            .where(FeishuTableSource.__table__.c.table_role == "inventory")
+            .values(use_view=True)
+        )
+
+
 def init_database() -> None:
     """Schema ownership:
     - Production (Docker) sets TEMUBOX_AUTO_CREATE_TABLES=0: Alembic owns the
@@ -1456,6 +1476,7 @@ def init_database() -> None:
         # 库存表按公司隔离（主键含 company_id），本地旧库需要重建
         _ensure_inventory_company_schema()
         _ensure_inventory_business_profile_schema()
+        _ensure_feishu_table_view_schema()
         # 兜底：模型里新加、但上面几个函数没覆盖到的列
         _ensure_all_columns()
     # 公司分组：确保默认公司存在，并让未绑定的老用户落到它（单公司时等同于不隔离）
@@ -1796,6 +1817,7 @@ def _feishu_table_source_dict(row: FeishuTableSource) -> dict:
         "table_role": row.table_role or "custom",
         "is_primary": (row.table_role or "custom") == "inventory",
         "enabled": bool(row.enabled),
+        "use_view": bool(row.use_view),
         "sort_order": int(row.sort_order or 0),
         "last_synced_at": row.last_synced_at.isoformat() if row.last_synced_at else "",
         "last_error": row.last_error or "",
@@ -1878,6 +1900,7 @@ def ensure_feishu_primary_table_source(
             ).first()
             if same_url:
                 same_url.table_role = "inventory"
+                same_url.use_view = True
                 same_url.sort_order = 0
                 same_url.updated_at = now
                 session.flush()
@@ -1888,6 +1911,7 @@ def ensure_feishu_primary_table_source(
             wiki_url=normalized_url,
             table_role="inventory",
             enabled=True,
+            use_view=True,
             sort_order=0,
             last_error="",
             created_at=now,
@@ -1904,6 +1928,7 @@ def create_feishu_table_source(
     wiki_url: str,
     *,
     enabled: bool = True,
+    use_view: bool = True,
 ) -> dict:
     cid = int(company_id)
     now = datetime.now(timezone.utc)
@@ -1917,6 +1942,7 @@ def create_feishu_table_source(
             wiki_url=wiki_url,
             table_role="custom",
             enabled=bool(enabled),
+            use_view=bool(use_view),
             sort_order=int(max_sort or 0) + 10,
             last_error="",
             created_at=now,
@@ -1928,7 +1954,7 @@ def create_feishu_table_source(
 
 
 def update_feishu_table_source(source_id: int, **fields) -> Optional[dict]:
-    allowed = {"name", "wiki_url", "enabled", "sort_order", "table_role", "last_synced_at", "last_error"}
+    allowed = {"name", "wiki_url", "enabled", "use_view", "sort_order", "table_role", "last_synced_at", "last_error"}
     now = datetime.now(timezone.utc)
     with db_session() as session:
         row = session.get(FeishuTableSource, int(source_id))
@@ -2041,6 +2067,20 @@ def get_feishu_table_snapshot(source_id: int) -> Optional[dict]:
     with db_session() as session:
         row = session.get(FeishuTableSnapshot, int(source_id))
         return _feishu_table_snapshot_dict(row) if row else None
+
+
+def get_feishu_table_snapshots(source_ids: list[int]) -> dict[int, dict]:
+    ids = [int(source_id) for source_id in source_ids]
+    if not ids:
+        return {}
+    with db_session() as session:
+        rows = session.scalars(
+            select(FeishuTableSnapshot).where(FeishuTableSnapshot.source_id.in_(ids))
+        ).all()
+        return {
+            int(row.source_id): _feishu_table_snapshot_dict(row)
+            for row in rows
+        }
 
 
 def load_feishu_table_records(source_id: int) -> list[dict]:

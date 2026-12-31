@@ -19,6 +19,7 @@ from app.database import (
     inventory_signature_matches,
     save_inventory_catalog,
 )
+from app.services.table_filters import matches_table_filters
 
 
 LogFn = Optional[Callable[[str], None]]
@@ -756,6 +757,8 @@ def filter_catalog_items(
     germany_cost_max: Optional[float] = None,
     uk_cost_min: Optional[float] = None,
     uk_cost_max: Optional[float] = None,
+    filters: Optional[list[dict[str, str]]] = None,
+    filter_match: str = "all",
 ) -> list:
     """多条件筛选库存明细。
 
@@ -845,6 +848,10 @@ def filter_catalog_items(
             return False
         if not in_range(item_field_number(item, FEISHU_UK_COST_FIELD), uk_cost_min, uk_cost_max):
             return False
+        if filters:
+            fields = item.get("fields")
+            if not matches_table_filters(fields if isinstance(fields, dict) else {}, filters, filter_match):
+                return False
         return True
 
     return [item for sku, item in sorted(catalog.items()) if matches(sku, item)]

@@ -5,6 +5,7 @@ import {
   errorMessage,
   getAdminFeishuTableColumnSettings,
   getAdminInventoryItems,
+  getFeishuTableColumnValues,
   getFeishuTableRecords,
   getInventoryItems,
   saveAdminFeishuColumnWidths,
@@ -14,7 +15,7 @@ import {
 } from '../api'
 import type { InventoryItemFilters } from '../api'
 import { notifyError } from '../feedback'
-import type { FeishuTableSource, InventoryStatus, SkuResult } from '../types'
+import type { FeishuTableSource, InventoryStatus, SkuResult, TableFilterCondition } from '../types'
 import FeishuInventoryDetailDrawer from './FeishuInventoryDetailDrawer.vue'
 import FeishuInventoryTable from './FeishuInventoryTable.vue'
 import FeishuTableTitleDropdown from './FeishuTableTitleDropdown.vue'
@@ -26,6 +27,7 @@ const props = defineProps<{
   selectedTableId: number | null
   mode: 'user' | 'admin'
   primaryStatus?: InventoryStatus | null
+  initialPrimaryData?: { items: SkuResult[]; total: number } | null
 }>()
 
 const emit = defineEmits<{
@@ -33,20 +35,24 @@ const emit = defineEmits<{
   'table-change': [value: number]
 }>()
 
-const items = ref<SkuResult[]>([])
+const prefetchedPrimary = props.initialPrimaryData
+const items = ref<SkuResult[]>(prefetchedPrimary?.items ?? [])
 const columns = ref<string[]>([])
 const columnWidths = ref<Record<string, number>>({})
-const total = ref(0)
+const total = ref(prefetchedPrimary?.total ?? 0)
 const page = ref(1)
 const pageSize = ref(10)
 const loading = ref(false)
 const error = ref('')
-const filters = ref<InventoryItemFilters>({ query: '' })
-const customFilters = ref<InventoryItemFilters>({ query: '' })
+const filters = ref<InventoryItemFilters>({ query: '', filters: [], filterMatch: 'all' })
+const customFilters = ref<InventoryItemFilters>({ query: '', filters: [], filterMatch: 'all' })
 const appliedQuery = ref('')
+const appliedFilters = ref<TableFilterCondition[]>([])
+const appliedFilterMatch = ref<'all' | 'any'>('all')
 const detailVisible = ref(false)
 const detailItem = ref<SkuResult | null>(null)
 const columnSettingsCache = new Map<number, { columns: string[]; widths: Record<string, number> }>()
+const loadedTableKey = ref(prefetchedPrimary ? 'primary' : '')
 let loadSequence = 0
 
 const selectedTable = computed(() => props.tables.find((table) => table.id === props.selectedTableId) ?? null)
@@ -57,12 +63,20 @@ const primaryExists = computed(() => Boolean(props.primaryStatus?.exists))
 const currentTableLabel = computed(
   () => selectedTable.value?.name || props.primaryStatus?.source_name || 'SKU基础信息表',
 )
+function hasFilterValue(value: unknown) {
+  if (value === '' || value === null || value === undefined) return false
+  if (Array.isArray(value)) return value.length > 0
+  return true
+}
+
 const emptyText = computed(() => {
   if (isPrimary.value) {
-    const hasFilters = Object.values(filters.value).some((value) => value !== '' && value !== null && value !== undefined)
+    const hasFilters = Object.values(filters.value).some(hasFilterValue)
     return hasFilters ? '没有找到匹配的数据，试试调整筛选条件' : '暂无数据'
   }
-  return appliedQuery.value ? `没有找到包含“${appliedQuery.value}”的记录` : '暂无数据'
+  return appliedQuery.value || appliedFilters.value.length
+    ? '没有找到匹配的数据，试试调整筛选条件'
+    : '暂无数据'
 })
 
 const effectiveColumns = computed(() => {
@@ -71,6 +85,22 @@ const effectiveColumns = computed(() => {
   const firstFields = items.value.find((item) => item.fields && Object.keys(item.fields).length)?.fields
   return firstFields ? Object.keys(firstFields) : ['内容']
 })
+
+const filterColumns = computed(() => {
+  if (columns.value.length) return columns.value
+  if (isPrimary.value && props.primaryStatus?.columns?.length) return props.primaryStatus.columns
+  const firstFields = items.value.find((item) => item.fields && Object.keys(item.fields).length)?.fields
+  return firstFields ? Object.keys(firstFields) : []
+})
+
+const activeSourceId = computed(
+  () => props.selectedTableId ?? props.tables.find((table) => table.is_primary)?.id ?? null,
+)
+
+async function loadFilterColumnValues(column: string) {
+  if (!activeSourceId.value) return []
+  return await getFeishuTableColumnValues(activeSourceId.value, column)
+}
 
 const storageKey = computed(() => {
   if (isPrimary.value) return props.primaryStatus?.source_name || 'SKU基础信息表'
@@ -113,6 +143,8 @@ async function loadCustom() {
   const [data, settings] = await Promise.all([
     getFeishuTableRecords(table.id, {
       query: appliedQuery.value,
+      filters: appliedFilters.value,
+      filterMatch: appliedFilterMatch.value,
       page: page.value,
       page_size: pageSize.value,
     }),
@@ -158,6 +190,8 @@ function searchPrimary() {
 
 function searchCustom() {
   appliedQuery.value = (customFilters.value.query ?? '').trim()
+  appliedFilters.value = (customFilters.value.filters ?? []).map((condition) => ({ ...condition }))
+  appliedFilterMatch.value = customFilters.value.filterMatch === 'any' ? 'any' : 'all'
   page.value = 1
   void load()
 }
@@ -214,11 +248,26 @@ function handleResize(payload: { column: string; width: number }) {
   }
 }
 
-watch(() => props.selectedTableId, () => {
+function tableKeyFor(id: number | null) {
+  const table = props.tables.find((item) => item.id === id) ?? null
+  return !table || table.is_primary ? 'primary' : `table:${id}`
+}
+
+watch(() => props.selectedTableId, (nextId, previousId) => {
+  const nextKey = tableKeyFor(nextId)
+  if (
+    nextKey === loadedTableKey.value
+    && (nextId === previousId || previousId === null || previousId === undefined)
+  ) {
+    return
+  }
+  loadedTableKey.value = nextKey
   page.value = 1
-  customFilters.value = { query: '' }
+  customFilters.value = { query: '', filters: [], filterMatch: 'all' }
   appliedQuery.value = ''
-  filters.value = { query: '' }
+  appliedFilters.value = []
+  appliedFilterMatch.value = 'all'
+  filters.value = { query: '', filters: [], filterMatch: 'all' }
   items.value = []
   columns.value = []
   columnWidths.value = {}
@@ -272,6 +321,8 @@ defineExpose({ reload: load })
       v-model="filters"
       class="feishu-table-workspace__filter"
       :is-feishu-source="true"
+      :columns="filterColumns"
+      :load-column-values="loadFilterColumnValues"
       :loading="loading"
       :items-loading="loading"
       :show-refresh="false"
@@ -283,6 +334,8 @@ defineExpose({ reload: load })
       v-model="customFilters"
       class="feishu-table-workspace__filter"
       :is-feishu-source="true"
+      :columns="filterColumns"
+      :load-column-values="loadFilterColumnValues"
       :loading="loading"
       :items-loading="loading"
       :show-refresh="false"

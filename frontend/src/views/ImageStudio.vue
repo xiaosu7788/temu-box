@@ -15,6 +15,7 @@ import type { ImageBatch, ImageJob, ImageMaterial, ImagePreset, ImagePresetPaylo
 import { confirmAction, notifyError, notifySuccess } from '../feedback'
 
 const availability = ref<any>(null)
+const availabilityLoaded = ref(false)
 const usage = ref<ImageUsage | null>(null)
 const jobs = ref<ImageJob[]>([])
 const totalJobs = ref(0)
@@ -269,6 +270,7 @@ watch([query, status], () => {
 async function loadAvailability() {
   try {
     availability.value = await getImageAvailability()
+    availabilityLoaded.value = true
     if (!availability.value.configured) return
     const defaults = availability.value.defaults || {}
     const modelOptions = studioModelOptions.value.map((item: { value: string }) => item.value)
@@ -1595,10 +1597,10 @@ onBeforeUnmount(() => {
 <template>
   <div class="image-studio-page">
     <ImageWorkbenchModes active="free" />
-    <div v-if="!configured" class="image-studio-notice">
+    <div v-if="availabilityLoaded && !configured" class="image-studio-notice">
       <el-icon><Setting /></el-icon><span>管理员尚未配置生图源。你可以先熟悉工作台，配置完成后即可提交真实任务。</span>
     </div>
-    <div v-else-if="!usable" class="image-studio-notice is-warning">
+    <div v-else-if="availabilityLoaded && !usable" class="image-studio-notice is-warning">
       <el-icon><Setting /></el-icon><span>{{ availability?.reason || '生图渠道正在冷却，请稍后重试或联系管理员检查渠道。' }}</span>
     </div>
 

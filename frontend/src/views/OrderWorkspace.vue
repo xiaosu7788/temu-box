@@ -9,7 +9,7 @@ import type { TaskItem } from '../types'
 import CostRules from '../components/CostRules.vue'
 import FileUploadCard from '../components/FileUploadCard.vue'
 import CopyableText from '../components/CopyableText.vue'
-import { selectedRegionCode as regionCode } from '../regionState'
+import { regionOptionsLoaded, selectedRegionCode as regionCode } from '../regionState'
 
 const router = useRouter()
 const salesFiles = ref<UploadUserFile[]>([])
@@ -115,7 +115,7 @@ onBeforeUnmount(() => pollTimer && window.clearInterval(pollTimer))
 
 <template>
   <el-alert
-    v-if="!regionCode"
+    v-if="regionOptionsLoaded && !regionCode"
     type="warning"
     :closable="false"
     show-icon
@@ -175,7 +175,7 @@ onBeforeUnmount(() => pollTimer && window.clearInterval(pollTimer))
 
     <div class="action-row order-submit-row">
       <span v-if="!canSubmit" class="order-submit-hint">两个文件都上传后可开始计算</span>
-      <span v-else-if="!regionCode" class="order-submit-hint">请先在顶部选择业务区域</span>
+      <span v-else-if="regionOptionsLoaded && !regionCode" class="order-submit-hint">请先在顶部选择业务区域</span>
       <span v-else class="order-submit-hint is-ready">已就绪，可以开始计算</span>
       <el-button type="primary" size="large" :disabled="!canSubmit || !!isActive || !regionCode" :loading="submitting" @click="submit">
         开始计算

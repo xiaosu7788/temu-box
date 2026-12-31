@@ -22,11 +22,13 @@ const tableDialogVisible = ref(false)
 const tableEditing = ref<FeishuTableSource | null>(null)
 const tableSaving = ref(false)
 const pollingTableIds = new Set<number>()
+const tableScopeUpdating = reactive(new Set<number>())
 let disposed = false
 const tableForm = reactive({
   name: '',
   wiki_url: '',
   enabled: true,
+  use_view: true,
 })
 
 const form = reactive<SystemSettings>({
@@ -120,16 +122,20 @@ async function loadFeishuTables() {
 async function pollTableSync(tableId: number, previousSyncedAt: string) {
   if (pollingTableIds.has(tableId) || disposed) return
   pollingTableIds.add(tableId)
+  let delay = 500
   try {
     while (!disposed) {
-      await new Promise((resolve) => window.setTimeout(resolve, 2000))
+      await new Promise((resolve) => window.setTimeout(resolve, delay))
       if (disposed) return
       const tables = await getAdminFeishuTables()
       if (disposed) return
       feishuTables.value = tables
       const current = tables.find((table) => table.id === tableId)
       if (!current) return
-      if (current.syncing) continue
+      if (current.syncing) {
+        delay = Math.min(2000, Math.round(delay * 1.6))
+        continue
+      }
       if (current.last_synced_at && current.last_synced_at !== previousSyncedAt) {
         notifySuccess(`已同步「${current.name}」`)
       } else if (current.last_error) {
@@ -151,6 +157,7 @@ function openCreateTable() {
   tableForm.name = ''
   tableForm.wiki_url = ''
   tableForm.enabled = true
+  tableForm.use_view = true
   tableDialogVisible.value = true
 }
 
@@ -159,6 +166,7 @@ function openEditTable(table: FeishuTableSource) {
   tableForm.name = table.name
   tableForm.wiki_url = table.wiki_url
   tableForm.enabled = table.enabled
+  tableForm.use_view = table.use_view
   tableDialogVisible.value = true
 }
 
@@ -174,17 +182,24 @@ async function saveTable() {
   try {
     const editing = tableEditing.value
     const urlChanged = Boolean(editing && editing.wiki_url.trim() !== wikiUrl)
+    const scopeChanged = Boolean(editing && editing.use_view !== tableForm.use_view)
     const saved = editing
       ? await updateAdminFeishuTable(editing.id, {
           name,
           wiki_url: wikiUrl,
           enabled: editing.is_primary ? undefined : tableForm.enabled,
+          use_view: tableForm.use_view,
         })
-      : await createAdminFeishuTable({ name, wiki_url: wikiUrl, enabled: tableForm.enabled })
+      : await createAdminFeishuTable({
+          name,
+          wiki_url: wikiUrl,
+          enabled: tableForm.enabled,
+          use_view: tableForm.use_view,
+        })
     tableDialogVisible.value = false
     await loadFeishuTables()
     notifySuccess('数据表已保存')
-    if (saved.enabled && (!editing || urlChanged)) syncTarget = saved
+    if (saved.enabled && (!editing || urlChanged || scopeChanged)) syncTarget = saved
   } catch (error) {
     notifyError(error)
   } finally {
@@ -201,10 +216,31 @@ async function toggleTableEnabled(table: FeishuTableSource, value: string | numb
       name: table.name,
       wiki_url: table.wiki_url,
       enabled: Boolean(value),
+      use_view: table.use_view,
     })
     await loadFeishuTables()
   } catch (error) {
     notifyError(error)
+  }
+}
+
+async function toggleTableView(table: FeishuTableSource, value: string | number | boolean) {
+  if (tableScopeUpdating.has(table.id)) return
+  tableScopeUpdating.add(table.id)
+  try {
+    const saved = await updateAdminFeishuTable(table.id, {
+      name: table.name,
+      wiki_url: table.wiki_url,
+      enabled: table.is_primary ? undefined : table.enabled,
+      use_view: Boolean(value),
+    })
+    const index = feishuTables.value.findIndex((item) => item.id === table.id)
+    if (index >= 0) feishuTables.value[index] = saved
+    if (saved.enabled) await syncTable(saved)
+  } catch (error) {
+    notifyError(error)
+  } finally {
+    tableScopeUpdating.delete(table.id)
   }
 }
 
@@ -535,13 +571,26 @@ onBeforeUnmount(() => {
                 <el-table-column label="记录数" width="90" align="right">
                   <template #default="{ row }">{{ row.record_count }}</template>
                 </el-table-column>
-                <el-table-column label="最近同步" width="170">
+                <el-table-column label="最近同步" width="210">
                   <template #default="{ row }">
                     <span v-if="row.syncing" class="sync-in-progress">
                       <span class="sync-in-progress__dot" />
-                      同步中
+                      <span>同步中</span>
+                      <span v-if="row.sync_records" class="sync-progress-text">
+                        {{ row.sync_pages || 1 }} 页 · {{ row.sync_records.toLocaleString() }} 条
+                      </span>
                     </span>
                     <span v-else>{{ row.synced_at || '-' }}</span>
+                  </template>
+                </el-table-column>
+                <el-table-column label="按视图" width="86" align="center">
+                  <template #default="{ row }">
+                    <el-switch
+                      :model-value="row.use_view"
+                      :loading="tableScopeUpdating.has(row.id)"
+                      :disabled="row.is_primary || row.syncing"
+                      @change="toggleTableView(row, $event)"
+                    />
                   </template>
                 </el-table-column>
                 <el-table-column label="启用" width="80" align="center">
@@ -614,6 +663,13 @@ onBeforeUnmount(() => {
               </el-form-item>
               <el-form-item v-if="!tableEditing?.is_primary" label="启用">
                 <el-switch v-model="tableForm.enabled" />
+              </el-form-item>
+              <el-form-item label="同步范围">
+                <el-switch
+                  v-model="tableForm.use_view"
+                  active-text="按链接视图"
+                  inactive-text="整张表"
+                />
               </el-form-item>
             </el-form>
             <template #footer>
@@ -697,6 +753,11 @@ onBeforeUnmount(() => {
   background: currentColor;
   border-radius: 50%;
   animation: sync-pulse 1.2s ease-in-out infinite;
+}
+.sync-progress-text {
+  margin-left: 2px;
+  color: var(--tb-color-text-muted, #667085);
+  font-size: 12px;
 }
 @keyframes sync-pulse {
   0%,

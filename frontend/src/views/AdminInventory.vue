@@ -12,6 +12,7 @@ import AdminWeightHeadcost from './AdminWeightHeadcost.vue'
 import CopyableText from '../components/CopyableText.vue'
 import FeishuTableWorkspace from '../components/FeishuTableWorkspace.vue'
 import InventoryFilterBar from '../components/InventoryFilterBar.vue'
+import InventoryStartupSkeleton from '../components/InventoryStartupSkeleton.vue'
 import TablePaginationBar from '../components/ui/TablePaginationBar.vue'
 type InventoryTab = 'inventory' | 'half-headcost' | 'weight-headcost'
 
@@ -48,7 +49,8 @@ const inventoryEnabled = computed(() => status.value?.inventory_enabled !== fals
 const isFeishuSource = computed(() => status.value?.source_type === 'feishu')
 const feishuTables = ref<FeishuTableSource[]>([])
 const selectedTableId = ref<number | null>(null)
-const tablesLoaded = ref(false)
+const statusLoaded = ref(false)
+const startupData = ref<{ items: SkuResult[]; total: number } | null>(null)
 const workspaceRef = ref<InstanceType<typeof FeishuTableWorkspace> | null>(null)
 const selectedTable = computed(() => feishuTables.value.find((table) => table.id === selectedTableId.value) ?? null)
 const isPrimaryTable = computed(() => !selectedTable.value || selectedTable.value.is_primary)
@@ -60,8 +62,7 @@ const filters = ref<InventoryItemFilters>({ query: '' })
 async function refreshFeishuWorkspace() {
   loading.value = true
   try {
-    await refreshStatus()
-    await loadFeishuTables()
+    await Promise.all([refreshStatus(), loadFeishuTables()])
     await workspaceRef.value?.reload()
   } catch (error) {
     notifyError(error)
@@ -144,23 +145,24 @@ async function refreshStatus() {
   status.value = await getAdminInventory()
 }
 
+function applyFeishuTables(tables: FeishuTableSource[]) {
+  feishuTables.value = tables
+  const current = tables.find((table) => table.id === selectedTableId.value)
+  const primary = tables.find((table) => table.is_primary) || tables[0] || null
+  selectedTableId.value = current?.id ?? primary?.id ?? null
+}
+
 async function loadFeishuTables() {
   if (!isFeishuSource.value || !inventoryEnabled.value) {
     feishuTables.value = []
     selectedTableId.value = null
-    tablesLoaded.value = true
     return
   }
   try {
     const tables = await getFeishuTables()
-    feishuTables.value = tables
-    const current = tables.find((table) => table.id === selectedTableId.value)
-    const primary = tables.find((table) => table.is_primary) || tables[0] || null
-    selectedTableId.value = current?.id ?? primary?.id ?? null
+    applyFeishuTables(tables)
   } catch (error) {
     notifyError(error)
-  } finally {
-    tablesLoaded.value = true
   }
 }
 
@@ -181,6 +183,7 @@ async function loadItems() {
 async function load() {
   try {
     await refreshStatus()
+    statusLoaded.value = true
     await loadFeishuTables()
     if (isFeishuSource.value) {
       items.value = []
@@ -194,6 +197,7 @@ async function load() {
       total.value = 0
     }
   } catch (error) {
+    statusLoaded.value = true
     notifyError(error)
   }
 }
@@ -402,8 +406,51 @@ async function remove(item: SkuResult) {
   }
 }
 
+async function initialize() {
+  const tablesPromise = getFeishuTables()
+    .then((tables) => ({ tables, error: null as unknown }))
+    .catch((error: unknown) => ({ tables: null, error }))
+  const itemsPromise = getAdminInventoryItems(filters.value, page.value, pageSize.value)
+    .then((data) => ({ data, error: null as unknown }))
+    .catch((error: unknown) => ({ data: null, error }))
+
+  const statusPromise = refreshStatus().catch(notifyError)
+  const [itemsResult] = await Promise.all([itemsPromise, statusPromise])
+  statusLoaded.value = true
+
+  if (!status.value) {
+    void tablesPromise
+    return
+  }
+
+  const prefetched = itemsResult && itemsResult.data ? itemsResult.data : null
+  if (!isFeishuSource.value) {
+    void tablesPromise
+    if (inventoryEnabled.value && status.value.exists) {
+      if (prefetched) {
+        items.value = prefetched.items
+        total.value = prefetched.total
+      } else {
+        await loadItems()
+      }
+    } else {
+      items.value = []
+      total.value = 0
+    }
+    return
+  }
+
+  if (prefetched) {
+    startupData.value = { items: prefetched.items, total: prefetched.total }
+  }
+  void tablesPromise.then((tableResult) => {
+    if (tableResult.error) notifyError(tableResult.error)
+    else if (tableResult.tables) applyFeishuTables(tableResult.tables)
+  })
+}
+
 onMounted(() => {
-  void load()
+  void initialize()
   void checkPendingUpload()
 })
 </script>
@@ -411,7 +458,7 @@ onMounted(() => {
 <template>
   <div class="admin-page admin-inventory-page admin-inventory-page--fixed">
     <el-alert
-      v-if="activeTab === 'inventory' && !inventoryEnabled"
+      v-if="statusLoaded && activeTab === 'inventory' && !inventoryEnabled"
       class="inventory-scope-alert"
       type="info"
       :closable="false"
@@ -420,7 +467,7 @@ onMounted(() => {
       description="该公司尚未接入库存逻辑；启用前需先确定库存数据来源与解析规则。"
     />
     <el-alert
-      v-else-if="activeTab === 'inventory' && isPrimaryTable && isFeishuSource && !status?.exists"
+      v-else-if="statusLoaded && activeTab === 'inventory' && isPrimaryTable && isFeishuSource && !status?.exists"
       class="inventory-scope-alert"
       :type="status?.configured ? 'info' : 'error'"
       :closable="false"
@@ -438,12 +485,17 @@ onMounted(() => {
         <template #label>
           <span>库存数据</span>
         </template>
+        <InventoryStartupSkeleton v-if="!statusLoaded" />
+        <div v-else-if="!status" class="inventory-missing">
+          <el-alert type="error" :closable="false" show-icon title="库存状态加载失败" description="请稍后重试。" />
+        </div>
         <FeishuTableWorkspace
-          v-if="isFeishuSource && inventoryEnabled && tablesLoaded"
+          v-else-if="isFeishuSource && inventoryEnabled"
           ref="workspaceRef"
           v-model:selected-table-id="selectedTableId"
           :tables="feishuTables"
           :primary-status="status"
+          :initial-primary-data="startupData"
           mode="admin"
         >
           <template #actions>

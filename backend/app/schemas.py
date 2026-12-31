@@ -301,12 +301,14 @@ class FeishuTableCreatePayload(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     wiki_url: str = Field(min_length=1, max_length=2048)
     enabled: bool = True
+    use_view: bool = True
 
 
 class FeishuTableUpdatePayload(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     wiki_url: str = Field(min_length=1, max_length=2048)
     enabled: Optional[bool] = None
+    use_view: Optional[bool] = None
 
 
 class PdfToolSettingsPayload(BaseModel):

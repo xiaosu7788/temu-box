@@ -9,7 +9,7 @@ import type { ActivityIdProfitRule, ActivityIdType, ActivityPricingMode, Activit
 import CostRules from '../components/CostRules.vue'
 import FileUploadCard from '../components/FileUploadCard.vue'
 import CopyableText from '../components/CopyableText.vue'
-import { selectedRegionCode as regionCode } from '../regionState'
+import { regionOptionsLoaded, selectedRegionCode as regionCode } from '../regionState'
 
 const files = ref<UploadUserFile[]>([])
 const task = ref<ActivityTaskItem | null>(null)
@@ -756,7 +756,7 @@ onBeforeUnmount(stopPolling)
 
 <template>
   <el-alert
-    v-if="!regionCode"
+    v-if="regionOptionsLoaded && !regionCode"
     type="warning"
     :closable="false"
     show-icon

@@ -174,6 +174,7 @@ const editingAssetId = ref('')
 const referenceUploading = ref(false)
 const catalog = ref<EcomCatalog | null>(null)
 const availability = ref<any>(null)
+const availabilityLoaded = ref(false)
 const usage = ref<ImageUsage | null>(null)
 const projects = ref<EcomProject[]>([])
 const libraries = ref<EcomLibraries>({ styles: [], products: [] })
@@ -986,6 +987,7 @@ async function loadData() {
     catalog.value = catalogData
     if (!catalogData.assistant?.configured) workspaceMode.value = 'form'
     availability.value = availabilityData
+    availabilityLoaded.value = true
     usage.value = usageData
     projects.value = projectItems
     libraries.value = libraryData
@@ -2641,8 +2643,8 @@ onBeforeUnmount(() => {
     <ImageWorkbenchModes active="ecommerce" />
     <input ref="referenceInput" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden @change="onReferenceFiles(($event.target as HTMLInputElement).files)" />
 
-    <div v-if="!configured" class="image-studio-notice"><el-icon><Picture /></el-icon><span>管理员尚未配置生图源，配置后即可生成电商套图。</span></div>
-    <div v-else-if="!usable" class="image-studio-notice is-warning"><el-icon><Picture /></el-icon><span>{{ availability?.reason || '当前生图渠道暂不可用。' }}</span></div>
+    <div v-if="availabilityLoaded && !configured" class="image-studio-notice"><el-icon><Picture /></el-icon><span>管理员尚未配置生图源，配置后即可生成电商套图。</span></div>
+    <div v-else-if="availabilityLoaded && !usable" class="image-studio-notice is-warning"><el-icon><Picture /></el-icon><span>{{ availability?.reason || '当前生图渠道暂不可用。' }}</span></div>
 
     <section v-if="workspaceMode === 'chat'" class="ecom-agent-page">
       <div class="ecom-agent-toolbar">

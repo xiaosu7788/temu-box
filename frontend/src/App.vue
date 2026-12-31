@@ -30,7 +30,7 @@ import AdminLayout from './components/AdminLayout.vue'
 import CommandPalette, { type CommandItem } from './components/CommandPalette.vue'
 import CompanySwitcher from './components/CompanySwitcher.vue'
 import FloatingTaskCenter from './components/FloatingTaskCenter.vue'
-import { selectedRegionCode } from './regionState'
+import { regionOptionsLoaded, regionOptionsLoading, selectedRegionCode } from './regionState'
 import { clearActiveCompany, homeCompanyName, setHomeCompany } from './companyState'
 import { applyStoreFeature, storeFeatureEnabled } from './storeState'
 import { sidebarCollapsed, toggleSidebarCollapsed } from './sidebarState'
@@ -56,7 +56,11 @@ const imageWorkbenchPage = computed(() => route.path === '/image' || route.path.
 const showRegionPicker = computed(() => route.path === '/orders' || route.path === '/activities')
 const regionModule = computed<'orders' | 'activities' | undefined>(() => route.path === '/orders' ? 'orders' : route.path === '/activities' ? 'activities' : undefined)
 watch(regionModule, (module, previous) => {
-  if (module && module !== previous) selectedRegionCode.value = ''
+  if (module && module !== previous) {
+    selectedRegionCode.value = ''
+    regionOptionsLoaded.value = false
+    regionOptionsLoading.value = true
+  }
 })
 const inventoryPage = computed(() => route.path === '/inventory')
 // 后台管理是独立页面：/admin 路由下整体切换为 AdminLayout 外壳
