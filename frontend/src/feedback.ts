@@ -37,6 +37,28 @@ export async function confirmAction(message: string, title = '确认操作'): Pr
   }
 }
 
+export async function chooseDialogAction(
+  message: string,
+  title: string,
+  confirmText: string,
+  cancelText: string,
+): Promise<'confirm' | 'cancel' | null> {
+  try {
+    await ElMessageBox.confirm(message, title, {
+      type: 'warning',
+      confirmButtonText: confirmText,
+      cancelButtonText: cancelText,
+      closeOnClickModal: false,
+      closeOnPressEscape: true,
+      distinguishCancelAndClose: true,
+      autofocus: false,
+    })
+    return 'confirm'
+  } catch (action) {
+    return action === 'cancel' ? 'cancel' : null
+  }
+}
+
 /**
  * 让用户输入一行文字（例如给预设起名）。取消返回 null。
  *

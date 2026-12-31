@@ -3977,6 +3977,14 @@ def image_ecom_assist(payload: dict, user: dict = Depends(current_user)):
         raise _image_error(exc) from exc
 
 
+@app.post("/api/image/ecom/prompt/optimize")
+def image_ecom_prompt_optimize(payload: dict, user: dict = Depends(current_user)):
+    try:
+        return image_ecom.optimize_agent_prompt(user["id"], payload)
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+
+
 @app.post("/api/image/ecom/assist/tasks", status_code=202)
 def create_image_ecom_assist_task(payload: dict, user: dict = Depends(current_user)):
     try:
@@ -4010,37 +4018,100 @@ def cancel_image_ecom_assist_task(task_id: str, user: dict = Depends(current_use
     return {"task": task}
 
 
+@app.post("/api/image/ecom/assist/tasks/{task_id}/retry", status_code=202)
+def retry_image_ecom_assist_task(task_id: str, user: dict = Depends(current_user)):
+    try:
+        task = image_ecom.retry_assist_task(user["id"], task_id)
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+    if task is None:
+        raise HTTPException(status_code=404, detail="AI 任务不存在或已过期")
+    return {"task": task}
+
+
 @app.get("/api/image/ecom/assist/tasks/{task_id}/events")
 async def stream_image_ecom_assist_task(
     task_id: str,
     request: Request,
+    after: int = Query(0, ge=0),
     user: dict = Depends(current_user),
 ):
     async def event_stream():
-        last_signature = ""
-        last_emit = asyncio.get_running_loop().time()
-        deadline = asyncio.get_running_loop().time() + 440
-        while asyncio.get_running_loop().time() < deadline:
+        cursor = max(0, int(after or 0))
+        header_cursor = request.headers.get("last-event-id", "").strip()
+        if header_cursor.isdigit():
+            cursor = max(cursor, int(header_cursor))
+        loop = asyncio.get_running_loop()
+        last_emit = loop.time()
+        deadline = loop.time() + 440
+        last_task_poll = 0.0
+        task: Optional[dict] = None
+
+        def frame(event_name: str, payload: dict, sequence: int) -> str:
+            return (
+                f"id: {max(0, int(sequence))}\n"
+                f"event: {event_name}\n"
+                f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            )
+
+        while loop.time() < deadline:
             if await request.is_disconnected():
                 return
-            task = await run_in_threadpool(image_ecom.get_assist_task, user["id"], task_id)
-            if task is None:
-                yield f"event: error\ndata: {json.dumps({'message': 'AI 任务不存在或已过期'}, ensure_ascii=False)}\n\n"
-                return
-            signature = json.dumps(task, ensure_ascii=False, sort_keys=True)
-            if signature != last_signature:
-                terminal = task.get("status") in {"succeeded", "failed", "cancelled"}
-                event_name = "done" if terminal else "status"
-                yield f"event: {event_name}\ndata: {json.dumps(task, ensure_ascii=False)}\n\n"
-                last_signature = signature
-                last_emit = asyncio.get_running_loop().time()
-                if terminal:
+            now = loop.time()
+            if task is None or now - last_task_poll >= 1.0:
+                task = await run_in_threadpool(image_ecom.get_assist_task, user["id"], task_id)
+                if task is None:
+                    yield frame(
+                        "error",
+                        {"message": "AI 任务不存在或已过期"},
+                        cursor,
+                    )
                     return
-            elif asyncio.get_running_loop().time() - last_emit >= 10:
+                last_task_poll = now
+            try:
+                event_seq = max(0, int(task.get("event_seq") or 0))
+            except (TypeError, ValueError):
+                event_seq = 0
+            terminal = task.get("status") in {"succeeded", "failed", "cancelled"}
+            if terminal:
+                yield frame("done", task, max(cursor, event_seq))
+                return
+            replay = image_ecom.get_assist_task_events(task_id, cursor)
+            events = replay.get("events") if isinstance(replay, dict) else []
+            events = events if isinstance(events, list) else []
+            if isinstance(replay, dict) and replay.get("missing"):
+                yield frame("snapshot", task, max(cursor, event_seq))
+                cursor = max(cursor, event_seq)
+                last_emit = now
+            else:
+                sent = False
+                for item in events:
+                    if not isinstance(item, dict):
+                        continue
+                    sequence = max(0, int(item.get("seq") or 0))
+                    if sequence <= cursor:
+                        continue
+                    event_name = str(item.get("event") or "progress")
+                    payload = item.get("data") if isinstance(item.get("data"), dict) else {}
+                    yield frame(event_name, payload, sequence)
+                    cursor = sequence
+                    last_emit = now
+                    sent = True
+                    if event_name == "done":
+                        return
+                if not sent and event_seq > cursor:
+                    yield frame("snapshot", task, event_seq)
+                    cursor = event_seq
+                    last_emit = now
+            if loop.time() - last_emit >= 10:
                 yield ": ping\n\n"
-                last_emit = asyncio.get_running_loop().time()
-            await asyncio.sleep(0.5)
-        yield f"event: error\ndata: {json.dumps({'message': 'AI 处理超时'}, ensure_ascii=False)}\n\n"
+                last_emit = loop.time()
+            await asyncio.sleep(0.05)
+        yield frame(
+            "error",
+            {"message": "AI 处理超时"},
+            cursor,
+        )
 
     return StreamingResponse(
         event_stream(),
@@ -4063,7 +4134,89 @@ def save_image_ecom_chat_draft(payload: dict, user: dict = Depends(current_user)
         user["id"],
         payload.get("messages"),
         payload.get("state"),
+        payload.get("expected_revision"),
+        payload.get("persist_conversation", True) is not False,
     )
+
+
+@app.get("/api/image/ecom/agent/conversations")
+def list_image_ecom_agent_conversations(
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    user: dict = Depends(current_user),
+):
+    try:
+        return image_ecom.list_agent_conversations(user["id"], limit=limit, offset=offset)
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+
+
+@app.post("/api/image/ecom/agent/conversations")
+def create_image_ecom_agent_conversation(payload: dict, user: dict = Depends(current_user)):
+    try:
+        return image_ecom.create_agent_conversation(user["id"], payload)
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+
+
+@app.get("/api/image/ecom/agent/conversations/{conversation_id}")
+def get_image_ecom_agent_conversation(conversation_id: str, user: dict = Depends(current_user)):
+    try:
+        return image_ecom.get_agent_conversation(user["id"], conversation_id)
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+
+
+@app.put("/api/image/ecom/agent/conversations/{conversation_id}")
+def save_image_ecom_agent_conversation(
+    conversation_id: str,
+    payload: dict,
+    user: dict = Depends(current_user),
+):
+    try:
+        return image_ecom.save_agent_conversation(user["id"], conversation_id, payload)
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+
+
+@app.patch("/api/image/ecom/agent/conversations/{conversation_id}")
+def rename_image_ecom_agent_conversation(
+    conversation_id: str,
+    payload: dict,
+    user: dict = Depends(current_user),
+):
+    try:
+        return image_ecom.rename_agent_conversation(
+            user["id"],
+            conversation_id,
+            payload.get("title"),
+        )
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+
+
+@app.delete("/api/image/ecom/agent/conversations")
+def delete_image_ecom_agent_conversations(payload: dict, user: dict = Depends(current_user)):
+    try:
+        return image_ecom.delete_agent_conversations(user["id"], payload.get("ids"))
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+
+
+@app.post("/api/image/ecom/agent/conversations/bulk-delete")
+def bulk_delete_image_ecom_agent_conversations(payload: dict, user: dict = Depends(current_user)):
+    try:
+        return image_ecom.delete_agent_conversations(user["id"], payload.get("ids"))
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
+
+
+@app.delete("/api/image/ecom/agent/conversations/{conversation_id}")
+def delete_image_ecom_agent_conversation(conversation_id: str, user: dict = Depends(current_user)):
+    try:
+        return image_ecom.delete_agent_conversations(user["id"], [conversation_id])
+    except image_studio.ImageStudioError as exc:
+        raise _image_error(exc) from exc
 
 
 @app.get("/api/image/ecom/projects")

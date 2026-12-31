@@ -8,6 +8,7 @@ import ImageQuickMenu from '../components/ImageQuickMenu.vue'
 import ImageWorkbenchModes from '../components/ImageWorkbenchModes.vue'
 import { consumeImageStudioEditHandoff } from '../imageStudioHandoff'
 import { createImageGalleryZip, downloadBlob } from '../imageGalleryArchive'
+import { imageFileToWebp } from '../imageReferenceUpload'
 import { DEFAULT_IMAGE_SIZES, imageSizeLabel } from '../imageStudioOptions'
 import { bulkDeleteImageJobs, cancelImageJob, controlImageBatch, createImageBatch, createImageJob, createImagePreset, deleteImageJob, deleteImageMaterials, deleteImagePreset, deleteImageUpload, getImageAvailability, getImageBatch, getImageJob, getImageJobs, getImageMaterials, getImagePresets, getImageUsage, markImageMaterialsUsed, retryImageJob, saveImageAssetsAsMaterials, updateImagePreset, uploadImageMaterial, uploadImageReference } from '../api'
 import type { ImageBatch, ImageJob, ImageMaterial, ImagePreset, ImagePresetPayload, ImageUsage } from '../api'
@@ -74,7 +75,6 @@ type StudioReference = {
   uploading?: boolean
   localUrl?: string
 }
-const REFERENCE_WEBP_QUALITY = 0.9
 const references = ref<StudioReference[]>([])
 const mask = ref<{ id: string; url: string; filename: string; mime: string } | null>(null)
 const draggingReferenceId = ref<string | null>(null)
@@ -432,40 +432,6 @@ watch([nextCursor, loadingMore], (_value, _previous, onCleanup) => {
   onCleanup(() => observer.disconnect())
 }, { flush: 'post' })
 
-async function referenceToWebp(file: File) {
-  let image: ImageBitmap | HTMLImageElement
-  if (typeof createImageBitmap === 'function') {
-    image = await createImageBitmap(file)
-  } else {
-    const sourceUrl = URL.createObjectURL(file)
-    try {
-      const element = new Image()
-      element.src = sourceUrl
-      await element.decode()
-      image = element
-    } finally {
-      URL.revokeObjectURL(sourceUrl)
-    }
-  }
-  const width = image instanceof HTMLImageElement ? image.naturalWidth : image.width
-  const height = image instanceof HTMLImageElement ? image.naturalHeight : image.height
-  try {
-    if (!width || !height) throw new Error('图片尺寸无效')
-    const canvas = document.createElement('canvas')
-    canvas.width = width
-    canvas.height = height
-    const context = canvas.getContext('2d')
-    if (!context) throw new Error('浏览器无法处理该图片')
-    context.drawImage(image, 0, 0, width, height)
-    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/webp', REFERENCE_WEBP_QUALITY))
-    if (!blob || blob.type !== 'image/webp') throw new Error('当前浏览器不支持 WebP 图片处理')
-    const stem = (file.name || 'reference').replace(/\.[^.]+$/, '').slice(0, 220) || 'reference'
-    return new File([blob], `${stem}.webp`, { type: 'image/webp', lastModified: Date.now() })
-  } finally {
-    if ('close' in image) image.close()
-  }
-}
-
 function removeReference(id: string) {
   const index = references.value.findIndex((item) => item.id === id)
   if (index < 0) return
@@ -495,7 +461,7 @@ function uploadReference(file: File) {
   void (async () => {
     let uploadedId = ''
     try {
-      const converted = await referenceToWebp(file)
+      const converted = await imageFileToWebp(file)
       if (referenceUploadDisposed || !references.value.some((item) => item.id === temporaryId)) return
       const data = await uploadImageReference(converted)
       uploadedId = data.id

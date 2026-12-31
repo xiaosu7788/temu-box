@@ -152,6 +152,7 @@ export interface ImageJobAsset {
   id: string
   url: string
   thumbnail_url?: string
+  filename?: string
   mime: string
   bytes: number
   width: number | null
@@ -710,6 +711,7 @@ export interface EcomAgentGeneratedResult {
   template_id?: string
   template_name?: string
   variant?: string
+  model?: string
   size?: string
   quality?: string
   output_format?: string
@@ -741,6 +743,9 @@ export interface EcomAgentPresentationResult {
   template_name?: string
   variant?: string
   size?: string
+  quality?: string
+  output_format?: string
+  model?: string
   status: string
   prompt: string
   negative_prompt?: string
@@ -778,6 +783,9 @@ export interface EcomStandalonePlan {
 export interface EcomChatMessage {
   role: 'user' | 'assistant' | 'tool' | 'system'
   content: string
+  createdAt?: number
+  productContextId?: string
+  contextBreak?: boolean
   attachment?: {
     id: string
     url: string
@@ -798,7 +806,32 @@ export interface EcomChatMessage {
   slotKey?: string
   reviewKey?: string
   standaloneJobId?: string
+  retryTaskId?: string
   presentation?: EcomAgentPresentation
+}
+
+export interface EcomAgentConversationSummary {
+  id: string
+  title: string
+  revision: number
+  created_at: string
+  updated_at: string
+  message_count: number
+  running_task_id?: string
+  latest_task_id?: string
+  latest_task_status?: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
+  latest_task_finished_at?: string
+}
+
+export interface EcomAgentConversation {
+  id: string
+  title: string
+  title_custom: boolean
+  revision: number
+  created_at: string
+  updated_at: string
+  messages: EcomChatMessage[]
+  state: Record<string, unknown>
 }
 
 export interface EcomMissingInfo {
@@ -821,10 +854,12 @@ export interface EcomAssistTask {
     stage: string
     label: string
     detail?: Record<string, unknown>
+    seq?: number
     updated_at?: string
   }>
   result: EcomAssistSuggestion | null
   stream_text?: string
+  event_seq?: number
   error_code: string
   error_message: string
   created_at: string | null
@@ -1210,6 +1245,15 @@ export async function createEcommerceAssistTask(payload: Record<string, unknown>
   return data.task
 }
 
+export async function optimizeEcommercePrompt(prompt: string, mode: 'auto' | 'image' | 'ecommerce' = 'image') {
+  const { data } = await http.post<{ prompt: string }>(
+    '/image/ecom/prompt/optimize',
+    { prompt, mode },
+    { timeout: 60 * 1000 },
+  )
+  return data.prompt
+}
+
 export async function getEcommerceAssistTask(taskId: string) {
   const { data } = await http.get<{ task: EcomAssistTask }>(`/image/ecom/assist/tasks/${encodeURIComponent(taskId)}`, { timeout: 15 * 1000 })
   return data.task
@@ -1224,10 +1268,26 @@ export async function cancelEcommerceAssistTask(taskId: string) {
   return data.task
 }
 
+export async function retryEcommerceAssistTask(taskId: string) {
+  const { data } = await http.post<{ task: EcomAssistTask }>(
+    `/image/ecom/assist/tasks/${encodeURIComponent(taskId)}/retry`,
+    undefined,
+    { timeout: 15 * 1000 },
+  )
+  return data.task
+}
+
+export interface EcomAssistStreamOptions {
+  afterSeq?: number
+  initialTask?: EcomAssistTask
+  onConnection?: (state: 'reconnecting' | 'reconnected') => void
+}
+
 export async function streamEcommerceAssistTask(
   taskId: string,
   onTask: (task: EcomAssistTask) => void,
   signal?: AbortSignal,
+  options: EcomAssistStreamOptions = {},
 ) {
   const headers: Record<string, string> = {}
   if (activeCompanyId.value) headers['X-Company-Id'] = String(activeCompanyId.value)
@@ -1240,47 +1300,173 @@ export async function streamEcommerceAssistTask(
   const abortFromCaller = () => controller.abort()
   if (signal?.aborted) controller.abort()
   else signal?.addEventListener('abort', abortFromCaller, { once: true })
+  const cloneTask = (task: EcomAssistTask): EcomAssistTask => ({
+    ...task,
+    progress: task.progress ? { ...task.progress } : task.progress,
+    events: (task.events || []).map((event) => ({
+      ...event,
+      detail: event.detail ? { ...event.detail } : event.detail,
+    })),
+  })
+  let latest: EcomAssistTask | null = options.initialTask ? cloneTask(options.initialTask) : null
+  let cursor = Math.max(
+    0,
+    Number(options.afterSeq ?? options.initialTask?.event_seq ?? 0) || 0,
+  )
+  let reconnecting = false
+  let retryDelay = 800
   try {
-    const response = await fetch(`/api/image/ecom/assist/tasks/${encodeURIComponent(taskId)}/events`, {
-      credentials: 'same-origin',
-      headers,
-      signal: controller.signal,
-    })
-    if (!response.ok || !response.body) {
-      throw new Error(`AI 实时进度连接失败（HTTP ${response.status}）`)
-    }
-    const reader = response.body.getReader()
-    const decoder = new TextDecoder()
-    let buffer = ''
-    let latest: EcomAssistTask | null = null
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      const blocks = buffer.split(/\r?\n\r?\n/)
-      buffer = blocks.pop() || ''
-      for (const block of blocks) {
-        const dataLines = block
-          .split(/\r?\n/)
-          .filter((line) => line.startsWith('data:'))
-          .map((line) => line.slice(5).trim())
-        if (!dataLines.length) continue
-        const payload = JSON.parse(dataLines.join('\n')) as EcomAssistTask & { message?: string }
-        if (payload.message) throw new Error(payload.message)
-        latest = payload
-        onTask(payload)
-        if (payload.status === 'succeeded' || payload.status === 'failed' || payload.status === 'cancelled') return payload
+    while (!controller.signal.aborted) {
+      try {
+        const requestHeaders = { ...headers }
+        if (cursor > 0) requestHeaders['Last-Event-ID'] = String(cursor)
+        const query = cursor > 0 ? `?after=${cursor}` : ''
+        const response = await fetch(
+          `/api/image/ecom/assist/tasks/${encodeURIComponent(taskId)}/events${query}`,
+          {
+            credentials: 'same-origin',
+            headers: requestHeaders,
+            signal: controller.signal,
+          },
+        )
+        if (!response.ok || !response.body) {
+          const error = new Error(`AI 实时进度连接失败（HTTP ${response.status}）`)
+          if (response.status >= 400 && response.status < 500) {
+            error.name = 'EcomAssistServerError'
+          }
+          throw error
+        }
+        if (reconnecting) {
+          reconnecting = false
+          retryDelay = 800
+          options.onConnection?.('reconnected')
+        }
+        const reader = response.body.getReader()
+        const decoder = new TextDecoder()
+        let buffer = ''
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          buffer += decoder.decode(value, { stream: true })
+          const blocks = buffer.split(/\r?\n\r?\n/)
+          buffer = blocks.pop() || ''
+          for (const block of blocks) {
+            let blockCursor = 0
+            let eventName = ''
+            const dataLines: string[] = []
+            for (const line of block.split(/\r?\n/)) {
+              if (line.startsWith('id:')) {
+                const parsed = Number(line.slice(3).trim())
+                if (Number.isFinite(parsed) && parsed > blockCursor) blockCursor = parsed
+              } else if (line.startsWith('event:')) {
+                eventName = line.slice(6).trim()
+              } else if (line.startsWith('data:')) {
+                dataLines.push(line.slice(5).trim())
+              }
+            }
+            if (!dataLines.length) continue
+            const payload = JSON.parse(dataLines.join('\n')) as Record<string, unknown> & {
+              message?: string
+            }
+            const isTaskSnapshot = typeof payload.id === 'string'
+              && typeof payload.action === 'string'
+              && typeof payload.status === 'string'
+              && 'result' in payload
+            if (!isTaskSnapshot && payload.message) {
+              const error = new Error(payload.message)
+              error.name = 'EcomAssistServerError'
+              throw error
+            }
+            if (blockCursor > cursor) cursor = blockCursor
+            if (isTaskSnapshot) {
+              const snapshot = payload as unknown as EcomAssistTask
+              if (typeof snapshot.event_seq === 'number' && snapshot.event_seq > cursor) {
+                cursor = snapshot.event_seq
+              }
+              latest = cloneTask(snapshot)
+              onTask(latest)
+              if (['succeeded', 'failed', 'cancelled'].includes(latest.status)) {
+                return latest
+              }
+              continue
+            }
+            if (!latest) latest = cloneTask(await getEcommerceAssistTask(taskId))
+            const eventSeq = Math.max(blockCursor, Number(payload.seq || 0) || 0)
+            const currentSeq = Math.max(0, Number(latest.event_seq || 0) || 0)
+            if (eventSeq > 0 && eventSeq <= currentSeq) {
+              cursor = Math.max(cursor, eventSeq)
+              continue
+            }
+            const nextSeq = eventSeq || currentSeq
+            if (eventName === 'text_delta') {
+              const delta = typeof payload.delta === 'string' ? payload.delta : ''
+              if (!delta) continue
+              latest = {
+                ...latest,
+                stream_text: (latest.stream_text || '') + delta,
+                event_seq: nextSeq,
+              }
+            } else if (eventName === 'progress' || eventName === 'file_output') {
+              const eventItem = {
+                stage: typeof payload.stage === 'string' ? payload.stage : '',
+                label: typeof payload.label === 'string' ? payload.label : '',
+                detail: payload.detail && typeof payload.detail === 'object' && !Array.isArray(payload.detail)
+                  ? payload.detail as Record<string, unknown>
+                  : {},
+                seq: nextSeq,
+                ...(typeof payload.updated_at === 'string' ? { updated_at: payload.updated_at } : {}),
+              }
+              latest = {
+                ...latest,
+                events: [...(latest.events || []), eventItem].slice(-50),
+                ...(eventName === 'progress' ? { progress: eventItem } : {}),
+                event_seq: nextSeq,
+              }
+            } else if (eventName === 'status') {
+              const status = typeof payload.status === 'string'
+                ? payload.status
+                : latest.status
+              latest = {
+                ...latest,
+                status: status as EcomAssistTask['status'],
+                event_seq: nextSeq,
+              }
+            } else {
+              continue
+            }
+            if (nextSeq > cursor) cursor = nextSeq
+            onTask(latest)
+            if (['succeeded', 'failed', 'cancelled'].includes(latest.status)) {
+              return latest
+            }
+          }
+        }
+        if (latest && ['succeeded', 'failed', 'cancelled'].includes(latest.status)) return latest
+        throw new Error('AI 实时进度连接已中断')
+      } catch (error) {
+        if (controller.signal.aborted) {
+          if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+          if (timedOut) throw new Error('AI 处理超时，请稍后重试')
+          throw error
+        }
+        if (error instanceof Error && error.name === 'EcomAssistServerError') throw error
+        if (!reconnecting) {
+          reconnecting = true
+          options.onConnection?.('reconnecting')
+        }
+        await new Promise<void>((resolve) => {
+          const waitTimer = globalThis.setTimeout(resolve, retryDelay)
+          const stopWaiting = () => {
+            globalThis.clearTimeout(waitTimer)
+            resolve()
+          }
+          controller.signal.addEventListener('abort', stopWaiting, { once: true })
+        })
+        retryDelay = Math.min(5000, Math.round(retryDelay * 1.5))
       }
     }
-    if (latest) return latest
-    throw new Error('AI 实时进度连接已中断')
-  } catch (error) {
-    if (error instanceof DOMException && error.name === 'AbortError') {
-      if (signal?.aborted) throw error
-      if (!timedOut) throw error
-      throw new Error('AI 处理超时，请稍后重试')
-    }
-    throw error
+    if (timedOut) throw new Error('AI 处理超时，请稍后重试')
+    throw new DOMException('Aborted', 'AbortError')
   } finally {
     globalThis.clearTimeout(timer)
     signal?.removeEventListener('abort', abortFromCaller)
@@ -1383,16 +1569,123 @@ export function streamImageJob(
 }
 
 export async function getEcommerceChatDraft() {
-  const { data } = await http.get<{ messages: EcomChatMessage[]; state?: Record<string, unknown>; updated_at: string }>('/image/ecom/chat-draft', { timeout: 15 * 1000 })
+  const { data } = await http.get<{
+    messages: EcomChatMessage[]
+    state?: Record<string, unknown>
+    updated_at: string
+    conversation?: EcomAgentConversationSummary
+  }>('/image/ecom/chat-draft', { timeout: 15 * 1000 })
   return data
 }
 
-export async function saveEcommerceChatDraft(messages: EcomChatMessage[], state?: Record<string, unknown>) {
-  const { data } = await http.put<{ messages: EcomChatMessage[]; state?: Record<string, unknown>; updated_at: string }>(
+export async function saveEcommerceChatDraft(
+  messages: EcomChatMessage[],
+  state?: Record<string, unknown>,
+  expectedRevision?: number,
+  persistConversation = true,
+) {
+  const { data } = await http.put<{
+    messages: EcomChatMessage[]
+    state?: Record<string, unknown>
+    updated_at: string
+    conversation?: EcomAgentConversationSummary
+  }>(
     '/image/ecom/chat-draft',
-    { messages, ...(state ? { state } : {}) },
+    {
+      messages,
+      ...(state ? { state } : {}),
+      ...(typeof expectedRevision === 'number' && expectedRevision > 0
+        ? { expected_revision: expectedRevision }
+        : {}),
+      ...(!persistConversation ? { persist_conversation: false } : {}),
+    },
     { timeout: 15 * 1000 },
   )
+  return data
+}
+
+export async function getEcommerceAgentConversations(params: { limit?: number; offset?: number } = {}) {
+  const { data } = await http.get<{
+    items: EcomAgentConversationSummary[]
+    active_id: string
+    has_more: boolean
+    total: number
+  }>('/image/ecom/agent/conversations', {
+    params,
+    timeout: 15 * 1000,
+  })
+  return data
+}
+
+export async function createEcommerceAgentConversation(
+  payload: {
+    messages?: EcomChatMessage[]
+    state?: Record<string, unknown>
+    title?: string
+  } = {},
+) {
+  const { data } = await http.post<{ conversation: EcomAgentConversationSummary }>(
+    '/image/ecom/agent/conversations',
+    payload,
+    { timeout: 15 * 1000 },
+  )
+  return data.conversation
+}
+
+export async function getEcommerceAgentConversation(conversationId: string) {
+  const { data } = await http.get<{ conversation: EcomAgentConversation }>(
+    `/image/ecom/agent/conversations/${encodeURIComponent(conversationId)}`,
+    { timeout: 15 * 1000 },
+  )
+  return data.conversation
+}
+
+export async function saveEcommerceAgentConversation(
+  conversationId: string,
+  messages: EcomChatMessage[],
+  state: Record<string, unknown>,
+  expectedRevision?: number,
+) {
+  const { data } = await http.put<{
+    conversation: EcomAgentConversationSummary
+    messages: EcomChatMessage[]
+    state: Record<string, unknown>
+  }>(
+    `/image/ecom/agent/conversations/${encodeURIComponent(conversationId)}`,
+    {
+      messages,
+      state,
+      ...(typeof expectedRevision === 'number' && expectedRevision > 0
+        ? { expected_revision: expectedRevision }
+        : {}),
+    },
+    { timeout: 20 * 1000 },
+  )
+  return data
+}
+
+export async function renameEcommerceAgentConversation(conversationId: string, title: string) {
+  const { data } = await http.patch<{ conversation: EcomAgentConversationSummary }>(
+    `/image/ecom/agent/conversations/${encodeURIComponent(conversationId)}`,
+    { title },
+    { timeout: 15 * 1000 },
+  )
+  return data.conversation
+}
+
+export async function deleteEcommerceAgentConversations(ids: string[]) {
+  const normalized = [...new Set(ids.filter(Boolean))]
+  if (!normalized.length) return { deleted: 0 }
+  const { data } = normalized.length === 1
+    ? await http.delete<{ deleted: number }>(
+      `/image/ecom/agent/conversations/${encodeURIComponent(normalized[0])}`,
+      { timeout: 15 * 1000 },
+    )
+    : await http.post<{ deleted: number }>(
+      '/image/ecom/agent/conversations/bulk-delete',
+      { ids: normalized },
+      { timeout: 15 * 1000 },
+    )
   return data
 }
 

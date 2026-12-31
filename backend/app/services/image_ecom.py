@@ -44,6 +44,9 @@ TEMPLATE_DIR = Path(__file__).resolve().parents[1] / "ecom_templates"
 ECOM_SETTINGS_KEY = "image_ecom_settings"
 ECOM_CHAT_DRAFT_KEY = "image_ecom_chat_draft"
 ECOM_CHAT_SUMMARY_KEY = "image_ecom_chat_summary"
+ECOM_AGENT_CONVERSATION_INDEX_KEY = "ecom_agent_conv"
+ECOM_AGENT_CONVERSATION_KEY = "ecom_agent_conv_item"
+ECOM_AGENT_CONVERSATION_LIMIT = 100
 ECOM_SETTINGS_DEFAULTS = {
     "default_package_key": "full",
     "default_candidate_count": 1,
@@ -151,10 +154,14 @@ _ADAPTIVE_RECOVERY_RUNNING: set[str] = set()
 _ADAPTIVE_RECOVERY_LOCK = threading.Lock()
 ECOM_ASSIST_TASK_RETENTION = timedelta(hours=1)
 ECOM_ASSIST_TASK_CONCURRENCY = 4
+ECOM_ASSIST_TASK_EVENT_LOG_LIMIT = 1000
 _ASSIST_TASK_SEMAPHORE = threading.BoundedSemaphore(ECOM_ASSIST_TASK_CONCURRENCY)
 _ASSIST_TASK_STREAM_LOCK = threading.Lock()
 _ASSIST_TASK_STREAM_TEXT: dict[str, str] = {}
 _ASSIST_TASK_CANCEL_EVENTS: dict[str, threading.Event] = {}
+_ASSIST_TASK_EVENT_SEQ: dict[str, int] = {}
+_ASSIST_TASK_HEARTBEAT: dict[str, object] = {}
+_ASSIST_TASK_EVENT_LOG: dict[str, list[dict]] = {}
 _AGENT_GENERATION_LOCK = threading.Lock()
 _AGENT_GENERATION_PENDING: dict[str, dict] = {}
 _AGENT_GENERATION_LIMIT = 400
@@ -7755,6 +7762,9 @@ def _assistant_presentation(
             "template_name": _text(artifact.get("template_name"), 160) or (slot_item or {}).get("template_name", ""),
             "variant": _text(artifact.get("variant"), 80) or (slot_item or {}).get("variant", ""),
             "size": _text(artifact.get("size"), 24) or (slot_item or {}).get("size", ""),
+            "quality": _text(artifact.get("quality"), 24),
+            "output_format": _text(artifact.get("output_format"), 24),
+            "model": _text(artifact.get("model"), 200),
             "status": _text(artifact.get("status"), 40),
             "prompt": prompt,
             "negative_prompt": _text(artifact.get("negative_prompt"), 2000),
@@ -7821,7 +7831,11 @@ def _normalize_agent_presentation(value: object) -> Optional[dict]:
             result.append({
                 "id": _text(item.get("id"), 80),
                 "url": _text(item.get("url"), 500),
+                "thumbnail_url": _text(item.get("thumbnail_url"), 500),
                 "mime": _text(item.get("mime"), 80),
+                "filename": _text(item.get("filename"), 200),
+                "width": item.get("width") if isinstance(item.get("width"), (int, float)) else None,
+                "height": item.get("height") if isinstance(item.get("height"), (int, float)) else None,
             })
         return result
 
@@ -7860,6 +7874,9 @@ def _normalize_agent_presentation(value: object) -> Optional[dict]:
             "template_name": _text(item.get("template_name"), 160),
             "variant": _text(item.get("variant"), 80),
             "size": _text(item.get("size"), 24),
+            "quality": _text(item.get("quality"), 24),
+            "output_format": _text(item.get("output_format"), 24),
+            "model": _text(item.get("model"), 200),
             "status": _text(item.get("status"), 40),
             "prompt": _text(item.get("prompt"), 6000),
             "negative_prompt": _text(item.get("negative_prompt"), 2000),
@@ -7874,6 +7891,13 @@ def _normalize_agent_presentation(value: object) -> Optional[dict]:
         "plan": plan_items,
         "results": results,
     }
+
+
+def _normalize_product_context_id(value: object) -> str:
+    context_id = _text(value, 180)
+    if not context_id or not re.fullmatch(r"[A-Za-z0-9._:-]{1,180}", context_id):
+        return ""
+    return context_id
 
 
 def _normalize_chat_history(value: object) -> list[dict]:
@@ -7901,6 +7925,19 @@ def _normalize_chat_history(value: object) -> list[dict]:
         if role in {"tool", "system"} and not content and not tool_name and not tool_detail:
             continue
         message: dict = {"role": role, "content": content}
+        try:
+            created_at = int(item.get("createdAt") or item.get("created_at") or 0)
+        except (TypeError, ValueError):
+            created_at = 0
+        if created_at > 0:
+            message["createdAt"] = created_at
+        product_context_id = _normalize_product_context_id(
+            item.get("productContextId") or item.get("product_context_id")
+        )
+        if product_context_id:
+            message["productContextId"] = product_context_id
+        if role == "system" and bool(item.get("contextBreak") or item.get("context_break")):
+            message["contextBreak"] = True
         if role == "user":
             explicit_attachments = isinstance(item.get("attachments"), list)
             raw_attachments = (
@@ -7971,6 +8008,13 @@ def _normalize_chat_history(value: object) -> list[dict]:
                 duration_ms = 0
             if duration_ms:
                 message["durationMs"] = duration_ms
+        if role == "system":
+            retry_task_id = _text(
+                item.get("retryTaskId") or item.get("retry_task_id"),
+                80,
+            )
+            if retry_task_id:
+                message["retryTaskId"] = retry_task_id
         project_id = _text(item.get("projectId") or item.get("project_id"), 80)
         slot_key = _text(item.get("slotKey") or item.get("slot_key"), 120)
         review_key = _text(item.get("reviewKey") or item.get("review_key"), 200)
@@ -7997,6 +8041,9 @@ def _normalize_chat_summary_state(value: object) -> dict:
         "summary": _text(raw.get("summary"), ECOM_CHAT_SUMMARY_MAX),
         "count": count,
         "anchor": _text(raw.get("anchor"), ECOM_CHAT_HISTORY_ITEM_MAX),
+        "product_context_id": _normalize_product_context_id(
+            raw.get("product_context_id") or raw.get("productContextId")
+        ),
     }
 
 
@@ -8005,7 +8052,28 @@ def _chat_history_anchor(item: dict) -> str:
     return _text(f"{item.get('role') or ''}|{content}", ECOM_CHAT_HISTORY_ITEM_MAX)
 
 
-def _load_chat_summary_state(owner_id: int, project_id: str = "") -> dict:
+def _chat_summary_matches_context(state: dict, context_id: str) -> bool:
+    if not context_id:
+        return True
+    state_context_id = _normalize_product_context_id(state.get("product_context_id"))
+    if state_context_id == context_id:
+        return True
+    return context_id == "legacy" and not state_context_id
+
+
+def _chat_summary_setting_key(owner_id: int, context_id: str) -> str:
+    if not context_id or context_id == "legacy":
+        return f"{ECOM_CHAT_SUMMARY_KEY}:{int(owner_id)}"
+    digest = hashlib.sha256(context_id.encode("utf-8")).hexdigest()[:24]
+    return f"{ECOM_CHAT_SUMMARY_KEY}:{int(owner_id)}:{digest}"
+
+
+def _load_chat_summary_state(
+    owner_id: int,
+    project_id: str = "",
+    product_context_id: str = "",
+) -> dict:
+    context_id = _normalize_product_context_id(product_context_id)
     if project_id:
         with SessionLocal() as session:
             project = session.scalar(select(ImageEcomProject).where(
@@ -8015,12 +8083,24 @@ def _load_chat_summary_state(owner_id: int, project_id: str = "") -> dict:
             ))
             if project is not None:
                 params = _json(project.params_json, {})
-                if isinstance(params, dict) and params.get("chat_summary"):
-                    return _normalize_chat_summary_state(params.get("chat_summary"))
-    key = f"{ECOM_CHAT_SUMMARY_KEY}:{int(owner_id)}"
+                if isinstance(params, dict):
+                    summaries = params.get("chat_summaries")
+                    if context_id and isinstance(summaries, dict):
+                        scoped = _normalize_chat_summary_state(summaries.get(context_id))
+                        if scoped["summary"] and _chat_summary_matches_context(scoped, context_id):
+                            return scoped
+                    state = _normalize_chat_summary_state(params.get("chat_summary"))
+                    if state["summary"] and _chat_summary_matches_context(state, context_id):
+                        return state
+    key = _chat_summary_setting_key(int(owner_id), context_id)
     with SessionLocal() as session:
         row = session.get(AppSetting, (SYSTEM_COMPANY_ID, key))
-        return _normalize_chat_summary_state(_json(row.value, {}) if row else {})
+        state = _normalize_chat_summary_state(_json(row.value, {}) if row else {})
+        if state["summary"] and _chat_summary_matches_context(state, context_id):
+            return state
+    state = _normalize_chat_summary_state({})
+    state["product_context_id"] = context_id
+    return state
 
 
 def _save_chat_summary_state(
@@ -8029,11 +8109,14 @@ def _save_chat_summary_state(
     summary: str,
     count: int,
     anchor: str = "",
+    product_context_id: str = "",
 ) -> None:
+    context_id = _normalize_product_context_id(product_context_id)
     state = {
         "summary": _text(summary, ECOM_CHAT_SUMMARY_MAX),
         "count": max(0, int(count)),
         "anchor": _text(anchor, ECOM_CHAT_HISTORY_ITEM_MAX),
+        "product_context_id": context_id,
     }
     if project_id:
         with SessionLocal.begin() as session:
@@ -8045,10 +8128,15 @@ def _save_chat_summary_state(
             if project is not None:
                 params = _json(project.params_json, {})
                 params = dict(params) if isinstance(params, dict) else {}
+                if context_id:
+                    summaries = params.get("chat_summaries")
+                    summaries = dict(summaries) if isinstance(summaries, dict) else {}
+                    summaries[context_id] = state
+                    params["chat_summaries"] = summaries
                 params["chat_summary"] = state
                 project.params_json = json.dumps(params, ensure_ascii=False)
                 project.updated_at = image_studio.now()
-    key = f"{ECOM_CHAT_SUMMARY_KEY}:{int(owner_id)}"
+    key = _chat_summary_setting_key(int(owner_id), context_id)
     with SessionLocal.begin() as session:
         row = session.get(AppSetting, (SYSTEM_COMPANY_ID, key))
         value = json.dumps(state, ensure_ascii=False)
@@ -8343,11 +8431,501 @@ def get_chat_draft(owner_id: int) -> dict:
         row = session.get(AppSetting, (SYSTEM_COMPANY_ID, key))
         raw = _json(row.value, {}) if row else {}
         raw = raw if isinstance(raw, dict) else {}
-        return {
+        state = raw.get("state") if isinstance(raw.get("state"), dict) else {}
+        result = {
             "messages": _normalize_chat_history(raw.get("messages")),
-            "state": raw.get("state") if isinstance(raw.get("state"), dict) else {},
+            "state": state,
             "updated_at": _text(raw.get("updated_at"), 80),
         }
+        conversation_id = _normalize_agent_conversation_id(state.get("conversation_id"))
+        if conversation_id:
+            conversation_row = session.get(
+                AppSetting,
+                (SYSTEM_COMPANY_ID, _agent_conversation_item_key(owner_id, conversation_id)),
+            )
+            if conversation_row is not None:
+                record = _normalize_agent_conversation_record(
+                    _json(conversation_row.value, {}),
+                    conversation_id,
+                )
+                result["conversation"] = _agent_conversation_summary(record)
+        return result
+
+
+def _normalize_agent_conversation_id(value: object) -> str:
+    conversation_id = _text(value, 80)
+    if not conversation_id or not re.fullmatch(r"[A-Za-z0-9_-]{8,80}", conversation_id):
+        return ""
+    return conversation_id
+
+
+def _agent_conversation_index_key(owner_id: int) -> str:
+    return f"{ECOM_AGENT_CONVERSATION_INDEX_KEY}:{int(owner_id)}"
+
+
+def _agent_conversation_item_key(owner_id: int, conversation_id: str) -> str:
+    return f"{ECOM_AGENT_CONVERSATION_KEY}:{int(owner_id)}:{conversation_id}"
+
+
+def _normalize_agent_conversation_title(value: object, fallback: str = "新对话") -> str:
+    title = re.sub(r"\s+", " ", _text(value, 120)).strip()
+    return title or fallback
+
+
+def _agent_conversation_auto_title(messages: list[dict]) -> str:
+    for item in messages:
+        if item.get("role") != "user":
+            continue
+        content = _text(item.get("content"), 120)
+        if content:
+            return _normalize_agent_conversation_title(content)
+    return "新对话"
+
+
+def _read_agent_conversation_ids(session, owner_id: int) -> list[str]:
+    row = session.get(AppSetting, (SYSTEM_COMPANY_ID, _agent_conversation_index_key(owner_id)))
+    raw = _json(row.value, []) if row else []
+    result: list[str] = []
+    for item in raw if isinstance(raw, list) else []:
+        conversation_id = _normalize_agent_conversation_id(item)
+        if conversation_id and conversation_id not in result:
+            result.append(conversation_id)
+    return result[:ECOM_AGENT_CONVERSATION_LIMIT]
+
+
+def _write_agent_conversation_ids(session, owner_id: int, conversation_ids: list[str]) -> None:
+    key = _agent_conversation_index_key(owner_id)
+    value = json.dumps(
+        list(dict.fromkeys(
+            item for item in conversation_ids
+            if _normalize_agent_conversation_id(item)
+        ))[:ECOM_AGENT_CONVERSATION_LIMIT],
+        ensure_ascii=False,
+    )
+    row = session.get(AppSetting, (SYSTEM_COMPANY_ID, key))
+    if row is None:
+        session.add(AppSetting(
+            company_id=SYSTEM_COMPANY_ID,
+            key=key,
+            value=value,
+            updated_at=image_studio.now(),
+        ))
+    else:
+        row.value = value
+        row.updated_at = image_studio.now()
+
+
+def _normalize_agent_conversation_record(raw: object, conversation_id: str) -> dict:
+    source = raw if isinstance(raw, dict) else {}
+    messages = _normalize_chat_history(source.get("messages"))
+    raw_state = source.get("state") if isinstance(source.get("state"), dict) else {}
+    try:
+        state = _normalize_chat_state(raw_state)
+    except image_studio.ImageStudioError:
+        state = {}
+    state["conversation_id"] = conversation_id
+    title_is_custom = bool(source.get("title_custom"))
+    stored_title = _normalize_agent_conversation_title(source.get("title"), "")
+    title = (
+        stored_title
+        if title_is_custom and stored_title
+        else _agent_conversation_auto_title(messages)
+    )
+    moment = image_studio.now().isoformat()
+    try:
+        revision = max(1, int(source.get("revision") or 1))
+    except (TypeError, ValueError):
+        revision = 1
+    return {
+        "id": conversation_id,
+        "title": title or stored_title or "新对话",
+        "title_custom": title_is_custom,
+        "revision": revision,
+        "created_at": _text(source.get("created_at"), 80) or moment,
+        "updated_at": _text(source.get("updated_at"), 80) or moment,
+        "messages": messages,
+        "state": state,
+    }
+
+
+def _agent_conversation_summary(record: dict) -> dict:
+    return {
+        "id": record["id"],
+        "title": record["title"],
+        "revision": int(record.get("revision") or 1),
+        "created_at": record["created_at"],
+        "updated_at": record["updated_at"],
+        "message_count": sum(
+            1 for item in record.get("messages") or []
+            if item.get("role") in {"user", "assistant"} and _text(item.get("content"), 80)
+        ),
+    }
+
+
+def _persist_agent_conversation(
+    session,
+    owner_id: int,
+    conversation_id: str,
+    messages: list[dict],
+    state: dict,
+    *,
+    title: Optional[str] = None,
+    title_custom: Optional[bool] = None,
+    touch: bool = True,
+    move_to_front: bool = True,
+    expected_revision: Optional[int] = None,
+) -> dict:
+    key = _agent_conversation_item_key(owner_id, conversation_id)
+    row = session.get(AppSetting, (SYSTEM_COMPANY_ID, key))
+    existing = _normalize_agent_conversation_record(
+        _json(row.value, {}) if row else {},
+        conversation_id,
+    )
+    current_revision = int(existing.get("revision") or 1) if row else 0
+    if expected_revision is not None and int(expected_revision) != current_revision:
+        raise image_studio.ImageStudioError(
+            "对话已在其他窗口更新，请加载最新内容后重试。",
+            "IMAGE_ECOM_CONVERSATION_CONFLICT",
+        )
+    custom = existing["title_custom"] if title_custom is None else bool(title_custom)
+    if title is not None:
+        resolved_title = _normalize_agent_conversation_title(title)
+    elif custom:
+        resolved_title = existing["title"]
+    else:
+        resolved_title = _agent_conversation_auto_title(messages)
+    normalized_state = dict(state) if isinstance(state, dict) else {}
+    normalized_state["conversation_id"] = conversation_id
+    moment = image_studio.now().isoformat()
+    record = {
+        "id": conversation_id,
+        "title": resolved_title,
+        "title_custom": custom,
+        "revision": current_revision + 1 if row else 1,
+        "created_at": existing["created_at"] if row else moment,
+        "updated_at": moment if touch or not row else existing["updated_at"],
+        "messages": messages,
+        "state": normalized_state,
+    }
+    value = json.dumps(record, ensure_ascii=False)
+    if row is None:
+        session.add(AppSetting(
+            company_id=SYSTEM_COMPANY_ID,
+            key=key,
+            value=value,
+            updated_at=image_studio.now(),
+        ))
+    else:
+        row.value = value
+        row.updated_at = image_studio.now()
+    conversation_ids = _read_agent_conversation_ids(session, owner_id)
+    if conversation_id in conversation_ids:
+        if move_to_front:
+            conversation_ids.remove(conversation_id)
+            conversation_ids.insert(0, conversation_id)
+    elif move_to_front:
+        conversation_ids.insert(0, conversation_id)
+    else:
+        conversation_ids.append(conversation_id)
+    _write_agent_conversation_ids(session, owner_id, conversation_ids)
+    return record
+
+
+def _write_chat_draft_row(
+    session,
+    owner_id: int,
+    messages: list[dict],
+    state: dict,
+    updated_at: str,
+) -> None:
+    key = f"{ECOM_CHAT_DRAFT_KEY}:{int(owner_id)}"
+    value = json.dumps({
+        "messages": messages,
+        "state": state,
+        "updated_at": updated_at,
+    }, ensure_ascii=False)
+    row = session.get(AppSetting, (SYSTEM_COMPANY_ID, key))
+    if row is None:
+        session.add(AppSetting(
+            company_id=SYSTEM_COMPANY_ID,
+            key=key,
+            value=value,
+            updated_at=image_studio.now(),
+        ))
+    else:
+        row.value = value
+        row.updated_at = image_studio.now()
+
+
+def list_agent_conversations(owner_id: int, limit: int = 50, offset: int = 0) -> dict:
+    page_limit = max(1, min(ECOM_AGENT_CONVERSATION_LIMIT, int(limit)))
+    page_offset = max(0, int(offset))
+    with SessionLocal.begin() as session:
+        conversation_ids = _read_agent_conversation_ids(session, owner_id)
+        draft_key = f"{ECOM_CHAT_DRAFT_KEY}:{int(owner_id)}"
+        draft_row = session.get(AppSetting, (SYSTEM_COMPANY_ID, draft_key))
+        draft_raw = _json(draft_row.value, {}) if draft_row else {}
+        draft_raw = draft_raw if isinstance(draft_raw, dict) else {}
+        draft_messages = _normalize_chat_history(draft_raw.get("messages"))
+        draft_state_raw = draft_raw.get("state") if isinstance(draft_raw.get("state"), dict) else {}
+        try:
+            draft_state = _normalize_chat_state(draft_state_raw)
+        except image_studio.ImageStudioError:
+            draft_state = {}
+        active_id = _normalize_agent_conversation_id(draft_state.get("conversation_id"))
+        migrated_record: Optional[dict] = None
+        if not conversation_ids and draft_messages:
+            conversation_id = active_id or uuid.uuid4().hex
+            draft_state["conversation_id"] = conversation_id
+            migrated_record = _persist_agent_conversation(
+                session,
+                owner_id,
+                conversation_id,
+                draft_messages,
+                draft_state,
+            )
+            _write_chat_draft_row(
+                session,
+                owner_id,
+                draft_messages,
+                draft_state,
+                _text(draft_raw.get("updated_at"), 80) or image_studio.now().isoformat(),
+            )
+            conversation_ids = [conversation_id]
+            active_id = conversation_id
+        records: list[dict] = []
+        valid_ids: list[str] = []
+        if migrated_record is not None:
+            records.append(migrated_record)
+            valid_ids.append(migrated_record["id"])
+        else:
+            for conversation_id in conversation_ids:
+                row = session.get(
+                    AppSetting,
+                    (SYSTEM_COMPANY_ID, _agent_conversation_item_key(owner_id, conversation_id)),
+                )
+                if row is None:
+                    continue
+                records.append(_normalize_agent_conversation_record(_json(row.value, {}), conversation_id))
+                valid_ids.append(conversation_id)
+        if valid_ids != conversation_ids:
+            _write_agent_conversation_ids(session, owner_id, valid_ids)
+        records.sort(key=lambda item: item["updated_at"], reverse=True)
+        total = len(records)
+        page = records[page_offset:page_offset + page_limit]
+        task_rows = session.scalars(select(ImageEcomAssistTask).where(
+            ImageEcomAssistTask.owner_id == int(owner_id),
+            ImageEcomAssistTask.action == "chat",
+        ).order_by(ImageEcomAssistTask.created_at.desc()).limit(1000)).all()
+        running_task_ids: dict[str, str] = {}
+        latest_tasks: dict[str, ImageEcomAssistTask] = {}
+        for task in task_rows:
+            task_payload = _json(task.payload_json, {})
+            task_payload = task_payload if isinstance(task_payload, dict) else {}
+            conversation_id = _normalize_agent_conversation_id(
+                task_payload.get("conversation_id")
+            )
+            if conversation_id:
+                latest_tasks.setdefault(conversation_id, task)
+                if task.status in {"queued", "running"}:
+                    running_task_ids.setdefault(conversation_id, task.id)
+        summaries = []
+        for item in page:
+            summary = _agent_conversation_summary(item)
+            running_task_id = running_task_ids.get(item["id"])
+            if running_task_id:
+                summary["running_task_id"] = running_task_id
+            latest_task = latest_tasks.get(item["id"])
+            if latest_task is not None:
+                summary["latest_task_id"] = latest_task.id
+                summary["latest_task_status"] = latest_task.status
+                if latest_task.finished_at is not None:
+                    summary["latest_task_finished_at"] = latest_task.finished_at.isoformat()
+            summaries.append(summary)
+        return {
+            "items": summaries,
+            "active_id": active_id,
+            "has_more": page_offset + len(page) < total,
+            "total": total,
+        }
+
+
+def get_agent_conversation(owner_id: int, conversation_id: str) -> dict:
+    normalized_id = _normalize_agent_conversation_id(conversation_id)
+    if not normalized_id:
+        raise image_studio.ImageStudioError(
+            "对话不存在。",
+            "IMAGE_ECOM_CONVERSATION_NOT_FOUND",
+        )
+    key = _agent_conversation_item_key(owner_id, normalized_id)
+    with SessionLocal() as session:
+        row = session.get(AppSetting, (SYSTEM_COMPANY_ID, key))
+        if row is None:
+            raise image_studio.ImageStudioError(
+                "对话不存在。",
+                "IMAGE_ECOM_CONVERSATION_NOT_FOUND",
+            )
+        record = _normalize_agent_conversation_record(_json(row.value, {}), normalized_id)
+    return {"conversation": record}
+
+
+def save_agent_conversation(owner_id: int, conversation_id: str, payload: dict) -> dict:
+    normalized_id = _normalize_agent_conversation_id(conversation_id)
+    if not normalized_id:
+        raise image_studio.ImageStudioError(
+            "对话不存在。",
+            "IMAGE_ECOM_CONVERSATION_NOT_FOUND",
+        )
+    source = payload if isinstance(payload, dict) else {}
+    messages = _normalize_chat_history(source.get("messages"))
+    state = _normalize_chat_state(source.get("state") or {})
+    expected_revision = source.get("expected_revision")
+    if expected_revision is not None:
+        try:
+            expected_revision = int(expected_revision)
+        except (TypeError, ValueError) as exc:
+            raise image_studio.ImageStudioError(
+                "对话版本参数无效。",
+                "IMAGE_ECOM_CONVERSATION_REVISION_INVALID",
+            ) from exc
+    state["conversation_id"] = normalized_id
+    key = _agent_conversation_item_key(owner_id, normalized_id)
+    with SessionLocal.begin() as session:
+        row = session.get(AppSetting, (SYSTEM_COMPANY_ID, key))
+        if row is None:
+            raise image_studio.ImageStudioError(
+                "对话不存在。",
+                "IMAGE_ECOM_CONVERSATION_NOT_FOUND",
+            )
+        record = _persist_agent_conversation(
+            session,
+            owner_id,
+            normalized_id,
+            messages,
+            state,
+            expected_revision=expected_revision,
+        )
+        draft_key = f"{ECOM_CHAT_DRAFT_KEY}:{int(owner_id)}"
+        draft_row = session.get(AppSetting, (SYSTEM_COMPANY_ID, draft_key))
+        if draft_row is not None:
+            draft_raw = _json(draft_row.value, {})
+            draft_raw = draft_raw if isinstance(draft_raw, dict) else {}
+            draft_state = _normalize_chat_state(draft_raw.get("state") or {})
+            if _normalize_agent_conversation_id(draft_state.get("conversation_id")) == normalized_id:
+                _write_chat_draft_row(
+                    session,
+                    owner_id,
+                    messages,
+                    state,
+                    record["updated_at"],
+                )
+    return {
+        "conversation": _agent_conversation_summary(record),
+        "messages": messages,
+        "state": state,
+    }
+
+
+def create_agent_conversation(owner_id: int, payload: Optional[dict] = None) -> dict:
+    source = payload if isinstance(payload, dict) else {}
+    conversation_id = uuid.uuid4().hex
+    messages = _normalize_chat_history(source.get("messages"))
+    state = _normalize_chat_state(source.get("state") or {})
+    state["conversation_id"] = conversation_id
+    title = _text(source.get("title"), 120)
+    with SessionLocal.begin() as session:
+        record = _persist_agent_conversation(
+            session,
+            owner_id,
+            conversation_id,
+            messages,
+            state,
+            title=title or "新对话",
+            title_custom=False,
+        )
+        _write_chat_draft_row(
+            session,
+            owner_id,
+            messages,
+            state,
+            record["updated_at"],
+        )
+    return {"conversation": _agent_conversation_summary(record)}
+
+
+def rename_agent_conversation(owner_id: int, conversation_id: str, title: object) -> dict:
+    normalized_id = _normalize_agent_conversation_id(conversation_id)
+    normalized_title = _normalize_agent_conversation_title(title, "")
+    if not normalized_id or not normalized_title:
+        raise image_studio.ImageStudioError(
+            "请输入对话标题。",
+            "IMAGE_ECOM_CONVERSATION_TITLE_REQUIRED",
+        )
+    key = _agent_conversation_item_key(owner_id, normalized_id)
+    with SessionLocal.begin() as session:
+        row = session.get(AppSetting, (SYSTEM_COMPANY_ID, key))
+        if row is None:
+            raise image_studio.ImageStudioError(
+                "对话不存在。",
+                "IMAGE_ECOM_CONVERSATION_NOT_FOUND",
+            )
+        existing = _normalize_agent_conversation_record(_json(row.value, {}), normalized_id)
+        record = _persist_agent_conversation(
+            session,
+            owner_id,
+            normalized_id,
+            existing["messages"],
+            existing["state"],
+            title=normalized_title,
+            title_custom=True,
+            touch=False,
+            move_to_front=False,
+        )
+    return {"conversation": _agent_conversation_summary(record)}
+
+
+def delete_agent_conversations(owner_id: int, values: object) -> dict:
+    raw_ids = values if isinstance(values, list) else []
+    conversation_ids = list(dict.fromkeys(
+        item for item in (
+            _normalize_agent_conversation_id(value)
+            for value in raw_ids[:ECOM_AGENT_CONVERSATION_LIMIT]
+        )
+        if item
+    ))
+    if not conversation_ids:
+        return {"deleted": 0}
+    deleted = 0
+    with SessionLocal.begin() as session:
+        existing_ids = _read_agent_conversation_ids(session, owner_id)
+        deleted_set = set(conversation_ids)
+        for conversation_id in conversation_ids:
+            key = _agent_conversation_item_key(owner_id, conversation_id)
+            row = session.get(AppSetting, (SYSTEM_COMPANY_ID, key))
+            if row is not None:
+                session.delete(row)
+                deleted += 1
+        _write_agent_conversation_ids(
+            session,
+            owner_id,
+            [item for item in existing_ids if item not in deleted_set],
+        )
+        draft_key = f"{ECOM_CHAT_DRAFT_KEY}:{int(owner_id)}"
+        draft_row = session.get(AppSetting, (SYSTEM_COMPANY_ID, draft_key))
+        if draft_row is not None:
+            draft_raw = _json(draft_row.value, {})
+            draft_raw = draft_raw if isinstance(draft_raw, dict) else {}
+            raw_state = draft_raw.get("state") if isinstance(draft_raw.get("state"), dict) else {}
+            active_id = _normalize_agent_conversation_id(raw_state.get("conversation_id"))
+            if active_id in deleted_set:
+                _write_chat_draft_row(
+                    session,
+                    owner_id,
+                    [],
+                    {},
+                    image_studio.now().isoformat(),
+                )
+    return {"deleted": deleted}
 
 
 def _normalize_chat_state(value: object) -> dict:
@@ -8361,9 +8939,42 @@ def _normalize_chat_state(value: object) -> dict:
     session_id = _text(value.get("session_id") or value.get("sessionId"), 180)
     if session_id:
         state["session_id"] = session_id
+    product_context_id = _normalize_product_context_id(
+        value.get("product_context_id") or value.get("productContextId")
+    )
+    if product_context_id:
+        state["product_context_id"] = product_context_id
+    conversation_id = _normalize_agent_conversation_id(value.get("conversation_id"))
+    if conversation_id:
+        state["conversation_id"] = conversation_id
     active_task_id = _text(value.get("active_assist_task_id"), 80)
     if active_task_id:
         state["active_assist_task_id"] = active_task_id
+    raw_generation = value.get("generation_settings")
+    if isinstance(raw_generation, dict):
+        generation: dict = {}
+        mode = _text(raw_generation.get("mode"), 24)
+        if mode in {"auto", "image", "ecommerce"}:
+            generation["mode"] = mode
+        model = _text(raw_generation.get("model"), 200)
+        if model:
+            generation["model"] = model
+        size = _text(raw_generation.get("size"), 32)
+        if size:
+            generation["size"] = size
+        quality = _text(raw_generation.get("quality"), 24)
+        if quality in {"auto", "low", "medium", "high"}:
+            generation["quality"] = quality
+        output_format = _text(raw_generation.get("output_format"), 24)
+        if output_format in {"png", "jpeg", "webp"}:
+            generation["output_format"] = output_format
+        try:
+            count = int(raw_generation.get("count") or 1)
+        except (TypeError, ValueError):
+            count = 1
+        generation["count"] = max(1, min(4, count))
+        if generation:
+            state["generation_settings"] = generation
     if len(json.dumps(state, ensure_ascii=False).encode("utf-8")) > ECOM_CHAT_STATE_MAX_BYTES:
         raise image_studio.ImageStudioError(
             "Agent 对话状态过大，请新建对话后重试。",
@@ -8372,45 +8983,60 @@ def _normalize_chat_state(value: object) -> dict:
     return state
 
 
-def save_chat_draft(owner_id: int, messages: object, state: object = None) -> dict:
+def save_chat_draft(
+    owner_id: int,
+    messages: object,
+    state: object = None,
+    expected_revision: object = None,
+    persist_conversation: bool = True,
+) -> dict:
     normalized = _normalize_chat_history(messages)
     updated_at = image_studio.now().isoformat()
-    key = f"{ECOM_CHAT_DRAFT_KEY}:{int(owner_id)}"
+    conversation_summary: Optional[dict] = None
     with SessionLocal.begin() as session:
+        key = f"{ECOM_CHAT_DRAFT_KEY}:{int(owner_id)}"
         row = session.get(AppSetting, (SYSTEM_COMPANY_ID, key))
         stored = _json(row.value, {}) if row else {}
         stored = stored if isinstance(stored, dict) else {}
-        normalized_state = (
-            _normalize_chat_state(state)
-            if state is not None
-            else (
-                stored.get("state")
-                if normalized and isinstance(stored.get("state"), dict)
-                else {}
-            )
-        )
-        value = json.dumps({
-            "messages": normalized,
-            "state": normalized_state,
-            "updated_at": updated_at,
-        }, ensure_ascii=False)
-        if row is None:
-            session.add(AppSetting(
-                company_id=SYSTEM_COMPANY_ID,
-                key=key,
-                value=value,
-                updated_at=image_studio.now(),
-            ))
+        if state is not None:
+            normalized_state = _normalize_chat_state(state)
+        elif normalized and isinstance(stored.get("state"), dict):
+            normalized_state = _normalize_chat_state(stored.get("state"))
         else:
-            row.value = value
-            row.updated_at = image_studio.now()
+            normalized_state = {}
+        conversation_id = _normalize_agent_conversation_id(
+            normalized_state.get("conversation_id")
+        )
+        if normalized and conversation_id and persist_conversation:
+            revision_value: Optional[int] = None
+            if expected_revision is not None:
+                try:
+                    revision_value = int(expected_revision)
+                except (TypeError, ValueError) as exc:
+                    raise image_studio.ImageStudioError(
+                        "对话版本参数无效。",
+                        "IMAGE_ECOM_CONVERSATION_REVISION_INVALID",
+                    ) from exc
+            snapshot = _persist_agent_conversation(
+                session,
+                owner_id,
+                conversation_id,
+                normalized,
+                normalized_state,
+                expected_revision=revision_value,
+            )
+            conversation_summary = _agent_conversation_summary(snapshot)
+        _write_chat_draft_row(session, owner_id, normalized, normalized_state, updated_at)
     if not normalized:
         summary_key = f"{ECOM_CHAT_SUMMARY_KEY}:{int(owner_id)}"
         with SessionLocal.begin() as session:
             row = session.get(AppSetting, (SYSTEM_COMPANY_ID, summary_key))
             if row is not None:
                 session.delete(row)
-    return {"messages": normalized, "state": normalized_state, "updated_at": updated_at}
+    result = {"messages": normalized, "state": normalized_state, "updated_at": updated_at}
+    if conversation_summary:
+        result["conversation"] = conversation_summary
+    return result
 
 
 def _chat_generate_slot_key(
@@ -8673,6 +9299,7 @@ def _agent_standalone_artifact(
         "assets": job.get("assets") or [],
         "error": job.get("error_message") or "",
         "title": standalone_metadata["title"],
+        "model": _text(job.get("model"), 200),
         "size": plan["size"],
         "quality": plan["quality"],
         "output_format": plan["output_format"],
@@ -8697,7 +9324,10 @@ def _agent_slot_artifact(project: dict, slot: dict, slot_key: str) -> dict:
         "template_id": _text(slot.get("template_id"), 80),
         "template_name": _text(slot.get("template_name"), 160),
         "variant": _text(slot.get("variant"), 80),
+        "model": _text(slot.get("model") or project.get("model"), 200),
         "size": _text(slot.get("size"), 24),
+        "quality": _text(slot.get("quality"), 24),
+        "output_format": _text(slot.get("output_format"), 24),
         "prompt": _text(slot.get("compiled_prompt"), 6000),
         "negative_prompt": _text(slot.get("negative_prompt"), 2000),
     }
@@ -9136,6 +9766,336 @@ def execute_pi_tool(payload: dict) -> dict:
         return {"ok": False, "error": _text(str(exc), 500), "code": exc.code}
 
 
+_ECOMMERCE_AGENT_KEYWORDS = (
+    "电商", "商品", "产品", "主图", "白底", "详情页", "详情图", "卖点",
+    "套图", "槽位", "电商模板", "商品模板", "平铺图", "flat-lay", "flat lay",
+    "海报", "banner", "小红书", "社媒", "社交媒体", "ugc", "买家秀",
+    "模特展示", "礼盒", "包装设计", "创意概念", "尺寸规格", "规格图",
+    "爆炸图", "多角度", "角度网格", "杂志封面", "季节活动", "季节主题",
+    "campaign", "促销图", "营销图", "信息图", "场景图", "商品识别",
+    "商品资料", "listing", "ecommerce", "e-commerce", "product photo",
+    "product image", "product photography", "packshot", "main image",
+    "detail page", "hero image", "amazon", "temu", "shopify",
+)
+
+_CREATIVE_SMALLTALK_PATTERN = re.compile(
+    r"^(你好|您好|嗨|哈喽|hello|hi|hey|在吗|谢谢|感谢|辛苦(?:了)?|"
+    r"你能做什么|你会什么|怎么用|帮助|help)[\s,，。.!！?？~～]*$",
+    re.IGNORECASE,
+)
+
+_ECOMMERCE_AGENT_CONTEXT_TERMS = (
+    "第一张", "第二张", "第三张", "第四张", "第五张", "槽位", "套图",
+    "画面", "构图", "标题", "卖点", "文案", "风格", "配色", "背景",
+    "镜头", "光线", "版式", "文字", "重做", "重新生成", "修改",
+)
+
+_NEGATED_AGENT_CLAUSE = re.compile(
+    r"(?:不要|不用|别按|别用|不是|不做|无需|不需要)[^，。,.!?！？\n]{0,40}",
+    re.IGNORECASE,
+)
+_CREATIVE_ROUTE_OVERRIDE = re.compile(
+    r"普通生图|自由生图|纯生图|自由创作|艺术照|插画|水彩|油画|动漫|二次元",
+    re.IGNORECASE,
+)
+_STRONG_ECOMMERCE_ROUTE_TERMS = (
+    "电商", "商品", "产品", "主图", "白底", "详情页", "详情图", "卖点",
+    "套图", "槽位", "电商模板", "商品模板", "商品识别", "商品资料",
+    "listing", "ecommerce", "e-commerce", "product photo", "product image",
+    "product photography", "packshot", "main image", "detail page",
+    "hero image", "amazon", "temu", "shopify",
+)
+
+
+def _is_ecommerce_agent_message(message: str, payload: Optional[dict] = None) -> bool:
+    normalized = _NEGATED_AGENT_CLAUSE.sub(" ", message).casefold()
+    creative_override = bool(_CREATIVE_ROUTE_OVERRIDE.search(normalized))
+    if any(keyword in normalized for keyword in _STRONG_ECOMMERCE_ROUTE_TERMS):
+        return True
+    if not creative_override and any(
+        keyword in normalized
+        for keyword in _ECOMMERCE_AGENT_KEYWORDS
+        if keyword not in _STRONG_ECOMMERCE_ROUTE_TERMS
+    ):
+        return True
+    if not isinstance(payload, dict):
+        return False
+    product = payload.get("product") if isinstance(payload.get("product"), dict) else {}
+    active_project = payload.get("active_project") if isinstance(payload.get("active_project"), dict) else {}
+    has_ecom_context = bool(
+        payload.get("slots")
+        or _text(payload.get("product_name") or product.get("name"), 160)
+        or _text(active_project.get("id") or payload.get("project_id"), 120)
+    )
+    return has_ecom_context and not creative_override and any(
+        term in normalized for term in _ECOMMERCE_AGENT_CONTEXT_TERMS
+    )
+
+
+def _creative_size_from_message(message: str) -> str:
+    ratio = re.search(r"(?<![\d:])(1:1|3:4|4:3|16:9|9:16|2:3|3:2)(?![\d:])", message)
+    if ratio:
+        return ratio.group(1)
+    pixels = re.search(r"(?<!\d)(\d{3,5})\s*[xX×]\s*(\d{3,5})(?!\d)", message)
+    if pixels:
+        return f"{int(pixels.group(1))}x{int(pixels.group(2))}"
+    return ""
+
+
+def _creative_presentation(artifact: Optional[dict]) -> dict:
+    return {
+        "visual_brief": {
+            "product_name": "",
+            "description": "",
+            "visual_direction": "",
+            "palette": [],
+            "color_temperature": "",
+            "lighting": "",
+            "background": "",
+            "camera": "",
+        },
+        "conversion_driver": "visual",
+        "conversion_driver_reason": "",
+        "assumptions": [],
+        "plan": [],
+        "results": [artifact] if artifact else [],
+    }
+
+
+def _normalized_reference_aliases(payload: dict, references: list[str]) -> list[dict]:
+    raw_items = payload.get("reference_aliases") if isinstance(payload, dict) else None
+    if not isinstance(raw_items, list):
+        return []
+    reference_indexes = {reference: index for index, reference in enumerate(references)}
+    aliases: list[dict] = []
+    seen_tokens: set[str] = set()
+    for item in raw_items[:image_studio.IMAGE_REFERENCE_MAX]:
+        if not isinstance(item, dict):
+            continue
+        token = _text(item.get("token") or item.get("alias"), 32)
+        reference_id = _text(item.get("reference_id") or item.get("referenceId"), 120)
+        if (
+            not re.fullmatch(r"@图片\d{1,2}", token)
+            or token in seen_tokens
+            or reference_id not in reference_indexes
+        ):
+            continue
+        seen_tokens.add(token)
+        aliases.append({
+            "token": token,
+            "reference_id": reference_id,
+            "image": reference_indexes[reference_id] + 1,
+        })
+    return aliases
+
+
+def _resolve_reference_alias_text(
+    message: str,
+    aliases: list[dict],
+) -> str:
+    if not aliases:
+        return message
+    alias_map = {item["token"]: item["image"] for item in aliases}
+    return re.sub(
+        r"@图片\d{1,2}",
+        lambda match: f"参考图{alias_map[match.group(0)]}" if match.group(0) in alias_map else match.group(0),
+        message,
+    )
+
+
+def _assist_creative_chat(
+    owner_id: int,
+    payload: dict,
+    *,
+    progress: Optional[Callable[[str, str, dict], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> dict:
+    started = time.monotonic()
+    message = _text(payload.get("message"), ECOM_CHAT_MESSAGE_MAX)
+    if _CREATIVE_SMALLTALK_PATTERN.match(message):
+        if re.search(r"怎么用|你能做什么|你会什么|帮助|help", message, re.IGNORECASE):
+            reply = "输入提示词直接生成图片。提到电商、主图、详情页、套图或模板时，会自动调用电商生图能力。"
+        else:
+            reply = "你好，直接输入提示词就能生成图片。"
+        return {
+            "mode": "chat",
+            "agent_mode": "creative",
+            "reply": reply,
+            "product": {},
+            "style_lock": {},
+            "reason": "",
+            "presentation": _creative_presentation(None),
+            "trace": [],
+            "usage": {},
+            "duration_ms": max(0, int((time.monotonic() - started) * 1000)),
+        }
+    references = _text_list(
+        payload.get("references"),
+        image_studio.IMAGE_REFERENCE_MAX,
+        120,
+    )
+    reference_aliases = _normalized_reference_aliases(payload, references)
+    resolved_message = _resolve_reference_alias_text(message, reference_aliases)
+    request_payload: dict = {
+        "prompt": resolved_message,
+        "count": 1,
+        "references": references,
+    }
+    model = _text(payload.get("model"), 160)
+    if model:
+        request_payload["model"] = model
+    quality = _text(payload.get("quality"), 24)
+    if quality:
+        request_payload["quality"] = quality
+    output_format = _text(payload.get("output_format"), 24)
+    if output_format:
+        request_payload["output_format"] = output_format
+    count = payload.get("count")
+    if count not in (None, ""):
+        request_payload["count"] = count
+    size = _text(payload.get("size"), 32) or _creative_size_from_message(message)
+    if size:
+        request_payload["size"] = size
+    if progress:
+        progress("generate", "正在生成图片", {
+            "route": "image",
+            "prompt_length": len(message),
+        })
+    try:
+        job = image_studio.create_job(
+            owner_id,
+            request_payload,
+            request_key=f"agent-creative:{uuid.uuid4().hex}",
+            metadata={"agent_mode": "creative"},
+        )
+        if progress:
+            progress("generate", "正在生成图片", {
+                "route": "image",
+                "job_id": job["id"],
+            })
+        job = _wait_for_agent_image_job(
+            owner_id,
+            job["id"],
+            cancel_check=cancel_check,
+            progress=progress,
+        ) or job
+    except image_studio.ImageStudioError:
+        raise
+    if job.get("status") not in {"succeeded", "completed"}:
+        raise image_studio.ImageStudioError(
+            _text(job.get("error_message"), 500) or "图片生成失败。",
+            "IMAGE_CREATIVE_GENERATION_FAILED",
+        )
+    normalized = image_studio.normalize_request(request_payload)
+    artifact = {
+        "kind": "standalone",
+        "project_id": "",
+        "slot_key": "",
+        "job_id": job["id"],
+        "status": job.get("status") or "succeeded",
+        "assets": job.get("assets") or [],
+        "error": "",
+        "title": "自由生图",
+        "template_id": "creative",
+        "template_name": "自由生图",
+        "variant": "",
+        "model": _text(job.get("model") or normalized.get("model"), 200),
+        "size": normalized["size"],
+        "quality": normalized["quality"],
+        "output_format": normalized["output_format"],
+        "prompt": normalized["prompt"],
+        "negative_prompt": normalized["negative_prompt"],
+    }
+    if progress:
+        progress("file_output", "图片生成完成", {
+            "tool": "creative_image",
+            "artifact": artifact,
+        })
+    return {
+        "mode": "chat",
+        "agent_mode": "creative",
+        "reply": "图片已生成。",
+        "product": {},
+        "style_lock": {},
+        "reason": "",
+        "generated_results": [artifact],
+        "presentation": _creative_presentation(artifact),
+        "trace": [{
+            "id": job["id"],
+            "name": "generate_image",
+            "status": "done",
+            "detail": "自由生图",
+        }],
+        "usage": {},
+        "duration_ms": max(0, int((time.monotonic() - started) * 1000)),
+    }
+
+
+def optimize_agent_prompt(owner_id: int, payload: dict) -> dict:
+    if not isinstance(payload, dict):
+        raise image_studio.ImageStudioError("提示词优化参数无效。", "IMAGE_ECOM_PROMPT_OPTIMIZE_INVALID")
+    prompt = _text(payload.get("prompt"), ECOM_CHAT_MESSAGE_MAX)
+    if not prompt:
+        raise image_studio.ImageStudioError("请输入要优化的提示词。", "IMAGE_ECOM_PROMPT_REQUIRED")
+    prompt = re.sub(
+        r"(?:[,，;；]\s*)?(?:底部\s*|bottom\s*)?"
+        r"(?:Shop Now|Buy Now|CTA button|CTA|立即购买|马上抢购|购买按钮)",
+        "",
+        prompt,
+        flags=re.IGNORECASE,
+    ).strip(" ,，;；")
+    if not prompt:
+        raise image_studio.ImageStudioError("请输入要优化的提示词。", "IMAGE_ECOM_PROMPT_REQUIRED")
+    mode = _text(payload.get("mode"), 24) or "image"
+    if mode not in {"image", "auto", "ecommerce"}:
+        mode = "image"
+    with SessionLocal() as session:
+        settings = _read_ecom_settings(session)
+        assistant, channel = _assistant_state(session, settings)
+        if not assistant["configured"] or channel is None:
+            raise image_studio.ImageStudioError(assistant["reason"], "IMAGE_ECOM_AI_UNAVAILABLE")
+        channel_payload = _assistant_channel_payload(channel)
+    if channel_payload.get("provider") == "fake":
+        optimized = f"{prompt}，主体清晰，构图完整，光线自然，细节丰富，高画质。"
+    else:
+        system_content = (
+            "你负责优化图片生成提示词。保留用户的原始意图、主体和限制，补充主体细节、"
+            "构图、镜头、光线、材质、背景和清晰度，使提示词可直接交给生图模型。"
+            "只输出优化后的提示词正文，不解释，不加 Markdown。"
+            "不要生成 CTA、Shop Now、立即购买、购买按钮、虚构认证或伪造参数。"
+        )
+        if mode == "ecommerce":
+            system_content += (
+                "这是电商生图：保持商品身份一致，画面留白清楚，若有文字则自然易读；"
+                "禁止 CTA、Shop Now、购买按钮以及没有提供依据的规格、认证和功效。"
+            )
+        optimized = _sanitize_creative_prompt(
+            _assistant_chat(
+                channel_payload,
+                settings,
+                [
+                    {"role": "system", "content": system_content},
+                    {"role": "user", "content": prompt},
+                ],
+                max_tokens=900,
+                model_override=assistant.get("model") or None,
+            ),
+            max_length=ECOM_CHAT_MESSAGE_MAX,
+        )
+        if not optimized:
+            raise image_studio.ImageStudioError(
+                "策划模型没有返回可用的提示词。",
+                "IMAGE_ECOM_AI_INVALID_RESPONSE",
+            )
+    optimized = _sanitize_creative_prompt(optimized, max_length=ECOM_CHAT_MESSAGE_MAX)
+    if not optimized:
+        raise image_studio.ImageStudioError(
+            "策划模型没有返回可用的提示词。",
+            "IMAGE_ECOM_AI_INVALID_RESPONSE",
+        )
+    return {"prompt": optimized}
+
+
 def assist_project(
     owner_id: int,
     payload: dict,
@@ -9156,6 +10116,25 @@ def assist_project(
     mode = _text(payload.get("mode"), 24) or "analyze"
     if mode not in {"analyze", "plan", "chat"}:
         raise image_studio.ImageStudioError("AI 策划操作无效。", "IMAGE_ECOM_AI_ACTION_INVALID")
+    if mode == "chat":
+        chat_message = _text(payload.get("message"), ECOM_CHAT_MESSAGE_MAX)
+        if not chat_message:
+            raise image_studio.ImageStudioError(
+                "请输入要调整的内容。",
+                "IMAGE_ECOM_AI_MESSAGE_REQUIRED",
+            )
+        chat_mode = _text(payload.get("chat_mode"), 24) or "auto"
+        if chat_mode not in {"auto", "image", "ecommerce"}:
+            chat_mode = "auto"
+        if chat_mode == "image" or (
+            chat_mode == "auto" and not _is_ecommerce_agent_message(chat_message, payload)
+        ):
+            return _assist_creative_chat(
+                owner_id,
+                payload,
+                progress=progress,
+                cancel_check=cancel_check,
+            )
     with SessionLocal() as session:
         settings = _read_ecom_settings(session)
         assistant, channel = _assistant_state(session, settings)
@@ -9174,6 +10153,7 @@ def assist_project(
     references = list(dict.fromkeys(
         _text_list(payload.get("references"), image_studio.IMAGE_REFERENCE_MAX, 120)
     ))
+    reference_aliases = _normalized_reference_aliases(payload, references)
     enabled_template_ids = set(_templates()) - set(settings["disabled_template_ids"])
     raw_style = payload.get("style_lock") if isinstance(payload.get("style_lock"), dict) else {}
     raw_product = payload.get("product") if isinstance(payload.get("product"), dict) else {}
@@ -9211,6 +10191,9 @@ def assist_project(
     )
     if mode == "chat":
         message = _text(payload.get("message"), ECOM_CHAT_MESSAGE_MAX)
+        product_context_id = _normalize_product_context_id(
+            payload.get("product_context_id") or payload.get("productContextId")
+        )
         if not message:
             raise image_studio.ImageStudioError("请输入要调整的内容。", "IMAGE_ECOM_AI_MESSAGE_REQUIRED")
         if channel_payload["provider"] != "fake" and not pi_agent.available():
@@ -9298,7 +10281,16 @@ def assist_project(
             120,
         )
         full_history = _normalize_chat_history(payload.get("conversation"))
-        summary_state = _load_chat_summary_state(owner_id, summary_project_id)
+        if product_context_id:
+            full_history = [
+                item for item in full_history
+                if item.get("productContextId") == product_context_id
+            ]
+        summary_state = _load_chat_summary_state(
+            owner_id,
+            summary_project_id,
+            product_context_id,
+        )
         summary_text = summary_state["summary"]
         summary_count = summary_state["count"]
         summary_anchor = summary_state.get("anchor") or ""
@@ -9360,6 +10352,7 @@ def assist_project(
                     summary_text,
                     summary_count,
                     summary_anchor,
+                    product_context_id,
                 )
         ensure_not_cancelled()
         history = [
@@ -9417,6 +10410,8 @@ def assist_project(
         pi_runtime_context = "\n".join(
             part for part in (
                 "本轮运行上下文：",
+                f"当前商品上下文：{product_context_id or '默认'}",
+                "只允许将当前商品资料、当前参考图和本轮结果作为商品身份依据；较早商品上下文中的身份、参考图和生成结果不得复用。",
                 f"目标平台：{platform}",
                 f"平台配置：{json.dumps(platform_profile, ensure_ascii=False)}",
                 f"类目：{_text(payload.get('category'), 120) or '未指定'}",
@@ -9424,6 +10419,10 @@ def assist_project(
                 f"图片文字方式：{text_render_mode}",
                 f"待确认信息：{json.dumps(current_missing_info, ensure_ascii=False)}",
                 f"当前方案：{json.dumps(current_plan, ensure_ascii=False)}",
+                (
+                    f"本轮引用标记映射：{json.dumps(reference_aliases, ensure_ascii=False)}"
+                    if reference_aliases else ""
+                ),
                 f"参考图与生成结果视觉分析：{vision_analysis or '当前没有可用的图片视觉分析。'}",
                 result_context_text.strip(),
                 f"较早对话摘要：{summary_text or '无'}",
@@ -10114,6 +11113,12 @@ def _assist_task_dict(row: ImageEcomAssistTask) -> dict:
     events = payload.get("_events") if isinstance(payload, dict) else None
     with _ASSIST_TASK_STREAM_LOCK:
         stream_text = _ASSIST_TASK_STREAM_TEXT.get(row.id) or ""
+        event_seq = _ASSIST_TASK_EVENT_SEQ.get(row.id)
+    if event_seq is None:
+        try:
+            event_seq = int(payload.get("_event_seq") or 0) if isinstance(payload, dict) else 0
+        except (TypeError, ValueError):
+            event_seq = 0
     if not stream_text and isinstance(payload, dict):
         stream_text = _text(payload.get("_stream_text"), 12000)
     return {
@@ -10136,6 +11141,7 @@ def _assist_task_dict(row: ImageEcomAssistTask) -> dict:
                 "stage": _text(item.get("stage"), 40),
                 "label": _text(item.get("label"), 80),
                 "detail": item.get("detail") if isinstance(item.get("detail"), dict) else {},
+                "seq": int(item.get("seq") or 0),
                 "updated_at": _text(item.get("updated_at"), 40),
             }
             for item in (events if isinstance(events, list) else [])[-20:]
@@ -10143,6 +11149,7 @@ def _assist_task_dict(row: ImageEcomAssistTask) -> dict:
         ],
         "result": result or None,
         "stream_text": stream_text,
+        "event_seq": max(0, int(event_seq or 0)),
         "error_code": row.error_code or "",
         "error_message": row.error_message or "",
         "created_at": row.created_at.isoformat() if row.created_at else None,
@@ -10162,10 +11169,121 @@ def _prune_assist_tasks(session) -> None:
             for task_id in expired_ids:
                 _ASSIST_TASK_STREAM_TEXT.pop(task_id, None)
                 _ASSIST_TASK_CANCEL_EVENTS.pop(task_id, None)
+                _ASSIST_TASK_EVENT_SEQ.pop(task_id, None)
+                _ASSIST_TASK_HEARTBEAT.pop(task_id, None)
+                _ASSIST_TASK_EVENT_LOG.pop(task_id, None)
     session.execute(delete(ImageEcomAssistTask).where(
         ImageEcomAssistTask.status.in_(("succeeded", "failed", "cancelled")),
         ImageEcomAssistTask.created_at < cutoff,
     ))
+
+
+def _next_assist_task_seq(task_id: str) -> int:
+    with _ASSIST_TASK_STREAM_LOCK:
+        sequence = max(0, int(_ASSIST_TASK_EVENT_SEQ.get(task_id) or 0)) + 1
+        _ASSIST_TASK_EVENT_SEQ[task_id] = sequence
+        _ASSIST_TASK_HEARTBEAT[task_id] = image_studio.now()
+        return sequence
+
+
+def _seed_assist_task_seq(task_id: str, value: object) -> None:
+    try:
+        stored = max(0, int(value or 0))
+    except (TypeError, ValueError):
+        stored = 0
+    with _ASSIST_TASK_STREAM_LOCK:
+        _ASSIST_TASK_EVENT_SEQ[task_id] = max(
+            stored,
+            int(_ASSIST_TASK_EVENT_SEQ.get(task_id) or 0),
+        )
+
+
+def _append_assist_task_event_locked(
+    task_id: str,
+    event_type: str,
+    data: dict,
+    sequence: int,
+) -> None:
+    entry = {
+        "seq": sequence,
+        "event": event_type,
+        "data": data,
+    }
+    log = list(_ASSIST_TASK_EVENT_LOG.get(task_id) or [])
+    log.append(entry)
+    if len(log) > ECOM_ASSIST_TASK_EVENT_LOG_LIMIT:
+        log = log[-ECOM_ASSIST_TASK_EVENT_LOG_LIMIT:]
+    _ASSIST_TASK_EVENT_LOG[task_id] = log
+
+
+def _publish_assist_task_event(
+    task_id: str,
+    event_type: str,
+    data: dict,
+    sequence: Optional[int] = None,
+) -> int:
+    moment = image_studio.now()
+    with _ASSIST_TASK_STREAM_LOCK:
+        current = max(0, int(_ASSIST_TASK_EVENT_SEQ.get(task_id) or 0))
+        log = _ASSIST_TASK_EVENT_LOG.get(task_id) or []
+        last_logged = max(0, int(log[-1].get("seq") or 0)) if log else 0
+        requested = current + 1 if sequence is None else int(sequence)
+        next_sequence = requested if requested > last_logged else max(current, last_logged) + 1
+        _ASSIST_TASK_EVENT_SEQ[task_id] = next_sequence
+        _ASSIST_TASK_HEARTBEAT[task_id] = moment
+        if isinstance(data, dict):
+            if event_type == "done":
+                data["event_seq"] = next_sequence
+            elif "seq" in data:
+                data["seq"] = next_sequence
+        _append_assist_task_event_locked(task_id, event_type, data, next_sequence)
+    return next_sequence
+
+
+def _publish_assist_text_delta(task_id: str, delta: str) -> int:
+    moment = image_studio.now()
+    with _ASSIST_TASK_STREAM_LOCK:
+        sequence = max(0, int(_ASSIST_TASK_EVENT_SEQ.get(task_id) or 0)) + 1
+        _ASSIST_TASK_EVENT_SEQ[task_id] = sequence
+        _ASSIST_TASK_HEARTBEAT[task_id] = moment
+        current = _ASSIST_TASK_STREAM_TEXT.get(task_id) or ""
+        _ASSIST_TASK_STREAM_TEXT[task_id] = (current + delta)[-12000:]
+        _append_assist_task_event_locked(
+            task_id,
+            "text_delta",
+            {
+                "delta": delta,
+                "seq": sequence,
+                "updated_at": moment.isoformat(),
+            },
+            sequence,
+        )
+    return sequence
+
+
+def get_assist_task_events(
+    task_id: str,
+    after_seq: int = 0,
+    limit: int = 500,
+) -> dict:
+    page_limit = max(1, min(ECOM_ASSIST_TASK_EVENT_LOG_LIMIT, int(limit)))
+    cursor = max(0, int(after_seq or 0))
+    with _ASSIST_TASK_STREAM_LOCK:
+        log = list(_ASSIST_TASK_EVENT_LOG.get(task_id) or [])
+    if not log:
+        return {"events": [], "missing": False}
+    earliest = max(0, int(log[0].get("seq") or 0))
+    missing = earliest > cursor + 1
+    events = [
+        {
+            "seq": int(item.get("seq") or 0),
+            "event": _text(item.get("event"), 40),
+            "data": dict(item.get("data") or {}),
+        }
+        for item in log
+        if int(item.get("seq") or 0) > cursor
+    ][:page_limit]
+    return {"events": events, "missing": missing}
 
 
 def _run_assist_task(task_id: str, owner_id: int, payload: dict) -> None:
@@ -10182,8 +11300,24 @@ def _run_assist_task(task_id: str, owner_id: int, payload: dict) -> None:
                 with _ASSIST_TASK_STREAM_LOCK:
                     _ASSIST_TASK_CANCEL_EVENTS.pop(task_id, None)
                 return
+            stored_payload = _json(row.payload_json, {})
+            stored_payload = dict(stored_payload) if isinstance(stored_payload, dict) else {}
+            _seed_assist_task_seq(task_id, stored_payload.get("_event_seq"))
+            start_seq = _next_assist_task_seq(task_id)
+            stored_payload["_event_seq"] = start_seq
             row.status = "running"
             row.updated_at = image_studio.now()
+            row.payload_json = json.dumps(stored_payload, ensure_ascii=False)
+        _publish_assist_task_event(
+            task_id,
+            "status",
+            {
+                "status": "running",
+                "seq": start_seq,
+                "updated_at": image_studio.now().isoformat(),
+            },
+            sequence=start_seq,
+        )
 
         def report_progress(stage: str, label: str, detail: Optional[dict] = None) -> None:
             try:
@@ -10196,10 +11330,10 @@ def _run_assist_task(task_id: str, owner_id: int, payload: dict) -> None:
                 raw_delta = (detail or {}).get("delta")
                 delta = raw_delta[:4000] if isinstance(raw_delta, str) else ""
                 if delta:
-                    with _ASSIST_TASK_STREAM_LOCK:
-                        current = _ASSIST_TASK_STREAM_TEXT.get(task_id) or ""
-                        _ASSIST_TASK_STREAM_TEXT[task_id] = (current + delta)[-12000:]
+                    _publish_assist_text_delta(task_id, delta)
                     return
+                sequence = _next_assist_task_seq(task_id)
+                persisted_event: Optional[dict] = None
                 with SessionLocal.begin() as session:
                     row = session.get(ImageEcomAssistTask, task_id)
                     if row is None or row.status != "running":
@@ -10210,6 +11344,7 @@ def _run_assist_task(task_id: str, owner_id: int, payload: dict) -> None:
                         "stage": _text(stage, 40),
                         "label": _text(label, 80),
                         "detail": detail if isinstance(detail, dict) else {},
+                        "seq": sequence,
                         "updated_at": image_studio.now().isoformat(),
                     }
                     stored_payload["_progress"] = event
@@ -10217,8 +11352,17 @@ def _run_assist_task(task_id: str, owner_id: int, payload: dict) -> None:
                     events = list(events) if isinstance(events, list) else []
                     events.append(event)
                     stored_payload["_events"] = events[-20:]
+                    stored_payload["_event_seq"] = sequence
                     row.payload_json = json.dumps(stored_payload, ensure_ascii=False)
                     row.updated_at = image_studio.now()
+                    persisted_event = event
+                if persisted_event is not None:
+                    _publish_assist_task_event(
+                        task_id,
+                        "file_output" if persisted_event["stage"] == "file_output" else "progress",
+                        persisted_event,
+                        sequence=sequence,
+                    )
             except Exception as exc:  # noqa: BLE001 - 进度更新失败不能中断 AI 任务
                 logger.warning("AI 任务进度更新失败：%s (%s)", task_id, type(exc).__name__)
 
@@ -10248,8 +11392,10 @@ def _run_assist_task(task_id: str, owner_id: int, payload: dict) -> None:
                 with _ASSIST_TASK_STREAM_LOCK:
                     _ASSIST_TASK_CANCEL_EVENTS.pop(task_id, None)
                     _ASSIST_TASK_STREAM_TEXT.pop(task_id, None)
+                    _ASSIST_TASK_HEARTBEAT.pop(task_id, None)
                 return
             moment = image_studio.now()
+            sequence = _next_assist_task_seq(task_id)
             row.updated_at = moment
             row.finished_at = moment
             stored_payload = _json(row.payload_json, {})
@@ -10258,6 +11404,7 @@ def _run_assist_task(task_id: str, owner_id: int, payload: dict) -> None:
                 "stage": "failed" if error_code else "done",
                 "label": "处理失败" if error_code else "完成",
                 "detail": {},
+                "seq": sequence,
                 "updated_at": moment.isoformat(),
             }
             if stream_text_snapshot:
@@ -10266,6 +11413,7 @@ def _run_assist_task(task_id: str, owner_id: int, payload: dict) -> None:
             events = list(events) if isinstance(events, list) else []
             events.append(stored_payload["_progress"])
             stored_payload["_events"] = events[-20:]
+            stored_payload["_event_seq"] = sequence
             row.payload_json = json.dumps(stored_payload, ensure_ascii=False)
             if error_code:
                 row.status = (
@@ -10278,9 +11426,17 @@ def _run_assist_task(task_id: str, owner_id: int, payload: dict) -> None:
             else:
                 row.status = "succeeded"
                 row.result_json = json.dumps(result, ensure_ascii=False)
+            final_snapshot = _assist_task_dict(row)
+        _publish_assist_task_event(
+            task_id,
+            "done",
+            final_snapshot,
+            sequence=sequence,
+        )
         with _ASSIST_TASK_STREAM_LOCK:
             _ASSIST_TASK_CANCEL_EVENTS.pop(task_id, None)
             _ASSIST_TASK_STREAM_TEXT.pop(task_id, None)
+            _ASSIST_TASK_HEARTBEAT.pop(task_id, None)
 
 
 def create_assist_task(owner_id: int, payload: dict) -> dict:
@@ -10299,17 +11455,27 @@ def create_assist_task(owner_id: int, payload: dict) -> dict:
         if not _text(payload.get("message"), ECOM_CHAT_MESSAGE_MAX):
             raise image_studio.ImageStudioError("请输入要调整的内容。", "IMAGE_ECOM_AI_MESSAGE_REQUIRED")
     moment = image_studio.now()
+    conversation_id = _normalize_agent_conversation_id(payload.get("conversation_id"))
     with SessionLocal.begin() as session:
         _prune_assist_tasks(session)
         active_since = moment - timedelta(minutes=5)
-        active = session.scalar(select(ImageEcomAssistTask).where(
+        active_rows = session.scalars(select(ImageEcomAssistTask).where(
             ImageEcomAssistTask.owner_id == int(owner_id),
             ImageEcomAssistTask.action == mode,
             ImageEcomAssistTask.status.in_(("queued", "running")),
             ImageEcomAssistTask.updated_at >= active_since,
-        ).order_by(ImageEcomAssistTask.created_at.desc()))
-        if active is not None:
-            return _assist_task_dict(active)
+        ).order_by(ImageEcomAssistTask.created_at.desc())).all()
+        for active in active_rows:
+            stored_payload = _json(active.payload_json, {})
+            stored_conversation_id = _normalize_agent_conversation_id(
+                stored_payload.get("conversation_id")
+                if isinstance(stored_payload, dict)
+                else ""
+            )
+            if conversation_id and stored_conversation_id == conversation_id:
+                return _assist_task_dict(active)
+            if not conversation_id and not stored_conversation_id:
+                return _assist_task_dict(active)
         row = ImageEcomAssistTask(
             id=uuid.uuid4().hex,
             owner_id=int(owner_id),
@@ -10325,6 +11491,7 @@ def create_assist_task(owner_id: int, payload: dict) -> dict:
         session.add(row)
         session.flush()
         result = _assist_task_dict(row)
+    _seed_assist_task_seq(result["id"], result.get("event_seq"))
     with _ASSIST_TASK_STREAM_LOCK:
         _ASSIST_TASK_CANCEL_EVENTS[result["id"]] = threading.Event()
     threading.Thread(
@@ -10338,6 +11505,7 @@ def create_assist_task(owner_id: int, payload: dict) -> dict:
 
 def cancel_assist_task(owner_id: int, task_id: str) -> Optional[dict]:
     canceled: Optional[dict] = None
+    changed = False
     with SessionLocal.begin() as session:
         row = session.scalar(select(ImageEcomAssistTask).where(
             ImageEcomAssistTask.id == task_id,
@@ -10346,25 +11514,34 @@ def cancel_assist_task(owner_id: int, task_id: str) -> Optional[dict]:
         if row is None:
             return None
         if row.status in {"queued", "running"}:
+            changed = True
             moment = image_studio.now()
+            stored_payload = _json(row.payload_json, {})
+            stored_payload = dict(stored_payload) if isinstance(stored_payload, dict) else {}
+            _seed_assist_task_seq(task_id, stored_payload.get("_event_seq"))
+            sequence = _next_assist_task_seq(task_id)
             row.status = "cancelled"
             row.error_code = "IMAGE_ECOM_AI_CANCELLED"
             row.error_message = "已停止生成。"
             row.updated_at = moment
             row.finished_at = moment
-            stored_payload = _json(row.payload_json, {})
-            stored_payload = dict(stored_payload) if isinstance(stored_payload, dict) else {}
+            with _ASSIST_TASK_STREAM_LOCK:
+                stream_text = _ASSIST_TASK_STREAM_TEXT.get(task_id) or ""
             event = {
                 "stage": "cancelled",
                 "label": "已停止",
                 "detail": {},
+                "seq": sequence,
                 "updated_at": moment.isoformat(),
             }
+            if stream_text:
+                stored_payload["_stream_text"] = stream_text
             stored_payload["_progress"] = event
             events = stored_payload.get("_events")
             events = list(events) if isinstance(events, list) else []
             events.append(event)
             stored_payload["_events"] = events[-20:]
+            stored_payload["_event_seq"] = sequence
             row.payload_json = json.dumps(stored_payload, ensure_ascii=False)
         canceled = _assist_task_dict(row)
     if canceled and canceled["status"] == "cancelled":
@@ -10372,8 +11549,48 @@ def cancel_assist_task(owner_id: int, task_id: str) -> Optional[dict]:
             cancel_event = _ASSIST_TASK_CANCEL_EVENTS.get(task_id)
             if cancel_event:
                 cancel_event.set()
+        if changed:
+            _publish_assist_task_event(
+                task_id,
+                "done",
+                canceled,
+                sequence=int(canceled.get("event_seq") or 0),
+            )
         _cancel_agent_generations_for_task(int(owner_id), task_id)
     return canceled
+
+
+def retry_assist_task(owner_id: int, task_id: str) -> Optional[dict]:
+    with SessionLocal() as session:
+        row = session.scalar(select(ImageEcomAssistTask).where(
+            ImageEcomAssistTask.id == task_id,
+            ImageEcomAssistTask.owner_id == int(owner_id),
+        ))
+        if row is None:
+            return None
+        if row.status in {"queued", "running"}:
+            return _assist_task_dict(row)
+        if row.status == "succeeded":
+            raise image_studio.ImageStudioError(
+                "任务已经完成，无需重试。",
+                "IMAGE_ECOM_AI_TASK_NOT_RETRYABLE",
+            )
+        stored_payload = _json(row.payload_json, {})
+    payload = {
+        key: value
+        for key, value in (
+            stored_payload.items()
+            if isinstance(stored_payload, dict)
+            else []
+        )
+        if not str(key).startswith("_")
+    }
+    if not payload:
+        raise image_studio.ImageStudioError(
+            "原任务参数已失效，请重新发送消息。",
+            "IMAGE_ECOM_AI_TASK_NOT_RETRYABLE",
+        )
+    return create_assist_task(owner_id, payload)
 
 
 def get_assist_task(owner_id: int, task_id: str) -> Optional[dict]:
@@ -10386,12 +11603,33 @@ def get_assist_task(owner_id: int, task_id: str) -> Optional[dict]:
             return None
         moment = image_studio.now()
         updated = image_studio._as_utc(row.updated_at) if row.updated_at else moment
-        if row.status in {"queued", "running"} and (moment - updated).total_seconds() > 600:
+        with _ASSIST_TASK_STREAM_LOCK:
+            heartbeat = _ASSIST_TASK_HEARTBEAT.get(task_id)
+        last_activity = max(updated, heartbeat) if isinstance(heartbeat, datetime) else updated
+        if row.status in {"queued", "running"} and (moment - last_activity).total_seconds() > 600:
+            stored_payload = _json(row.payload_json, {})
+            stored_payload = dict(stored_payload) if isinstance(stored_payload, dict) else {}
+            _seed_assist_task_seq(task_id, stored_payload.get("_event_seq"))
+            sequence = _next_assist_task_seq(task_id)
             row.status = "failed"
             row.error_code = "IMAGE_ECOM_AI_TIMEOUT"
             row.error_message = "AI 处理超时，请重新发起。"
             row.updated_at = moment
             row.finished_at = moment
+            event = {
+                "stage": "failed",
+                "label": "处理超时",
+                "detail": {},
+                "seq": sequence,
+                "updated_at": moment.isoformat(),
+            }
+            stored_payload["_progress"] = event
+            events = stored_payload.get("_events")
+            events = list(events) if isinstance(events, list) else []
+            events.append(event)
+            stored_payload["_events"] = events[-20:]
+            stored_payload["_event_seq"] = sequence
+            row.payload_json = json.dumps(stored_payload, ensure_ascii=False)
         return _assist_task_dict(row)
 
 
@@ -10402,11 +11640,29 @@ def recover_interrupted_assist_tasks() -> None:
         )).all()
         moment = image_studio.now()
         for row in rows:
+            stored_payload = _json(row.payload_json, {})
+            stored_payload = dict(stored_payload) if isinstance(stored_payload, dict) else {}
+            _seed_assist_task_seq(row.id, stored_payload.get("_event_seq"))
+            sequence = _next_assist_task_seq(row.id)
             row.status = "failed"
             row.error_code = "IMAGE_ECOM_AI_INTERRUPTED"
             row.error_message = "服务重启导致 AI 请求中断，请重新发起。"
             row.updated_at = moment
             row.finished_at = moment
+            event = {
+                "stage": "failed",
+                "label": "服务已重启",
+                "detail": {},
+                "seq": sequence,
+                "updated_at": moment.isoformat(),
+            }
+            stored_payload["_progress"] = event
+            events = stored_payload.get("_events")
+            events = list(events) if isinstance(events, list) else []
+            events.append(event)
+            stored_payload["_events"] = events[-20:]
+            stored_payload["_event_seq"] = sequence
+            row.payload_json = json.dumps(stored_payload, ensure_ascii=False)
 
 
 def catalog() -> dict:

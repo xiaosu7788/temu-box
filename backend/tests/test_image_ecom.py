@@ -7,8 +7,10 @@ import uuid
 from datetime import timedelta
 
 import pytest
+from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
+from app.main import app
 from app.database import AppSetting, ImageAsset, ImageEcomAssistTask, ImageEcomProject, ImageEcomSlot, ImageJob, ImageJobBatch, SessionLocal, SYSTEM_COMPANY_ID, create_user
 from app.services import ecom_skill, image_ecom, image_ecom_overlay, image_ecom_quality, image_studio, pi_agent
 from app.services.auth import hash_password
@@ -1235,6 +1237,21 @@ def test_ecom_assist_task_reports_progress_updates(monkeypatch):
     assert task["progress"]["stage"] == "done"
     assert task["progress"]["label"] == "完成"
     assert task["stream_text"] == "已经 完成"
+    assert task["event_seq"] == 5
+    assert [event["seq"] for event in task["events"] if event.get("seq")] == [2, 5]
+    replay = image_ecom.get_assist_task_events(task_id, 0)
+    assert [item["event"] for item in replay["events"]] == [
+        "status",
+        "progress",
+        "text_delta",
+        "text_delta",
+        "done",
+    ]
+    assert "".join(
+        item["data"]["delta"]
+        for item in replay["events"]
+        if item["event"] == "text_delta"
+    ) == "已经 完成"
     assert any(
         event["label"] == "更新套图方案"
         and event["detail"].get("tool") == "assistant_chat"
@@ -1408,9 +1425,199 @@ def test_ecom_assist_chat_allows_greeting_without_product_or_slots(monkeypatch):
             "product": {},
             "conversation": [],
         })
-        assert result["reply"] == "你好，可以告诉我商品和想生成的画面。"
-        assert result["slots"] == []
+        assert result["agent_mode"] == "creative"
+        assert "提示词" in result["reply"]
+        assert result.get("slots") is None
         assert result["trace"] == []
+    finally:
+        _clear_ecom_settings()
+        image_studio.delete_channel(channel["id"])
+
+
+def test_agent_chat_routes_creative_prompt_to_normal_image_generation(monkeypatch):
+    _clear_ecom_settings()
+    user = create_user(
+        f"agent_creative_route_{uuid.uuid4().hex[:8]}",
+        hash_password("AgentCreativeRoute12345"),
+        status="approved",
+    )
+    channel = image_studio.save_channel({
+        "name": "Agent 普通生图测试",
+        "provider": "fake",
+        "model": "creative-fake",
+        "priority": 1,
+    })
+    monkeypatch.setattr(image_studio, "_spawn", lambda job_id: image_studio._run_job(job_id))
+    progress_events: list[tuple[str, str, dict]] = []
+    job_id = ""
+    try:
+        result = image_ecom.assist_project(
+            user["id"],
+            {
+                "mode": "chat",
+                "message": "画一只坐在窗台上的橘猫，温暖阳光，3:4 画幅",
+                "references": [],
+                "product_context_id": "creative-context",
+            },
+            progress=lambda stage, label, detail: progress_events.append((stage, label, detail)),
+        )
+        assert result["agent_mode"] == "creative"
+        assert result["product"] == {}
+        assert result["style_lock"] == {}
+        assert "slots" not in result
+        generated = result["generated_results"]
+        assert len(generated) == 1
+        artifact = generated[0]
+        job_id = artifact["job_id"]
+        assert artifact["kind"] == "standalone"
+        assert artifact["assets"]
+        assert artifact["model"] == "creative-fake"
+        assert artifact["size"] == "3:4"
+        assert artifact["prompt"].startswith("画一只坐在窗台上的橘猫")
+        presented = result["presentation"]["results"][0]
+        assert presented["job_id"] == job_id
+        assert presented["model"] == "creative-fake"
+        assert presented["quality"] == "auto"
+        assert any(stage == "file_output" for stage, _label, _detail in progress_events)
+    finally:
+        if job_id:
+            image_studio.delete_job(job_id, user["id"])
+        image_studio.delete_channel(channel["id"])
+
+
+def test_agent_chat_routes_ecommerce_keywords_to_ecommerce_agent(monkeypatch):
+    _clear_ecom_settings()
+    user = create_user(
+        f"agent_ecom_route_{uuid.uuid4().hex[:8]}",
+        hash_password("AgentEcomRoute12345"),
+        status="approved",
+    )
+    monkeypatch.setattr(
+        image_ecom,
+        "_assist_creative_chat",
+        lambda *_args, **_kwargs: pytest.fail("电商关键词不应进入普通生图"),
+    )
+    assert image_ecom._is_ecommerce_agent_message("生成电商白底主图")
+    assert image_ecom._is_ecommerce_agent_message("做一套小红书种草图")
+    assert image_ecom._is_ecommerce_agent_message("不要文字，生成电商白底主图")
+    assert not image_ecom._is_ecommerce_agent_message("画一只坐在窗台上的橘猫")
+    assert not image_ecom._is_ecommerce_agent_message("不要电商白底主图，画一只橘猫艺术照")
+    assert image_ecom._is_ecommerce_agent_message("继续讨论构图", {"slots": [{"slot_key": "hero-01"}]})
+    with pytest.raises(image_studio.ImageStudioError) as error:
+        image_ecom.assist_project(
+            user["id"],
+            {"mode": "chat", "message": "生成电商白底主图"},
+        )
+    assert error.value.code == "IMAGE_ECOM_AI_UNAVAILABLE"
+
+
+def test_agent_chat_explicit_mode_overrides_keyword_routing(monkeypatch):
+    _clear_ecom_settings()
+    user = create_user(
+        f"agent_explicit_route_{uuid.uuid4().hex[:8]}",
+        hash_password("AgentExplicitRoute12345"),
+        status="approved",
+    )
+    monkeypatch.setattr(
+        image_ecom,
+        "_assist_creative_chat",
+        lambda *_args, **_kwargs: {"agent_mode": "creative", "reply": "普通生图"},
+    )
+    result = image_ecom.assist_project(
+        user["id"],
+        {
+            "mode": "chat",
+            "chat_mode": "image",
+            "message": "生成电商白底主图",
+        },
+    )
+    assert result["agent_mode"] == "creative"
+
+    monkeypatch.setattr(
+        image_ecom,
+        "_assist_creative_chat",
+        lambda *_args, **_kwargs: pytest.fail("明确选择电商生图时不应进入普通生图"),
+    )
+    with pytest.raises(image_studio.ImageStudioError) as error:
+        image_ecom.assist_project(
+            user["id"],
+            {
+                "mode": "chat",
+                "chat_mode": "ecommerce",
+                "message": "画一只坐在窗台上的橘猫",
+            },
+        )
+    assert error.value.code == "IMAGE_ECOM_AI_UNAVAILABLE"
+
+
+def test_agent_creative_chat_uses_selected_model_and_generation_params(monkeypatch):
+    _clear_ecom_settings()
+    user = create_user(
+        f"agent_creative_params_{uuid.uuid4().hex[:8]}",
+        hash_password("AgentCreativeParams12345"),
+        status="approved",
+    )
+    channel = image_studio.save_channel({
+        "name": "Agent 参数测试",
+        "provider": "fake",
+        "model": "creative-fake",
+        "priority": 1,
+    })
+    monkeypatch.setattr(image_studio, "_spawn", lambda job_id: image_studio._run_job(job_id))
+    job_id = ""
+    try:
+        result = image_ecom.assist_project(
+            user["id"],
+            {
+                "mode": "chat",
+                "chat_mode": "image",
+                "message": "画一只坐在窗台上的橘猫",
+                "model": "creative-fake",
+                "size": "16:9",
+                "quality": "high",
+                "output_format": "webp",
+                "count": 2,
+            },
+        )
+        artifact = result["generated_results"][0]
+        job_id = artifact["job_id"]
+        assert artifact["size"] == "16:9"
+        assert artifact["quality"] == "high"
+        assert artifact["output_format"] == "webp"
+        assert len(artifact["assets"]) == 2
+    finally:
+        if job_id:
+            image_studio.delete_job(job_id, user["id"])
+        image_studio.delete_channel(channel["id"])
+
+
+def test_agent_prompt_optimize_preserves_mode_and_removes_cta():
+    _clear_ecom_settings()
+    user = create_user(
+        f"agent_prompt_optimize_{uuid.uuid4().hex[:8]}",
+        hash_password("AgentPromptOptimize12345"),
+        status="approved",
+    )
+    channel = image_studio.save_channel({
+        "name": "Agent 提示词优化测试",
+        "provider": "fake",
+        "model": "optimize-fake",
+        "priority": 1,
+    })
+    try:
+        image_ecom.save_admin_settings({
+            "analysis_channel_id": channel["id"],
+            "analysis_model": "optimize-fake",
+        })
+        result = image_ecom.optimize_agent_prompt(
+            user["id"],
+            {
+                "mode": "ecommerce",
+                "prompt": "黑色婴儿推车白底主图，底部 Shop Now",
+            },
+        )
+        assert "黑色婴儿推车" in result["prompt"]
+        assert "Shop Now" not in result["prompt"]
     finally:
         _clear_ecom_settings()
         image_studio.delete_channel(channel["id"])
@@ -1437,6 +1644,186 @@ def test_ecom_chat_history_keeps_tool_trace_messages():
     assert history[0]["durationMs"] == 1250
     assert history[1] == {"role": "system", "content": "网络暂时不可用"}
     assert history[2]["content"] == "已处理。"
+
+
+def test_ecom_chat_history_preserves_time_and_result_presentation_metadata():
+    history = image_ecom._normalize_chat_history([
+        {
+            "role": "user",
+            "content": "生成一张竖版图片",
+            "createdAt": 1767000000000,
+        },
+        {
+            "role": "assistant",
+            "content": "图片已生成。",
+            "durationMs": 2300,
+            "createdAt": 1767000002300,
+            "presentation": {
+                "visual_brief": {"product_name": "测试商品"},
+                "conversion_driver": "visual",
+                "plan": [],
+                "results": [{
+                    "kind": "standalone",
+                    "title": "自由生图",
+                    "size": "3:4",
+                    "quality": "high",
+                    "output_format": "webp",
+                    "model": "gpt-image-test",
+                    "status": "succeeded",
+                    "prompt": "白色背景的商品主图",
+                    "assets": [{
+                        "id": "asset-1",
+                        "url": "/api/image/assets/asset-1",
+                        "thumbnail_url": "/api/image/assets/asset-1-thumb",
+                        "mime": "image/webp",
+                        "filename": "main.webp",
+                        "width": 1024,
+                        "height": 1365,
+                    }],
+                }],
+            },
+        },
+    ])
+
+    assert history[0]["createdAt"] == 1767000000000
+    assert history[1]["createdAt"] == 1767000002300
+    presented = history[1]["presentation"]["results"][0]
+    assert presented["model"] == "gpt-image-test"
+    assert presented["quality"] == "high"
+    assert presented["output_format"] == "webp"
+    assert presented["assets"][0]["thumbnail_url"].endswith("-thumb")
+    assert presented["assets"][0]["width"] == 1024
+
+
+def test_ecom_chat_state_and_history_preserve_generation_settings_and_retry():
+    state = image_ecom._normalize_chat_state({
+        "generation_settings": {
+            "mode": "ecommerce",
+            "model": "gpt-image-2.6",
+            "size": "3:4",
+            "quality": "high",
+            "output_format": "webp",
+            "count": 9,
+        },
+    })
+    assert state["generation_settings"] == {
+        "mode": "ecommerce",
+        "model": "gpt-image-2.6",
+        "size": "3:4",
+        "quality": "high",
+        "output_format": "webp",
+        "count": 4,
+    }
+    history = image_ecom._normalize_chat_history([{
+        "role": "system",
+        "content": "错误：生成失败",
+        "retryTaskId": "task-retry-1",
+        "createdAt": 1767000003000,
+    }])
+    assert history[0]["retryTaskId"] == "task-retry-1"
+    assert history[0]["createdAt"] == 1767000003000
+
+
+def test_reference_aliases_are_resolved_to_reference_images():
+    references = ["reference-a", "reference-b"]
+    aliases = image_ecom._normalized_reference_aliases(
+        {
+            "reference_aliases": [
+                {"token": "@图片2", "reference_id": "reference-b"},
+                {"token": "invalid", "reference_id": "reference-a"},
+                {"token": "@图片1", "reference_id": "missing"},
+            ],
+        },
+        references,
+    )
+    assert aliases == [{
+        "token": "@图片2",
+        "reference_id": "reference-b",
+        "image": 2,
+    }]
+    assert image_ecom._resolve_reference_alias_text(
+        "保持商品不变，把 @图片2 改成夜景",
+        aliases,
+    ) == "保持商品不变，把 参考图2 改成夜景"
+
+
+def test_retry_assist_task_reuses_payload_without_internal_runtime_fields(monkeypatch):
+    owner = create_user(
+        f"retry_task_owner_{uuid.uuid4().hex[:8]}",
+        hash_password("{{SECRET_retryTaskOwner2026}}"),
+        status="approved",
+    )
+    task_id = uuid.uuid4().hex
+    moment = image_studio.now()
+    with SessionLocal.begin() as session:
+        session.add(ImageEcomAssistTask(
+            id=task_id,
+            owner_id=owner["id"],
+            action="chat",
+            status="failed",
+            payload_json=json.dumps({
+                "mode": "chat",
+                "conversation_id": "conversation-retry",
+                "message": "重新生成这张图片",
+                "_events": [{"stage": "error"}],
+                "_progress": {"stage": "error"},
+                "_event_seq": 5,
+            }, ensure_ascii=False),
+            result_json="",
+            error_code="TEST_ERROR",
+            error_message="测试失败",
+            created_at=moment,
+            updated_at=moment,
+            finished_at=moment,
+        ))
+    captured: dict = {}
+
+    def fake_create(owner_id: int, payload: dict) -> dict:
+        captured["owner_id"] = owner_id
+        captured["payload"] = payload
+        return {"id": "retry-task-new", "status": "queued"}
+
+    monkeypatch.setattr(image_ecom, "create_assist_task", fake_create)
+    result = image_ecom.retry_assist_task(owner["id"], task_id)
+    assert result["id"] == "retry-task-new"
+    assert captured["owner_id"] == owner["id"]
+    assert captured["payload"] == {
+        "mode": "chat",
+        "conversation_id": "conversation-retry",
+        "message": "重新生成这张图片",
+    }
+
+
+def test_conversation_list_exposes_running_task():
+    owner = create_user(
+        f"running_summary_{uuid.uuid4().hex[:8]}",
+        hash_password("{{SECRET_runningSummary2026}}"),
+        status="approved",
+    )
+    conversation = image_ecom.create_agent_conversation(owner["id"], {})["conversation"]
+    task_id = uuid.uuid4().hex
+    moment = image_studio.now()
+    with SessionLocal.begin() as session:
+        session.add(ImageEcomAssistTask(
+            id=task_id,
+            owner_id=owner["id"],
+            action="chat",
+            status="running",
+            payload_json=json.dumps({
+                "mode": "chat",
+                "conversation_id": conversation["id"],
+            }, ensure_ascii=False),
+            result_json="",
+            error_code="",
+            error_message="",
+            created_at=moment,
+            updated_at=moment,
+            finished_at=None,
+        ))
+    listed = image_ecom.list_agent_conversations(owner["id"])
+    assert listed["items"][0]["running_task_id"] == task_id
+    assert listed["items"][0]["latest_task_id"] == task_id
+    assert listed["items"][0]["latest_task_status"] == "running"
 
 
 def test_ecom_chat_rolls_old_messages_into_persisted_summary(monkeypatch):
@@ -1948,6 +2335,8 @@ def test_ecom_assist_task_cancel_stops_worker_and_preserves_cancelled_state(monk
     started = threading.Event()
 
     def fake_assist(_owner_id, _payload, *, progress=None, cancel_check=None):
+        assert progress is not None
+        progress("reply", "正在回复", {"delta": "部分内容"})
         started.set()
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
@@ -1979,6 +2368,68 @@ def test_ecom_assist_task_cancel_stops_worker_and_preserves_cancelled_state(monk
     assert current is not None
     assert current["status"] == "cancelled"
     assert current["error_message"] == "已停止生成。"
+    assert current["stream_text"] == "部分内容"
+    assert current["event_seq"] >= 3
+
+
+def test_ecom_assist_task_deduplicates_only_within_the_same_conversation(monkeypatch):
+    user = create_user(
+        f"assist_conversation_{uuid.uuid4().hex[:8]}",
+        hash_password("{{SECRET_2k8m4x6v}}"),
+        status="approved",
+    )
+
+    def fake_assist(_owner_id, _payload, *, progress=None, cancel_check=None):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if cancel_check and cancel_check():
+                raise image_studio.ImageStudioError(
+                    "已停止生成。",
+                    "IMAGE_ECOM_AI_CANCELLED",
+                )
+            time.sleep(0.01)
+        raise AssertionError("test task was not cancelled")
+
+    monkeypatch.setattr(image_ecom, "assist_project", fake_assist)
+    task_ids: list[str] = []
+    try:
+        first = image_ecom.create_assist_task(user["id"], {
+            "mode": "chat",
+            "message": "会话 A",
+            "conversation_id": "conversation-a",
+        })
+        task_ids.append(first["id"])
+        second = image_ecom.create_assist_task(user["id"], {
+            "mode": "chat",
+            "message": "会话 B",
+            "conversation_id": "conversation-b",
+        })
+        task_ids.append(second["id"])
+        duplicate = image_ecom.create_assist_task(user["id"], {
+            "mode": "chat",
+            "message": "会话 A 重试",
+            "conversation_id": "conversation-a",
+        })
+        assert first["id"] != second["id"]
+        assert duplicate["id"] == first["id"]
+    finally:
+        for task_id in dict.fromkeys(task_ids):
+            image_ecom.cancel_assist_task(user["id"], task_id)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            with image_ecom._ASSIST_TASK_STREAM_LOCK:
+                pending = [
+                    task_id for task_id in task_ids
+                    if task_id in image_ecom._ASSIST_TASK_CANCEL_EVENTS
+                ]
+            if not pending:
+                break
+            time.sleep(0.01)
+        with SessionLocal.begin() as session:
+            for task_id in dict.fromkeys(task_ids):
+                row = session.get(ImageEcomAssistTask, task_id)
+                if row is not None:
+                    session.delete(row)
 
 
 def test_ecom_chat_agent_generate_slot_applies_direct_prompt(monkeypatch):
@@ -2402,6 +2853,7 @@ def test_account_chat_draft_is_persisted_per_owner():
         {
             "role": "user",
             "content": "先生成一张平铺图",
+            "productContextId": "context-product-a",
             "attachment": {
                 "id": "upload-demo",
                 "url": "/api/image/uploads/upload-demo",
@@ -2411,6 +2863,7 @@ def test_account_chat_draft_is_persisted_per_owner():
         {
             "role": "assistant",
             "content": "已准备独立单图方案",
+            "productContextId": "context-product-a",
             "standaloneJobId": "job-demo",
             "presentation": {
                 "visual_brief": {"product_name": "测试商品"},
@@ -2436,6 +2889,7 @@ def test_account_chat_draft_is_persisted_per_owner():
         "result_context": {"slot_key": "hero-01", "status": "completed"},
         "active_assist_task_id": "task-demo",
         "session_id": "session-demo-123456",
+        "product_context_id": "context-product-a",
     }
     saved = image_ecom.save_chat_draft(first["id"], messages, state)
     assert saved["messages"][0] == messages[0]
@@ -2458,6 +2912,362 @@ def test_account_chat_draft_is_persisted_per_owner():
     ]
     assert image_ecom.get_chat_draft(second["id"])["messages"] == []
     image_ecom.save_chat_draft(first["id"], [])
+
+
+def test_chat_context_break_and_summary_are_isolated_by_product():
+    user = create_user(
+        "ecom_context_summary_owner",
+        hash_password("{{SECRET_contextSummary2026}}"),
+        status="approved",
+    )
+    cleaned = image_ecom.save_chat_draft(user["id"], [
+        {
+            "role": "user",
+            "content": "生成产品 A",
+            "productContextId": "context-a",
+        },
+        {
+            "role": "system",
+            "content": "新商品",
+            "contextBreak": True,
+            "productContextId": "context-b",
+        },
+        {
+            "role": "user",
+            "content": "生成产品 B",
+            "productContextId": "context-b",
+        },
+    ], {
+        "product_context_id": "context-b",
+        "session_id": "session-context-b",
+    })
+    assert cleaned["messages"][0]["productContextId"] == "context-a"
+    assert cleaned["messages"][1]["contextBreak"] is True
+    assert cleaned["messages"][1]["productContextId"] == "context-b"
+    assert cleaned["state"]["product_context_id"] == "context-b"
+
+    image_ecom._save_chat_summary_state(
+        user["id"],
+        "",
+        "产品 A 的摘要",
+        8,
+        "user|产品 A",
+        "context-a",
+    )
+    image_ecom._save_chat_summary_state(
+        user["id"],
+        "",
+        "产品 B 的摘要",
+        3,
+        "user|产品 B",
+        "context-b",
+    )
+    assert image_ecom._load_chat_summary_state(user["id"], "", "context-a")["summary"] == "产品 A 的摘要"
+    assert image_ecom._load_chat_summary_state(user["id"], "", "context-b")["summary"] == "产品 B 的摘要"
+    assert image_ecom._load_chat_summary_state(user["id"], "", "context-c")["summary"] == ""
+
+
+def test_agent_chat_only_passes_current_product_context_history(monkeypatch):
+    _clear_ecom_settings()
+    user = create_user(
+        "ecom_context_history_owner",
+        hash_password("{{SECRET_contextHistory2026}}"),
+        status="approved",
+    )
+    channel = image_studio.save_channel({
+        "name": "Agent 商品上下文隔离测试",
+        "provider": "openai-compatible",
+        "protocol": "openai",
+        "base_url": "https://planner.example.test/v1",
+        "auth_mode": "none",
+        "model": "planner-model",
+        "priority": 2,
+    })
+    captured: dict = {}
+
+    def fake_pi(_owner_id, _payload, _settings, _channel, **kwargs):
+        captured["conversation"] = kwargs.get("conversation")
+        captured["runtime_context"] = kwargs.get("runtime_context")
+        return {
+            "reply": "已处理当前商品。",
+            "plan": {},
+            "artifacts": [],
+            "trace": [],
+            "usage": {},
+        }
+
+    try:
+        image_ecom.save_admin_settings({
+            "default_package_key": "hero",
+            "analysis_channel_id": channel["id"],
+            "analysis_model": "planner-model",
+        })
+        monkeypatch.setattr(image_ecom.pi_agent, "available", lambda: True)
+        monkeypatch.setattr(image_ecom.pi_agent, "run_agent", fake_pi)
+        payload = _payload("hero")
+        payload.update({
+            "mode": "chat",
+            "message": "生成新商品图片",
+            "session_id": "session-context-history",
+            "product_context_id": "context-new",
+            "conversation": [
+                {
+                    "role": "user",
+                    "content": "上一个商品",
+                    "productContextId": "context-old",
+                },
+                {
+                    "role": "assistant",
+                    "content": "旧结果",
+                    "productContextId": "context-old",
+                },
+                {
+                    "role": "user",
+                    "content": "当前商品",
+                    "productContextId": "context-new",
+                },
+                {
+                    "role": "assistant",
+                    "content": "当前结果",
+                    "productContextId": "context-new",
+                },
+            ],
+        })
+        suggestion = image_ecom.assist_project(user["id"], payload)
+        assert suggestion["reply"] == "已处理当前商品。"
+        assert captured["conversation"] == [
+            {"role": "user", "content": "当前商品"},
+            {"role": "assistant", "content": "当前结果"},
+        ]
+        assert "当前商品上下文：context-new" in captured["runtime_context"]
+        assert "较早商品上下文中的身份、参考图和生成结果不得复用" in captured["runtime_context"]
+    finally:
+        _clear_ecom_settings()
+        image_studio.delete_channel(channel["id"])
+
+
+def test_agent_conversations_create_list_rename_and_delete():
+    owner = create_user(
+        "ecom_agent_conversation_owner",
+        hash_password("{{SECRET_conversationOwner2026}}"),
+        status="approved",
+    )
+    other = create_user(
+        "ecom_agent_conversation_other",
+        hash_password("{{SECRET_conversationOther2026}}"),
+        status="approved",
+    )
+    first = image_ecom.create_agent_conversation(owner["id"], {})["conversation"]
+    second = image_ecom.create_agent_conversation(owner["id"], {})["conversation"]
+    saved = image_ecom.save_chat_draft(
+        owner["id"],
+        [{
+            "role": "user",
+            "content": "生成一张夏季折叠推车主图",
+            "productContextId": "context-conversation-a",
+        }],
+        {
+            "conversation_id": first["id"],
+            "session_id": "session-conversation-a",
+            "product_context_id": "context-conversation-a",
+        },
+    )
+    assert saved["conversation"]["id"] == first["id"]
+    assert saved["conversation"]["title"] == "生成一张夏季折叠推车主图"
+
+    listed = image_ecom.list_agent_conversations(owner["id"])
+    assert listed["active_id"] == first["id"]
+    assert {item["id"] for item in listed["items"]} == {first["id"], second["id"]}
+    assert listed["items"][0]["id"] == first["id"]
+    first_page = image_ecom.list_agent_conversations(owner["id"], limit=1, offset=0)
+    second_page = image_ecom.list_agent_conversations(owner["id"], limit=1, offset=1)
+    assert len(first_page["items"]) == 1
+    assert first_page["has_more"] is True
+    assert first_page["total"] == 2
+    assert len(second_page["items"]) == 1
+    assert second_page["has_more"] is False
+
+    background = image_ecom.save_agent_conversation(
+        owner["id"],
+        second["id"],
+        {
+            "messages": [{
+                "role": "assistant",
+                "content": "后台会话回复",
+                "productContextId": "context-conversation-b",
+            }],
+            "state": {
+                "conversation_id": second["id"],
+                "session_id": "session-conversation-b",
+                "product_context_id": "context-conversation-b",
+            },
+        },
+    )
+    assert background["conversation"]["id"] == second["id"]
+    assert image_ecom.get_chat_draft(owner["id"])["state"]["conversation_id"] == first["id"]
+    second_detail = image_ecom.get_agent_conversation(
+        owner["id"],
+        second["id"],
+    )["conversation"]
+    assert second_detail["messages"][0]["content"] == "后台会话回复"
+
+    renamed = image_ecom.rename_agent_conversation(owner["id"], second["id"], "产品 B 方案")["conversation"]
+    assert renamed["title"] == "产品 B 方案"
+    detail = image_ecom.get_agent_conversation(owner["id"], second["id"])["conversation"]
+    assert detail["title"] == "产品 B 方案"
+    assert detail["title_custom"] is True
+
+    assert image_ecom.list_agent_conversations(other["id"])["items"] == []
+    assert image_ecom.delete_agent_conversations(owner["id"], [second["id"]])["deleted"] == 1
+    remaining = image_ecom.list_agent_conversations(owner["id"])
+    assert [item["id"] for item in remaining["items"]] == [first["id"]]
+
+    assert image_ecom.delete_agent_conversations(owner["id"], [first["id"]])["deleted"] == 1
+    cleared = image_ecom.get_chat_draft(owner["id"])
+    assert cleared["messages"] == []
+    assert cleared["state"] == {}
+    assert image_ecom.list_agent_conversations(owner["id"])["items"] == []
+
+
+def test_agent_conversation_delete_routes_avoid_delete_request_body():
+    username = f"delete_route_{uuid.uuid4().hex[:8]}"
+    password = "DeleteRoute2026!"
+    owner = create_user(username, hash_password(password), role="admin", status="approved")
+    first = image_ecom.create_agent_conversation(owner["id"], {})["conversation"]
+    second = image_ecom.create_agent_conversation(owner["id"], {})["conversation"]
+
+    with TestClient(app) as client:
+        login = client.post("/api/auth/login", json={"username": username, "password": password})
+        assert login.status_code == 200
+        single = client.delete(f"/api/image/ecom/agent/conversations/{first['id']}")
+        assert single.status_code == 200, single.text
+        assert single.json()["deleted"] == 1
+        bulk = client.post(
+            "/api/image/ecom/agent/conversations/bulk-delete",
+            json={"ids": [second["id"]]},
+        )
+        assert bulk.status_code == 200, bulk.text
+        assert bulk.json()["deleted"] == 1
+
+    assert image_ecom.list_agent_conversations(owner["id"])["items"] == []
+
+
+def test_agent_conversation_revision_conflict_and_draft_only_save():
+    owner = create_user(
+        f"ecom_agent_revision_{uuid.uuid4().hex[:8]}",
+        hash_password("{{SECRET_revisionOwner2026}}"),
+        status="approved",
+    )
+    conversation = image_ecom.create_agent_conversation(owner["id"], {})["conversation"]
+    conversation_id = conversation["id"]
+    assert conversation["revision"] == 1
+    state = {
+        "conversation_id": conversation_id,
+        "session_id": "session-revision",
+        "product_context_id": "context-revision",
+    }
+    first_messages = [{
+        "role": "user",
+        "content": "第一版消息",
+        "productContextId": "context-revision",
+    }]
+    saved = image_ecom.save_chat_draft(
+        owner["id"],
+        first_messages,
+        state,
+        expected_revision=1,
+    )
+    assert saved["conversation"]["revision"] == 2
+    with pytest.raises(image_studio.ImageStudioError) as conflict:
+        image_ecom.save_chat_draft(
+            owner["id"],
+            [{
+                "role": "user",
+                "content": "过期页面写入",
+                "productContextId": "context-revision",
+            }],
+            state,
+            expected_revision=1,
+        )
+    assert conflict.value.code == "IMAGE_ECOM_CONVERSATION_CONFLICT"
+    detail = image_ecom.get_agent_conversation(owner["id"], conversation_id)["conversation"]
+    assert detail["revision"] == 2
+    assert detail["messages"][0]["content"] == "第一版消息"
+
+    draft_only = image_ecom.save_chat_draft(
+        owner["id"],
+        [{
+            "role": "user",
+            "content": "仅切换草稿，不写入对话",
+            "productContextId": "context-revision",
+        }],
+        state,
+        expected_revision=2,
+        persist_conversation=False,
+    )
+    assert "conversation" not in draft_only
+    unchanged = image_ecom.get_agent_conversation(owner["id"], conversation_id)["conversation"]
+    assert unchanged["revision"] == 2
+    assert unchanged["messages"][0]["content"] == "第一版消息"
+    draft = image_ecom.get_chat_draft(owner["id"])
+    assert draft["conversation"]["revision"] == 2
+    assert draft["messages"][0]["content"] == "仅切换草稿，不写入对话"
+
+    saved_full = image_ecom.save_agent_conversation(
+        owner["id"],
+        conversation_id,
+        {
+            "messages": first_messages + [{
+                "role": "assistant",
+                "content": "第二版回复",
+                "productContextId": "context-revision",
+            }],
+            "state": state,
+            "expected_revision": 2,
+        },
+    )
+    assert saved_full["conversation"]["revision"] == 3
+    with pytest.raises(image_studio.ImageStudioError) as full_conflict:
+        image_ecom.save_agent_conversation(
+            owner["id"],
+            conversation_id,
+            {
+                "messages": first_messages,
+                "state": state,
+                "expected_revision": 2,
+            },
+        )
+    assert full_conflict.value.code == "IMAGE_ECOM_CONVERSATION_CONFLICT"
+
+
+def test_legacy_agent_chat_draft_migrates_to_conversation_history():
+    owner = create_user(
+        "ecom_legacy_conversation_owner",
+        hash_password("{{SECRET_legacyConversation2026}}"),
+        status="approved",
+    )
+    image_ecom.save_chat_draft(
+        owner["id"],
+        [{
+            "role": "user",
+            "content": "旧对话里的折叠推车",
+            "productContextId": "legacy",
+        }],
+        {
+            "session_id": "legacy-session-conversation",
+            "product_context_id": "legacy",
+        },
+    )
+
+    migrated = image_ecom.list_agent_conversations(owner["id"])
+    assert len(migrated["items"]) == 1
+    conversation_id = migrated["items"][0]["id"]
+    assert migrated["active_id"] == conversation_id
+    assert migrated["items"][0]["title"] == "旧对话里的折叠推车"
+    draft = image_ecom.get_chat_draft(owner["id"])
+    assert draft["state"]["conversation_id"] == conversation_id
+    detail = image_ecom.get_agent_conversation(owner["id"], conversation_id)["conversation"]
+    assert detail["messages"][0]["content"] == "旧对话里的折叠推车"
 
 
 def test_missing_information_covers_scenarios_brand_limits_and_before_after_states():
@@ -4691,6 +5501,28 @@ def test_pi_agent_streams_text_tools_and_usage(monkeypatch):
     assert "当前方案" in request["body"]["runtime_context"]
     assert request["body"]["model"]["api_key"] == "pi-local-auth"
     assert request["body"]["model"]["headers"]["Authorization"] is None
+
+
+def test_pi_agent_session_key_is_isolated_by_product_context():
+    legacy_key = pi_agent._session_key(
+        7,
+        {"session_id": "browser-session"},
+        "project-1",
+    )
+    first = pi_agent._session_key(
+        7,
+        {"session_id": "browser-session", "product_context_id": "context-a"},
+        "project-1",
+    )
+    second = pi_agent._session_key(
+        7,
+        {"session_id": "browser-session", "product_context_id": "context-b"},
+        "project-1",
+    )
+    assert legacy_key == "user:7:browser-session"
+    assert first.startswith("user:7:browser-session:ctx:")
+    assert second.startswith("user:7:browser-session:ctx:")
+    assert first != second
 
 
 def test_shared_ecom_skill_is_loaded_for_backend_and_agent_metadata():

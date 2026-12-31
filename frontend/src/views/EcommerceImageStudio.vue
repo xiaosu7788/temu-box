@@ -1100,7 +1100,10 @@ async function waitForAssistantTask(
       if (next.progress?.label || next.stream_text) {
         onProgress?.(next.progress?.label || '', next.stream_text || '', readableEvents(next))
       }
-    }, signal)
+    }, signal, {
+      afterSeq: initial.event_seq || 0,
+      initialTask: initial,
+    })
     if (task.status === 'succeeded' && task.result) return task.result
     if (task.status === 'cancelled') throw new Error('已停止生成')
     if (task.status === 'failed') {
@@ -1508,6 +1511,10 @@ function normalizeChatMessages(value: unknown): EcomChatMessage[] {
       if (['user', 'assistant'].includes(role) && !content) return null
       if (['tool', 'system'].includes(role) && !content && !toolName && !toolDetail) return null
       const message: EcomChatMessage = { role, content }
+      if (typeof row.productContextId === 'string' && row.productContextId) {
+        message.productContextId = row.productContextId
+      }
+      if (row.contextBreak === true) message.contextBreak = true
       if (toolName) message.toolName = toolName
       if (row.toolStatus === 'running' || row.toolStatus === 'done' || row.toolStatus === 'error') {
         message.toolStatus = row.toolStatus

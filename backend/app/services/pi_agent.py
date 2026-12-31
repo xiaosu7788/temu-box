@@ -1,6 +1,7 @@
 """可选 Pi Agent sidecar 客户端。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import threading
@@ -70,6 +71,22 @@ def _usage_from_event(raw: object) -> dict:
     return result
 
 
+def _session_key(owner_id: int, payload: dict, project_id: str) -> str:
+    raw_session_id = (
+        str(payload.get("session_id") or "").strip()
+        or project_id
+        or "agent"
+    )
+    product_context_id = str(
+        payload.get("product_context_id") or payload.get("productContextId") or ""
+    ).strip()[:180]
+    session_key = f"user:{int(owner_id)}:{raw_session_id[:120]}"
+    if product_context_id:
+        context_digest = hashlib.sha256(product_context_id.encode("utf-8")).hexdigest()[:16]
+        session_key = f"{session_key}:ctx:{context_digest}"
+    return session_key
+
+
 def run_agent(
     owner_id: int,
     payload: dict,
@@ -98,12 +115,7 @@ def run_agent(
             f"电商 Agent Skill 无法读取：{exc}",
             "IMAGE_ECOM_SKILL_INVALID",
         ) from exc
-    raw_session_id = (
-        str(payload.get("session_id") or "").strip()
-        or project_id
-        or "agent"
-    )
-    session_id = f"user:{int(owner_id)}:{raw_session_id[:180]}"
+    session_id = _session_key(owner_id, payload, project_id)
     model_name = settings.get("analysis_model") or ""
     base_url = channel_payload.get("base_url") or ""
     api_key = channel_payload.get("api_key") or ""
