@@ -1,7 +1,7 @@
 import pytest
 
 from app.services.inventory import filter_catalog_items
-from app.services.table_filters import matches_table_filters, parse_table_filters
+from app.services.table_filters import matches_table_filters, parse_table_filters, split_multi_value
 
 
 def test_parse_table_filters_validates_and_normalizes():
@@ -90,3 +90,24 @@ def test_filter_catalog_items_applies_generic_column_filters():
         filter_match="any",
     )
     assert [item["sku"] for item in either] == ["SKU-2"]
+
+
+def test_multi_value_sku_list_filter_matches_individual_tokens():
+    fields = {"货件子SKU清单": "K85-250728-01, K85-250530-01-GY\nK86-250731-G47-39"}
+    assert split_multi_value("货件子SKU清单", fields["货件子SKU清单"]) == [
+        "K85-250728-01",
+        "K85-250530-01-GY",
+        "K86-250731-G47-39",
+    ]
+    assert matches_table_filters(
+        fields,
+        [{"column": "货件子SKU清单", "operator": "equals", "value": "K85-250728-01"}],
+    )
+    assert not matches_table_filters(
+        fields,
+        [{"column": "货件子SKU清单", "operator": "equals", "value": "K85-250728"}],
+    )
+    assert matches_table_filters(
+        fields,
+        [{"column": "货件子SKU清单", "operator": "contains", "value": "K85-250728-01"}],
+    )

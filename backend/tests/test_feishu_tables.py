@@ -229,6 +229,53 @@ def test_feishu_custom_table_records_support_multi_condition_filters(monkeypatch
         _cleanup_company(company_id)
 
 
+def test_feishu_sku_list_column_splits_values_and_matches_exact_sku(monkeypatch):
+    company_id = 987709
+    _cleanup_company(company_id)
+    try:
+        source = feishu_tables.create_table(
+            company_id,
+            "发货批次",
+            "https://example.feishu.cn/wiki/batch-token?table=tblBatch&view=vewBatch",
+        )
+
+        def fake_fetch(_url, **_kwargs):
+            return (
+                [
+                    {
+                        "record_id": "rec-batch-1",
+                        "fields": {
+                            "实际柜号（货代提供）": "CSNU5722069",
+                            "货件子SKU清单": "K85-250530-01-GY, K85-250728-01",
+                        },
+                    },
+                    {
+                        "record_id": "rec-batch-2",
+                        "fields": {
+                            "实际柜号（货代提供）": "CMAU5674303",
+                            "货件子SKU清单": "K85-250728-01",
+                        },
+                    },
+                ],
+                "发货批次",
+            )
+
+        monkeypatch.setattr(feishu_inventory, "fetch_raw_records", fake_fetch)
+        feishu_tables.sync_source(int(source["id"]), company_id=company_id)
+
+        column_values = feishu_tables.list_column_values(company_id, int(source["id"]), "货件子SKU清单")
+        assert column_values["values"] == ["K85-250530-01-GY", "K85-250728-01"]
+
+        result = feishu_tables.get_records(
+            company_id,
+            int(source["id"]),
+            filters=[{"column": "货件子SKU清单", "operator": "equals", "value": "K85-250728-01"}],
+        )
+        assert [item["sku"] for item in result["items"]] == ["rec-batch-2", "rec-batch-1"]
+    finally:
+        _cleanup_company(company_id)
+
+
 def test_feishu_tables_admin_api_and_user_records(monkeypatch):
     company = create_company("feishu-api-test", "飞书多表接口测试")
     company_id = int(company["id"])

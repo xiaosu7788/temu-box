@@ -1,8 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { Close, Filter, Plus, Refresh, RefreshLeft, Search } from '@element-plus/icons-vue'
-import { ElSelectV2 } from 'element-plus'
-import 'element-plus/es/components/select-v2/style/css'
 import type { InventoryItemFilters } from '../api'
 import type { TableFilterCondition, TableFilterOperator } from '../types'
 
@@ -49,6 +47,8 @@ const draftMatch = ref<'all' | 'any'>('all')
 const filterError = ref('')
 const columnValues = ref<Record<string, string[]>>({})
 const loadingColumns = ref<string[]>([])
+const activeValueIndex = ref<number | null>(null)
+let suggestionCloseTimer: ReturnType<typeof setTimeout> | null = null
 let columnValuesVersion = 0
 
 const query = computed({
@@ -59,28 +59,6 @@ const activeConditions = computed(() => props.modelValue.filters ?? [])
 const activeFilterCount = computed(() => activeConditions.value.length)
 const activeFilterMatch = computed(() => props.modelValue.filterMatch === 'any' ? 'any' : 'all')
 const hasActiveFilters = computed(() => Boolean(query.value || activeFilterCount.value))
-const valueOptionsMap = computed(() => {
-  const result: Record<string, Array<{ label: string; value: string }>> = {}
-  for (const [column, values] of Object.entries(columnValues.value)) {
-    const options = [...values]
-    for (const condition of draftConditions.value) {
-      if (
-        condition.column === column
-        && condition.value
-        && !options.includes(condition.value)
-      ) {
-        options.unshift(condition.value)
-      }
-    }
-    result[column] = options.map((value) => ({ label: value, value }))
-  }
-  for (const condition of draftConditions.value) {
-    if (condition.column && condition.value && !result[condition.column]) {
-      result[condition.column] = [{ label: condition.value, value: condition.value }]
-    }
-  }
-  return result
-})
 const defaultColumn = computed(() => {
   const preferred = props.columns.find((column) => !/(图|图片|视频|附件|pdf|链接)$/i.test(column.trim()))
   return preferred ?? props.columns[0] ?? ''
@@ -103,6 +81,7 @@ function cloneDraft() {
   draftConditions.value = (props.modelValue.filters ?? []).map((condition) => ({ ...condition }))
   draftMatch.value = props.modelValue.filterMatch === 'any' ? 'any' : 'all'
   filterError.value = ''
+  activeValueIndex.value = null
 }
 
 function addCondition() {
@@ -120,6 +99,7 @@ function resetColumnValues() {
   columnValuesVersion += 1
   columnValues.value = {}
   loadingColumns.value = []
+  activeValueIndex.value = null
 }
 
 async function ensureColumnValues(column: string) {
@@ -144,16 +124,61 @@ async function ensureColumnValues(column: string) {
 function handleColumnChange(condition: TableFilterCondition) {
   condition.value = ''
   filterError.value = ''
+  activeValueIndex.value = null
   void ensureColumnValues(condition.column)
 }
 
 function removeDraft(index: number) {
   draftConditions.value.splice(index, 1)
   filterError.value = ''
+  activeValueIndex.value = null
+}
+
+function clearSuggestionTimer() {
+  if (suggestionCloseTimer !== null) {
+    clearTimeout(suggestionCloseTimer)
+    suggestionCloseTimer = null
+  }
+}
+
+function openValueSuggestions(index: number, condition: TableFilterCondition) {
+  clearSuggestionTimer()
+  activeValueIndex.value = index
+  void ensureColumnValues(condition.column)
+}
+
+function closeValueSuggestions() {
+  clearSuggestionTimer()
+  suggestionCloseTimer = setTimeout(() => {
+    activeValueIndex.value = null
+    suggestionCloseTimer = null
+  }, 120)
+}
+
+function selectValueSuggestion(condition: TableFilterCondition, value: string) {
+  clearSuggestionTimer()
+  condition.value = value
+  activeValueIndex.value = null
+}
+
+function valueSuggestions(condition: TableFilterCondition) {
+  const options = columnValues.value[condition.column] || []
+  const keyword = condition.value.trim().toLowerCase()
+  const matched = keyword
+    ? options.filter((option) => option.toLowerCase().includes(keyword))
+    : options
+  return matched.slice(0, 80)
+}
+
+function handleOperatorChange(condition: TableFilterCondition, index: number) {
+  if (!needsValue(condition.operator) && activeValueIndex.value === index) {
+    activeValueIndex.value = null
+  }
 }
 
 function applyFilters() {
   filterError.value = ''
+  activeValueIndex.value = null
   const hasIncompleteValue = draftConditions.value.some(
     (condition) => condition.column && needsValue(condition.operator) && !condition.value.trim(),
   )
@@ -181,6 +206,7 @@ function clearFilters() {
   draftConditions.value = []
   draftMatch.value = 'all'
   filterError.value = ''
+  activeValueIndex.value = null
   emit('update:modelValue', {
     ...props.modelValue,
     filters: [],
@@ -191,6 +217,7 @@ function clearFilters() {
 }
 
 function clearActiveFilters() {
+  activeValueIndex.value = null
   emit('update:modelValue', {
     ...props.modelValue,
     filters: [],
@@ -212,6 +239,7 @@ function searchItems() {
 }
 
 function clearSearch() {
+  activeValueIndex.value = null
   emit('update:modelValue', {
     ...props.modelValue,
     query: '',
@@ -222,7 +250,10 @@ function clearSearch() {
 }
 
 watch(filterVisible, (visible) => {
-  if (!visible) return
+  if (!visible) {
+    activeValueIndex.value = null
+    return
+  }
   cloneDraft()
   resetColumnValues()
   if (!draftConditions.value.length && props.columns.length) {
@@ -249,6 +280,8 @@ watch(
   },
   { deep: true },
 )
+
+onBeforeUnmount(clearSuggestionTimer)
 </script>
 
 <template>
@@ -296,52 +329,67 @@ watch(
               </el-radio-group>
             </div>
             <div v-if="draftConditions.length" class="inventory-filter-rows">
-              <div v-for="(condition, index) in draftConditions" :key="index" class="inventory-filter-row">
-                <el-select
-                  v-model="condition.column"
-                  filterable
-                  :teleported="false"
-                  :fit-input-width="false"
-                  placeholder="选择列"
-                  class="inventory-filter-column"
-                  @change="handleColumnChange(condition)"
-                >
-                  <el-option v-for="column in columns" :key="column" :label="column" :value="column" />
-                </el-select>
-                <el-select
-                  v-model="condition.operator"
-                  :teleported="false"
-                  class="inventory-filter-operator"
-                >
-                  <el-option
-                    v-for="option in operatorOptions"
-                    :key="option.value"
-                    :label="option.label"
-                    :value="option.value"
+              <div v-for="(condition, index) in draftConditions" :key="index" class="inventory-filter-condition">
+                <div class="inventory-filter-row">
+                  <el-select
+                    v-model="condition.column"
+                    filterable
+                    :teleported="false"
+                    :fit-input-width="false"
+                    placeholder="选择列"
+                    class="inventory-filter-column"
+                    @change="handleColumnChange(condition)"
+                  >
+                    <el-option v-for="column in columns" :key="column" :label="column" :value="column" />
+                  </el-select>
+                  <el-select
+                    v-model="condition.operator"
+                    :teleported="false"
+                    class="inventory-filter-operator"
+                    @change="handleOperatorChange(condition, index)"
+                  >
+                    <el-option
+                      v-for="option in operatorOptions"
+                      :key="option.value"
+                      :label="option.label"
+                      :value="option.value"
+                    />
+                  </el-select>
+                  <el-input
+                    v-if="needsValue(condition.operator)"
+                    v-model="condition.value"
+                    clearable
+                    placeholder="选择或输入筛选值"
+                    class="inventory-filter-value"
+                    @focus="openValueSuggestions(index, condition)"
+                    @blur="closeValueSuggestions"
+                    @keydown.enter.prevent="applyFilters"
                   />
-                </el-select>
-                <ElSelectV2
-                  v-if="needsValue(condition.operator)"
-                  v-model="condition.value"
-                  :options="valueOptionsMap[condition.column] || []"
-                  filterable
-                  clearable
-                  allow-create
-                  default-first-option
-                  :teleported="false"
-                  :fit-input-width="false"
-                  :loading="loadingColumns.includes(condition.column)"
-                  placeholder="选择或输入筛选值"
-                  class="inventory-filter-value"
-                />
-                <span v-else class="inventory-filter-value-placeholder">无需填写</span>
-                <el-button
-                  class="inventory-filter-remove"
-                  link
-                  :icon="Close"
-                  aria-label="删除条件"
-                  @click="removeDraft(index)"
-                />
+                  <span v-else class="inventory-filter-value-placeholder">无需填写</span>
+                  <el-button
+                    class="inventory-filter-remove"
+                    link
+                    :icon="Close"
+                    aria-label="删除条件"
+                    @click="removeDraft(index)"
+                  />
+                </div>
+                <div
+                  v-if="activeValueIndex === index && valueSuggestions(condition).length"
+                  class="inventory-filter-suggestions"
+                >
+                  <button
+                    v-for="option in valueSuggestions(condition)"
+                    :key="option"
+                    type="button"
+                    class="inventory-filter-suggestion"
+                    :title="option"
+                    @mousedown.prevent
+                    @click="selectValueSuggestion(condition, option)"
+                  >
+                    {{ option }}
+                  </button>
+                </div>
               </div>
             </div>
             <div v-if="filterError" class="inventory-filter-error">{{ filterError }}</div>
@@ -666,6 +714,13 @@ watch(
   padding-right: 2px;
 }
 
+.inventory-filter-condition {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
 .inventory-filter-row {
   display: grid;
   grid-template-columns: minmax(130px, 1.1fr) 118px minmax(110px, 1fr) 28px;
@@ -682,6 +737,43 @@ watch(
   padding-left: 4px;
   color: #98a2b3;
   font-size: 13px;
+}
+
+.inventory-filter-suggestions {
+  display: flex;
+  flex-direction: column;
+  max-height: 168px;
+  padding: 4px;
+  overflow-y: auto;
+  background: #fff;
+  border: 1px solid #e4e7ec;
+  border-radius: 10px;
+  box-shadow: 0 8px 18px rgba(16, 24, 40, .08);
+}
+
+.inventory-filter-suggestion {
+  flex: 0 0 auto;
+  min-width: 0;
+  padding: 6px 8px;
+  overflow: hidden;
+  color: #344054;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 12.5px;
+  line-height: 1.35;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: color 120ms ease, background-color 120ms ease;
+}
+
+.inventory-filter-suggestion:hover,
+.inventory-filter-suggestion:focus-visible {
+  color: var(--tb-color-primary, #2563eb);
+  background: #f2f6fc;
+  outline: none;
 }
 
 .inventory-filter-panel__footer {

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Iterable, Optional
 
 
@@ -22,6 +23,28 @@ VALUELESS_OPERATORS = {"is_empty", "not_empty"}
 MAX_FILTERS = 40
 MAX_COLUMN_LENGTH = 255
 MAX_VALUE_LENGTH = 500
+_MULTI_VALUE_SPLIT_RE = re.compile(r"[,，\n\r;；、]+")
+
+
+def is_multi_value_column(column: Any) -> bool:
+    text = str(column or "").strip().casefold()
+    return "sku" in text and "清单" in text
+
+
+def split_multi_value(column: Any, value: Any) -> list[str]:
+    text = "" if value is None else str(value).strip()
+    if not text:
+        return []
+    if not is_multi_value_column(column):
+        return [text]
+    result: list[str] = []
+    seen: set[str] = set()
+    for part in _MULTI_VALUE_SPLIT_RE.split(text):
+        token = part.strip()
+        if token and token not in seen:
+            seen.add(token)
+            result.append(token)
+    return result
 
 
 def parse_table_filters(raw: Any, match: str = "all") -> tuple[list[dict[str, str]], str]:
@@ -102,6 +125,7 @@ def _compare_values(actual: str, expected: str, operator: str) -> bool:
 
 
 def matches_filter_value(value: Any, condition: dict[str, str]) -> bool:
+    column = str(condition.get("column") or "")
     operator = str(condition.get("operator") or "")
     expected = str(condition.get("value") or "").strip()
     actual = "" if value is None else str(value).strip()
@@ -115,6 +139,16 @@ def matches_filter_value(value: Any, condition: dict[str, str]) -> bool:
         return expected_folded in actual_folded
     if operator == "not_contains":
         return expected_folded not in actual_folded
+    if is_multi_value_column(column):
+        tokens = [token.casefold() for token in split_multi_value(column, actual)]
+        if operator == "equals":
+            return expected_folded in tokens
+        if operator == "not_equals":
+            return expected_folded not in tokens
+        if operator == "starts_with":
+            return any(token.startswith(expected_folded) for token in tokens)
+        if operator == "ends_with":
+            return any(token.endswith(expected_folded) for token in tokens)
     if operator == "equals":
         return actual_folded == expected_folded
     if operator == "not_equals":

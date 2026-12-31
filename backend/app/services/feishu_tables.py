@@ -25,7 +25,11 @@ from app.database import (
     update_feishu_table_source,
 )
 from app.services import feishu_inventory
-from app.services.table_filters import matches_table_filters
+from app.services.table_filters import (
+    is_multi_value_column,
+    matches_table_filters,
+    split_multi_value,
+)
 
 
 class FeishuTableError(ValueError):
@@ -463,6 +467,15 @@ def get_records(
         raise FeishuTableError("飞书数据表已停用")
     columns, records = _load_source_records(company_id, source)
 
+    keyword = str(query or "").strip().casefold()
+    reverse_matches = bool(keyword) or any(
+        is_multi_value_column(item.get("column"))
+        for item in (filters or [])
+        if isinstance(item, dict)
+    )
+    if reverse_matches:
+        records = list(reversed(records))
+
     if filters:
         records = [
             record
@@ -470,7 +483,6 @@ def get_records(
             if matches_table_filters(record.get("fields") or {}, filters, filter_match)
         ]
 
-    keyword = str(query or "").strip().casefold()
     if keyword:
         def matches(record: dict) -> bool:
             if keyword in str(record.get("record_id") or "").casefold():
@@ -556,9 +568,7 @@ def list_column_values(
         raw = fields.get(normalized_column)
         if raw is None:
             continue
-        text = str(raw).strip()
-        if text:
-            values.add(text)
+        values.update(split_multi_value(normalized_column, raw))
     return {
         "column": normalized_column,
         "values": _sort_column_values(values),
