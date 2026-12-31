@@ -215,6 +215,27 @@ def save_column_widths(company_id: int, source_id: int, widths: dict[str, int]) 
         raise FeishuTableError(str(exc)) from exc
 
 
+def _merge_column_order(columns: list[str], preferred: list[str]) -> list[str]:
+    available = set(columns)
+    ordered = [column for column in preferred if column in available]
+    seen = set(ordered)
+    ordered.extend(column for column in columns if column not in seen)
+    return ordered
+
+
+def _display_column_settings(source: dict, columns: list[str]) -> tuple[list[str], dict[str, int]]:
+    from app.services import feishu_settings
+
+    if source.get("is_primary"):
+        try:
+            widths = feishu_settings.get_column_widths()
+        except Exception:
+            widths = {}
+        return feishu_inventory.order_columns(columns), widths
+    settings = get_column_settings(int(source["company_id"]), int(source["id"]))
+    return _merge_column_order(columns, settings.get("columns") or []), settings.get("widths") or {}
+
+
 def _validate_name(value: object) -> str:
     name = str(value or "").strip()
     if not name or len(name) > 255:
@@ -466,6 +487,7 @@ def get_records(
     if not source.get("enabled"):
         raise FeishuTableError("飞书数据表已停用")
     columns, records = _load_source_records(company_id, source)
+    columns, column_widths = _display_column_settings(source, columns)
 
     keyword = str(query or "").strip().casefold()
     reverse_matches = bool(keyword) or any(
@@ -510,6 +532,7 @@ def get_records(
     return {
         "source": _source_view(source),
         "columns": columns,
+        "column_widths": column_widths,
         "total": total,
         "page": safe_page,
         "page_size": safe_size,

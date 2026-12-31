@@ -1201,6 +1201,7 @@ export interface FeishuTableSource {
 export interface FeishuTableRecordsResponse {
   source: FeishuTableSource
   columns: string[]
+  column_widths?: Record<string, number>
   total: number
   page: number
   page_size: number

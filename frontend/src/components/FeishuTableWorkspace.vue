@@ -159,7 +159,7 @@ async function loadCustom() {
   total.value = data.total
   page.value = data.page
   columns.value = settings ? mergeOrder(data.columns, settings.columns) : data.columns
-  columnWidths.value = settings?.widths || {}
+  columnWidths.value = settings?.widths || data.column_widths || {}
 }
 
 async function load() {

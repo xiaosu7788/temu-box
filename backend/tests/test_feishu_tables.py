@@ -532,3 +532,36 @@ def test_feishu_table_column_settings_are_isolated_per_source():
         }
     finally:
         _cleanup_company(company_id)
+
+
+def test_user_records_use_saved_column_order_and_widths(monkeypatch):
+    company_id = 987706
+    _cleanup_company(company_id)
+    try:
+        source = feishu_tables.create_table(
+            company_id,
+            "展示配置表",
+            "https://example.feishu.cn/wiki/display-settings?table=tblDisplay&view=vewDisplay",
+        )
+        monkeypatch.setattr(
+            feishu_inventory,
+            "fetch_raw_records",
+            lambda _url, **_kwargs: (
+                [
+                    {
+                        "record_id": "rec-display",
+                        "fields": {"供应商": "中山家力宝", "发货地": "广东中山"},
+                    }
+                ],
+                "展示配置表",
+            ),
+        )
+        feishu_tables.sync_source(int(source["id"]), company_id=company_id)
+        feishu_tables.save_column_order(company_id, int(source["id"]), ["发货地", "供应商"])
+        feishu_tables.save_column_widths(company_id, int(source["id"]), {"发货地": 180})
+
+        result = feishu_tables.get_records(company_id, int(source["id"]))
+        assert result["columns"] == ["发货地", "供应商"]
+        assert result["column_widths"] == {"发货地": 180}
+    finally:
+        _cleanup_company(company_id)
